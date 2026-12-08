@@ -503,11 +503,15 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
                  card)"
             ));
         }
+        // Streamline's maximum is cached by the plug-in start below: lifted
+        // first where the RTX 40 unlock is on (`crate::mfg_unlock`).
+        crate::mfg_unlock::before_streamline_start();
         // SAFETY: the host device, which lives as long as the process.
         let result = unsafe { set_device(device.as_raw()) };
         if result != 0 {
             return Err(format!("slSetD3DDevice: result {result}"));
         }
+        crate::mfg_unlock::after_streamline_start();
         let function = |feature: u32, name: &CStr| {
             let mut f = std::ptr::null_mut();
             // SAFETY: a feature number, a terminated name and the out pointer.
@@ -559,7 +563,7 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
 
 /// Checks the Authenticode signature of `path` (`WinVerifyTrust`, no
 /// prompt, no revocation lookup).
-fn verify_signature(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn verify_signature(path: &std::path::Path) -> Result<(), String> {
     #[repr(C)]
     struct FileInfo {
         size: u32,
@@ -779,6 +783,8 @@ static GIVEN: AtomicU32 = AtomicU32::new(0);
 /// for the presents after this; given only where it changes. Its resources
 /// are kept while it is off, so it comes back without a stall.
 pub(crate) fn dlssg(on: bool, count: u32) -> bool {
+    // More than one generated only once the model is unlocked, where that is asked (`crate::mfg_unlock`).
+    let count = if on { crate::mfg_unlock::allowed(count) } else { count };
     let Some(api) = api() else { return false };
     let key = 1 + u32::from(on) * 8 + count;
     if GIVEN.load(Relaxed) == key {

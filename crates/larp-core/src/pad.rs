@@ -138,6 +138,22 @@ pub fn letter_in_layout(letter: u8, scan_to_vk: impl Fn(u32) -> u32) -> u8 {
     }
 }
 
+/// The input the player used last: true after a key or a mouse button, false
+/// after a pad (`larp-hle`'s input sets it). The button prompts follow it
+/// (`larp_game::prompts::hook::install_auto`).
+static KEYBOARD_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes which input the player used last ([`KEYBOARD_LAST`]); true when it changed.
+pub fn note_input(keyboard: bool) -> bool {
+    KEYBOARD_LAST.swap(keyboard, std::sync::atomic::Ordering::Relaxed) != keyboard
+}
+
+/// Whether the keyboard and mouse were used last ([`KEYBOARD_LAST`]).
+#[must_use]
+pub fn keyboard_last() -> bool {
+    KEYBOARD_LAST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PadControl, fallback_key, letter_in_layout};

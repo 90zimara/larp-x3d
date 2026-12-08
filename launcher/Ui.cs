@@ -1,4 +1,4 @@
-// The launcher's look and its settings file, taken over from DILIH's launcher (DropItLikeItsHot,
+﻿// The launcher's look and its settings file, taken over from DILIH's launcher (DropItLikeItsHot,
 // launcher\Launcher.cs: the theme, the custom-drawn controls, the options rows and launcher.ini) with
 // only the names of DILIH and its switches taken out. Launcher.cs is what is larp's.
 using System;
@@ -114,8 +114,8 @@ namespace Larp
         }
     }
 
-    // Where a row is shown: the main window's two cards, or the Advanced window.
-    enum Group { Main, Picture, Advanced }
+    // Where a row is shown: the page of the window's sidebar it is on.
+    enum Group { Game, Display, Upscaling, FrameGen, Picture, Controls, Keyboard, Advanced }
 
     // A row's control: a drop-down list, the values side by side, or a slider over them.
     enum Kind { List, Segments, Slider }
@@ -128,6 +128,8 @@ namespace Larp
         public string Key, Label, Otherwise, Hint;
         public string[] Values, Names;
         public string Ini;      // its key in the game's settings.ini, which the F10 menu also changes (null: not there)
+        public string[] Inis;   // or several keys of settings.ini that the row sets together (null: not such a row)
+        public string[][] Presets;   // with Inis: the keys' texts for each of Values (a null entry: the keys are left alone)
         public string Env;      // the variable larp reads it from (null: none)
         public string[] Sets;   // the variable's text for each of Values (null: the value itself; a null entry: not set)
         public string Disabled; // why the row is greyed out and not used (null: it is not)
@@ -135,6 +137,8 @@ namespace Larp
         public string[] Notes;  // a line about each value, shown in the open list (null, or a null entry: none)
         public string[] Tags;   // a word beside each value ("RTX 50"); a list also tags the default (null: none)
         public Func<Store, string[]> NamesFor;   // names that depend on another row's value (null: Names stay)
+        public Func<string, bool> Takes;   // a value outside Values the row also keeps (resolution's own WxH; null: none)
+        public Func<string, string> Custom;   // asks for such a value when "custom" is picked: the new one, or null (kept)
         public Opt(Group group, string key, string label, string otherwise, string[] values, string[] names, string hint)
         {
             Group = group; Key = key; Label = label; Otherwise = otherwise; Values = values; Names = names; Hint = hint;
@@ -145,7 +149,13 @@ namespace Larp
         // a run gets both come from here.
         public string Of(Store s)
         {
-            return Array.IndexOf(Values, s.Get(Key, Otherwise)) < 0 ? Otherwise : s.Get(Key, Otherwise);
+            return Has(s.Get(Key, Otherwise)) ? s.Get(Key, Otherwise) : Otherwise;
+        }
+
+        // Whether the row keeps `v`: one of its values, or one it Takes.
+        public bool Has(string v)
+        {
+            return Array.IndexOf(Values, v) >= 0 || (Takes != null && Takes(v));
         }
     }
 
@@ -222,26 +232,40 @@ namespace Larp
     // helpers the custom-drawn controls below share. Sizes given to S() are pixels of a 96-DPI screen.
     static class Theme
     {
-        public static readonly Color Back = Color.FromArgb(16, 17, 21);        // the windows
-        public static readonly Color Surface = Color.FromArgb(25, 27, 33);     // the cards on them
-        public static readonly Color Panel = Color.FromArgb(35, 38, 46);       // fields and lists
-        public static readonly Color Raised = Color.FromArgb(47, 51, 62);      // secondary buttons
-        public static readonly Color Border = Color.FromArgb(52, 56, 68);
-        public static readonly Color BorderHot = Color.FromArgb(98, 104, 120);
-        public static readonly Color Text = Color.FromArgb(236, 238, 242);
-        public static readonly Color Dim = Color.FromArgb(162, 168, 182);
-        public static readonly Color Faint = Color.FromArgb(112, 118, 134);
+        // One neutral near-black ramp, darkest at the sidebar. Depth comes from these steps and hairlines,
+        // not from shadows.
+        public static readonly Color Back = Color.FromArgb(14, 14, 15);        // the sidebar and the window's frame
+        public static readonly Color Base = Color.FromArgb(18, 18, 19);        // the page beside it
+        public static readonly Color Surface = Color.FromArgb(24, 24, 25);     // the cards on the page
+        public static readonly Color Panel = Color.FromArgb(18, 18, 19);       // fields and lists, set into a card
+        public static readonly Color Raised = Color.FromArgb(36, 36, 38);      // secondary buttons
+        public static readonly Color Border = Color.FromArgb(40, 40, 42);      // hairlines of cards and fields
+        public static readonly Color BorderHot = Color.FromArgb(72, 72, 75);
+        public static readonly Color Line = Color.FromArgb(31, 31, 33);        // hairlines between areas
+        public static readonly Color Text = Color.FromArgb(236, 236, 237);
+        public static readonly Color Dim = Color.FromArgb(160, 160, 163);
+        public static readonly Color Faint = Color.FromArgb(106, 106, 110);
+        // The one accent, from the flame: Play, and the ring of keyboard focus.
         public static readonly Color Accent = Color.FromArgb(244, 138, 46);
         public static readonly Color OnAccent = Color.FromArgb(28, 17, 6);     // text on the accent
+        // The value picked and the page shown: a small tone step down one neutral, with a hairline.
+        public static readonly Color PickedTop = Color.FromArgb(44, 44, 46);
+        public static readonly Color PickedBottom = Color.FromArgb(32, 32, 34);
+        public static readonly Color PickedEdge = Color.FromArgb(56, 56, 59);
 
-        static readonly string Semibold = Face("Segoe UI Semibold", "Segoe UI");
-        public static readonly Font Body = Scaling.Font("Segoe UI", 9.5f);
-        public static readonly Font Small = Scaling.Font("Segoe UI", 8.5f);
-        public static readonly Font Help = Scaling.Font("Segoe UI", 9f);
+        // Bahnschrift (Windows' own DIN, there since Windows 10 1709) for the words, Cascadia Mono for figures.
+        static readonly string Words = Face("Bahnschrift", "Segoe UI");
+        static readonly string Semibold = Face("Bahnschrift SemiBold", "Segoe UI Semibold", "Segoe UI");
+        static readonly string MonoFace = Face("Cascadia Mono", "Consolas");
+        public static readonly Font Body = Scaling.Font(Words, 9.5f);
+        public static readonly Font Small = Scaling.Font(Words, 8.5f);
+        public static readonly Font Help = Scaling.Font(Words, 9f);
         public static readonly Font Strong = Scaling.Font(Semibold, 10.5f);
-        public static readonly Font Caption = Scaling.Font(Semibold, 8f);
-        public static readonly Font Head = Scaling.Font(Face("Segoe UI Variable Display Semib", "Segoe UI Semibold", "Segoe UI"), 17f);
-        public static readonly Font Mono = Scaling.Font(Face("Cascadia Mono", "Consolas"), 9f);
+        public static readonly Font Brand = Scaling.Font(Semibold, 12f);
+        public static readonly Font Title = Scaling.Font(Words, 19f);
+        public static readonly Font Mono = Scaling.Font(MonoFace, 9f);
+        // Figures beside a name: render sizes, "RTX 50", "default", the values in the sidebar.
+        public static readonly Font Figures = Scaling.Font(MonoFace, 8f);
 
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr window, string app, string ids);
@@ -283,6 +307,34 @@ namespace Larp
             return Back;
         }
 
+        // A path through `pts` with every corner rounded off by `radius` (closed: the first and last too).
+        // Each corner is cut back along both of its edges and joined by a curve through the cut points.
+        public static GraphicsPath Rounded(PointF[] pts, float radius, bool closed)
+        {
+            Func<PointF, PointF, PointF> toward = (from, to) =>
+            {
+                float dx = to.X - from.X, dy = to.Y - from.Y, len = (float)Math.Sqrt(dx * dx + dy * dy);
+                float t = len < 0.001f ? 0f : Math.Min(radius, len / 2) / len;
+                return new PointF(from.X + dx * t, from.Y + dy * t);
+            };
+            GraphicsPath path = new GraphicsPath();
+            int n = pts.Length;
+            bool started = !closed;
+            PointF last = pts[0];
+            for (int i = closed ? 0 : 1; i < (closed ? n : n - 1); i++)
+            {
+                PointF at = pts[i], a = toward(at, pts[(i - 1 + n) % n]), b = toward(at, pts[(i + 1) % n]);
+                if (started) path.AddLine(last, a);
+                // The quadratic curve a-at-b, as the cubic GDI+ draws.
+                path.AddBezier(a, new PointF(a.X + (at.X - a.X) * 2 / 3, a.Y + (at.Y - a.Y) * 2 / 3),
+                    new PointF(b.X + (at.X - b.X) * 2 / 3, b.Y + (at.Y - b.Y) * 2 / 3), b);
+                started = true;
+                last = b;
+            }
+            if (closed) path.CloseFigure(); else path.AddLine(last, pts[n - 1]);
+            return path;
+        }
+
         public static GraphicsPath Round(Rectangle r, int radius)
         {
             GraphicsPath p = new GraphicsPath();
@@ -314,17 +366,26 @@ namespace Larp
             return new PointF(r.X + (float)(r.Width * u), r.Y + (float)(r.Height * v));
         }
 
-        // The mark: a flame on a tile of the accent colour.
+        // The mark as the windows' icon: a flame on a flat tile of the accent colour, its core cut out.
         public static void Logo(Graphics g, Rectangle r)
         {
             SmoothingMode was = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Rectangle tile = new Rectangle(r.X, r.Y, r.Width - 1, r.Height - 1);
             using (GraphicsPath p = Round(tile, Math.Max(2, r.Width * 10 / 40)))
-            using (LinearGradientBrush b = new LinearGradientBrush(r, Mix(Accent, Color.White, 0.22), Mix(Accent, Color.FromArgb(214, 72, 24), 0.55), 55f))
+            using (SolidBrush b = new SolidBrush(Accent))
                 g.FillPath(b, p);
+            Flame(g, r, OnAccent, Accent);
+            g.SmoothingMode = was;
+        }
+
+        // The flame of the mark in `ink`, its core in `core`, drawn in a square r (the flame takes its middle half).
+        public static void Flame(Graphics g, Rectangle r, Color inkColor, Color coreColor)
+        {
+            SmoothingMode was = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
             using (GraphicsPath flame = new GraphicsPath())
-            using (SolidBrush ink = new SolidBrush(OnAccent))
+            using (SolidBrush ink = new SolidBrush(inkColor))
             {
                 flame.AddBezier(At(r, 0.54, 0.15), At(r, 0.60, 0.33), At(r, 0.78, 0.43), At(r, 0.76, 0.62));
                 flame.AddBezier(At(r, 0.76, 0.62), At(r, 0.74, 0.78), At(r, 0.63, 0.86), At(r, 0.50, 0.86));
@@ -336,7 +397,7 @@ namespace Larp
                 g.FillPath(ink, flame);
             }
             using (GraphicsPath core = new GraphicsPath())
-            using (SolidBrush glow = new SolidBrush(Mix(Accent, Color.White, 0.12)))
+            using (SolidBrush glow = new SolidBrush(coreColor))
             {
                 core.AddBezier(At(r, 0.51, 0.55), At(r, 0.56, 0.62), At(r, 0.62, 0.66), At(r, 0.61, 0.72));
                 core.AddBezier(At(r, 0.61, 0.72), At(r, 0.60, 0.78), At(r, 0.55, 0.80), At(r, 0.50, 0.80));
@@ -348,14 +409,104 @@ namespace Larp
             g.SmoothingMode = was;
         }
 
-        static Icon appIcon;
+        // The value picked, the page shown: a tone step down one neutral, with a hairline.
+        public static void FillPicked(Graphics g, Rectangle r, int radius)
+        {
+            if (r.Width < 2 || r.Height < 2) return;
+            SmoothingMode was = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = Round(r, radius))
+            using (LinearGradientBrush b = new LinearGradientBrush(new Rectangle(r.X, r.Y - 1, r.Width, r.Height + 2), PickedTop, PickedBottom, 90f))
+            using (Pen edge = new Pen(PickedEdge))
+            {
+                g.FillPath(b, p);
+                g.DrawPath(edge, p);
+            }
+            g.SmoothingMode = was;
+        }
 
-        // The mark as the windows' icon (null if it cannot be made).
+        // A page's line icon, drawn on a 24-unit grid into the square r with a 1.5 stroke (lucide's shapes).
+        public static void PageIcon(Graphics g, string name, Rectangle r, Color ink)
+        {
+            float k = r.Width / 24f, x0 = r.X, y0 = r.Y;
+            Func<float, float, PointF> p = (x, y) => new PointF(x0 + x * k, y0 + y * k);
+            SmoothingMode was = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (Pen pen = new Pen(ink, 1.5f * Scaling.Dpi / 96f))
+            {
+                pen.StartCap = pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
+                Action<float, float, float, float> line = (a, b, c, d) => g.DrawLine(pen, p(a, b), p(c, d));
+                // A line through points, its corners rounded; closed back to its start or not.
+                Action<bool, PointF[]> shape = (closed, pts) => { using (GraphicsPath gp = Rounded(pts, 2f * k, closed)) g.DrawPath(pen, gp); };
+                Action<float, float, float, float, float> box = (x, y, w, h, rad) =>
+                {
+                    using (GraphicsPath gp = new GraphicsPath())
+                    {
+                        float dd = 2 * rad * k;
+                        PointF o = p(x, y);
+                        float ww = w * k, hh = h * k;
+                        gp.AddArc(o.X, o.Y, dd, dd, 180, 90); gp.AddArc(o.X + ww - dd, o.Y, dd, dd, 270, 90);
+                        gp.AddArc(o.X + ww - dd, o.Y + hh - dd, dd, dd, 0, 90); gp.AddArc(o.X, o.Y + hh - dd, dd, dd, 90, 90);
+                        gp.CloseFigure();
+                        g.DrawPath(pen, gp);
+                    }
+                };
+                switch (name)
+                {
+                    case "Game":   // a pad
+                        box(2, 6, 20, 12, 5);
+                        line(6, 12, 10, 12); line(8, 10, 8, 14);
+                        line(15, 13, 15.01f, 13); line(18, 11, 18.01f, 11);
+                        break;
+                    case "Display":   // a monitor
+                        box(2, 3, 20, 14, 2);
+                        line(8, 21, 16, 21); line(12, 17, 12, 21);
+                        break;
+                    case "Upscaling":   // arrows out to the corners
+                        shape(false, new PointF[] { p(15, 3), p(21, 3), p(21, 9) });
+                        shape(false, new PointF[] { p(9, 21), p(3, 21), p(3, 15) });
+                        line(21, 3, 14, 10); line(3, 21, 10, 14);
+                        break;
+                    case "Frame generation":   // frames stacked
+                        shape(true, new PointF[] { p(12, 2), p(22, 7), p(12, 12), p(2, 7) });
+                        shape(false, new PointF[] { p(2, 12), p(12, 17), p(22, 12) });
+                        shape(false, new PointF[] { p(2, 17), p(12, 22), p(22, 17) });
+                        break;
+                    case "Picture":   // an image
+                        box(3, 3, 18, 18, 2);
+                        g.DrawEllipse(pen, x0 + 7 * k, y0 + 7 * k, 4 * k, 4 * k);
+                        shape(false, new PointF[] { p(21, 15), p(16, 10), p(5, 21) });
+                        break;
+                    case "Controls":   // a mouse
+                        box(5, 2, 14, 20, 7);
+                        line(12, 6, 12, 10);
+                        break;
+                    case "Folders":   // a folder
+                        shape(true, new PointF[] { p(3, 4), p(9, 4), p(11, 7), p(21, 7), p(21, 19), p(3, 19) });
+                        break;
+                    default:   // sliders
+                        line(21, 4, 14, 4); line(10, 4, 3, 4); line(14, 2, 14, 6);
+                        line(21, 12, 12, 12); line(8, 12, 3, 12); line(8, 10, 8, 14);
+                        line(21, 20, 16, 20); line(12, 20, 3, 20); line(16, 18, 16, 22);
+                        break;
+                }
+            }
+            g.SmoothingMode = was;
+        }
+
+        static Icon appIcon;
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint count);
+
+        // The windows' icon: the exe's own (the DILIH logo, build-launcher.ps1 -win32icon), else the mark drawn
+        // here (null if neither can be had).
         public static Icon AppIcon()
         {
             if (appIcon != null) return appIcon;
             try
             {
+                IntPtr[] large = new IntPtr[1];
+                if (ExtractIconEx(Application.ExecutablePath, 0, large, null, 1) > 0 && large[0] != IntPtr.Zero)
+                    return appIcon = Icon.FromHandle(large[0]);
                 using (Bitmap b = new Bitmap(32, 32))
                 {
                     using (Graphics g = Graphics.FromImage(b)) Logo(g, new Rectangle(0, 0, 32, 32));
@@ -410,19 +561,43 @@ namespace Larp
             return l;
         }
 
-        // The head of a window: the mark, a title and (if any) a line under it. `y` is the mark's top.
-        public static void Header(Control host, int x, int y, string title, string under)
+        // Pixels of the display back to the 96-DPI layout's (a label's measured size, for placing it).
+        public static int Unscaled(int pixels) { return (int)Math.Round(pixels * 96f / Scaling.Dpi); }
+
+        // A label set beside a control of `height` at `y`, its text centred on the control's.
+        public static Label RowLabel(string text, int x, int y, int height)
         {
-            LogoBox logo = new LogoBox();
-            logo.SetBounds(x, y, 40, 40);
-            Label head = Label(title, Head, Text);
-            head.Location = new Point(x + 50, under.Length > 0 ? y - 7 : y + 3);
-            host.Controls.Add(logo);
-            host.Controls.Add(head);
-            if (under.Length == 0) return;
-            Label sub = Label(under, Small, Dim);
-            sub.Location = new Point(x + 53, y + 25);
-            host.Controls.Add(sub);
+            Label l = Label(text, Body, Text);
+            l.Location = new Point(x, y + (height - Unscaled(l.PreferredHeight)) / 2);
+            return l;
+        }
+
+        // A value's name, and the figures after its " · " (a render size) set smaller in the mono face. Returns
+        // where the text ends.
+        public static int DrawName(Graphics g, string name, Font font, Rectangle r, Color ink, Color figures, TextFormatFlags flags)
+        {
+            int dot = name.IndexOf(" · ", StringComparison.Ordinal);
+            if (dot < 0)
+            {
+                TextRenderer.DrawText(g, name, font, r, ink, flags | TextFormatFlags.EndEllipsis);
+                return r.X + TextRenderer.MeasureText(g, name, font, Size.Empty, flags).Width;
+            }
+            string head = name.Substring(0, dot), tail = name.Substring(dot + 3);
+            int w = TextRenderer.MeasureText(g, head, font, Size.Empty, flags).Width;
+            TextRenderer.DrawText(g, head, font, new Rectangle(r.X, r.Y, Math.Min(w, r.Width), r.Height), ink, flags);
+            int x = r.X + w + S(8);
+            if (x >= r.Right) return r.Right;
+            TextRenderer.DrawText(g, tail, Figures, new Rectangle(x, r.Y + 1, r.Right - x, r.Height), figures, flags | TextFormatFlags.EndEllipsis);
+            return x + TextRenderer.MeasureText(g, tail, Figures, Size.Empty, flags).Width;
+        }
+
+        // The width DrawName takes.
+        public static int NameWidth(string name, Font font)
+        {
+            const TextFormatFlags tight = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+            int dot = name.IndexOf(" · ", StringComparison.Ordinal);
+            if (dot < 0) return TextRenderer.MeasureText(name, font, Size.Empty, tight).Width;
+            return TextRenderer.MeasureText(name.Substring(0, dot), font, Size.Empty, tight).Width + S(8) + TextRenderer.MeasureText(name.Substring(dot + 3), Figures, Size.Empty, tight).Width;
         }
     }
 
@@ -475,20 +650,27 @@ namespace Larp
                 edge = fill; ink = Theme.Faint;
             }
             Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
-            Theme.FillRound(g, box, Theme.S(6), fill, edge);
+            Theme.FillRound(g, box, Theme.S(8), fill, edge);
             if (Focused && ShowFocusCues)
                 Theme.FillRound(g, Rectangle.Inflate(box, -Theme.S(3), -Theme.S(3)), Theme.S(4), Color.Empty, kind == ButtonKind.Primary ? Theme.OnAccent : Theme.Accent);
             TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
             Size text = TextRenderer.MeasureText(g, Text, Font, new Size(int.MaxValue, int.MaxValue), flags);
-            int mark = PlayMark ? Theme.S(11) : 0, gap = PlayMark ? Theme.S(9) : 0;
+            int mark = PlayMark ? Theme.S(12) : 0, gap = PlayMark ? Theme.S(9) : 0;
             int left = Math.Max(Theme.S(6), (Width - mark - gap - text.Width) / 2);
             if (PlayMark)
             {
-                int half = Theme.S(6), mid = Height / 2;
+                int half = Theme.S(7), mid = Height / 2;
                 SmoothingMode was = g.SmoothingMode;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
+                // Filled, then traced with a round-joined pen of the same ink: the corners come out soft, not cut.
+                float trace = Theme.S(1) * 1.5f, inset = trace / 2;
                 using (SolidBrush b = new SolidBrush(ink))
-                    g.FillPolygon(b, new PointF[] { new PointF(left, mid - half), new PointF(left + mark, mid), new PointF(left, mid + half) });
+                using (Pen p = new Pen(ink, trace) { LineJoin = LineJoin.Round })
+                using (GraphicsPath tri = Theme.Rounded(new PointF[] { new PointF(left + inset, mid - half + inset), new PointF(left + mark - inset, mid), new PointF(left + inset, mid + half - inset) }, Theme.S(4), true))
+                {
+                    g.FillPath(b, tri);
+                    g.DrawPath(p, tri);
+                }
                 g.SmoothingMode = was;
             }
             TextRenderer.DrawText(g, Text, Font, new Rectangle(left + mark + gap, 0, Width - left - mark - gap - Theme.S(4), Height), ink, flags | TextFormatFlags.EndEllipsis);
@@ -569,8 +751,8 @@ namespace Larp
             int widest = Width, high = 2;
             for (int i = 0; i < Items.Count; i++)
             {
-                int name = TextRenderer.MeasureText(row.Names[i], Font).Width;
-                if (TagOf(i) != null) name += TextRenderer.MeasureText(TagOf(i), Theme.Caption).Width + Theme.S(22);
+                int name = Theme.NameWidth(row.Names[i], Font);
+                if (TagOf(i) != null) name += TextRenderer.MeasureText(TagOf(i), Theme.Figures).Width + Theme.S(12);
                 int note = Note(i) != null ? TextRenderer.MeasureText(Note(i), Theme.Small).Width : 0;
                 widest = Math.Max(widest, Math.Max(name, note) + Theme.S(52));
                 high += GetItemHeight(i);
@@ -588,20 +770,21 @@ namespace Larp
             Color behind = Theme.Behind(Parent);
             g.Clear(behind);
             bool lit = Enabled && (hover || Focused || DroppedDown);
-            Color fill = !Enabled ? Theme.Mix(behind, Theme.Panel, 0.45) : hover ? Theme.Mix(Theme.Panel, Color.White, 0.05) : Theme.Panel;
-            Color edge = !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused || DroppedDown ? Theme.Accent : hover ? Theme.BorderHot : Theme.Border;
-            Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), fill, edge);
+            Color fill = !Enabled ? Theme.Mix(behind, Theme.Panel, 0.45) : hover || DroppedDown ? Theme.Mix(Theme.Panel, Color.White, 0.04) : Theme.Panel;
+            Color edge = !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused && ShowFocusCues && !DroppedDown ? Theme.Accent : lit ? Theme.BorderHot : Theme.Border;
+            Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(8), fill, edge);
             int arrow = Theme.S(28);
             if (SelectedIndex >= 0)
-                TextRenderer.DrawText(g, row.Names[SelectedIndex], Font, new Rectangle(Theme.S(9), 0, Width - Theme.S(9) - arrow, Height),
-                    Enabled ? Theme.Text : Theme.Faint, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                Theme.DrawName(g, row.Names[SelectedIndex], Font, new Rectangle(Theme.S(12), 0, Width - Theme.S(12) - arrow, Height),
+                    Enabled ? Theme.Text : Theme.Faint, Theme.Faint, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
             float cx = Width - arrow / 2f - Theme.S(1), cy = Height / 2f, a = Theme.S(5);
             SmoothingMode was = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             using (Pen pen = new Pen(!Enabled ? Theme.Faint : lit ? Theme.Text : Theme.Dim, Theme.S(2)))
             {
                 pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
-                g.DrawLines(pen, new PointF[] { new PointF(cx - a, cy - a / 2), new PointF(cx, cy + a / 2), new PointF(cx + a, cy - a / 2) });
+                using (GraphicsPath chevron = Theme.Rounded(new PointF[] { new PointF(cx - a, cy - a / 2), new PointF(cx, cy + a / 2), new PointF(cx + a, cy - a / 2) }, Theme.S(2), false))
+                    g.DrawPath(pen, chevron);
             }
             g.SmoothingMode = was;
         }
@@ -613,21 +796,15 @@ namespace Larp
             Rectangle r = e.Bounds;
             using (SolidBrush b = new SolidBrush(Theme.Panel)) g.FillRectangle(b, r);
             if ((e.State & DrawItemState.Selected) != 0)
-                Theme.FillRound(g, new Rectangle(r.X + Theme.S(3), r.Y + Theme.S(2), r.Width - Theme.S(7), r.Height - Theme.S(4)), Theme.S(5), Theme.Mix(Theme.Panel, Theme.Accent, 0.30), Theme.Mix(Theme.Panel, Theme.Accent, 0.55));
+                Theme.FillPicked(g, new Rectangle(r.X + Theme.S(4), r.Y + Theme.S(2), r.Width - Theme.S(8) - 1, r.Height - Theme.S(4) - 1), Theme.S(6));
             const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
             string note = Note(e.Index), tag = TagOf(e.Index);
             // The name's line: the whole row, or its upper part over the line about it.
             Rectangle line = note == null ? r : new Rectangle(r.X, r.Y + Theme.S(4), r.Width, Theme.S(22));
             int x = r.X + Theme.S(12);
-            int name = TextRenderer.MeasureText(g, row.Names[e.Index], Font, Size.Empty, flags).Width;
-            TextRenderer.DrawText(g, row.Names[e.Index], Font, new Rectangle(x, line.Y, name, line.Height), Theme.Text, flags);
+            int end = Theme.DrawName(g, row.Names[e.Index], Font, new Rectangle(x, line.Y, r.Right - x - Theme.S(36), line.Height), Theme.Text, Theme.Dim, flags);
             if (tag != null)
-            {
-                int wide = TextRenderer.MeasureText(g, tag, Theme.Caption, Size.Empty, flags).Width + Theme.S(14);
-                Rectangle pill = new Rectangle(x + name + Theme.S(8), line.Y + (line.Height - Theme.S(18)) / 2, wide, Theme.S(18));
-                Theme.FillRound(g, pill, Theme.S(9), Theme.Mix(Theme.Panel, Theme.Dim, 0.25), Color.Empty);
-                TextRenderer.DrawText(g, tag, Theme.Caption, pill, Theme.Dim, flags | TextFormatFlags.HorizontalCenter);
-            }
+                TextRenderer.DrawText(g, tag, Theme.Figures, new Rectangle(end + Theme.S(12), line.Y + 1, Math.Max(0, r.Right - end - Theme.S(48)), line.Height), Theme.Faint, flags | TextFormatFlags.EndEllipsis);
             if (note != null)
                 TextRenderer.DrawText(g, note, Theme.Small, new Rectangle(x, r.Y + Theme.S(24), r.Width - Theme.S(48), Theme.S(18)), Theme.Dim, flags | TextFormatFlags.EndEllipsis);
             if (e.Index != inUse) return;
@@ -635,10 +812,11 @@ namespace Larp
             float cx = r.Right - Theme.S(20), cy = r.Y + r.Height / 2f, u = Theme.S(1);
             SmoothingMode was = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (Pen pen = new Pen(Theme.Accent, Theme.S(2)))
+            using (Pen pen = new Pen(Theme.Text, Theme.S(2)))
             {
                 pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
-                g.DrawLines(pen, new PointF[] { new PointF(cx - 5 * u, cy), new PointF(cx - u, cy + 4 * u), new PointF(cx + 6 * u, cy - 4 * u) });
+                using (GraphicsPath tick = Theme.Rounded(new PointF[] { new PointF(cx - 5 * u, cy), new PointF(cx - u, cy + 4 * u), new PointF(cx + 6 * u, cy - 4 * u) }, 1.5f * u, false))
+                    g.DrawPath(pen, tick);
             }
             g.SmoothingMode = was;
         }
@@ -724,22 +902,24 @@ namespace Larp
             Graphics g = e.Graphics;
             Color behind = Theme.Behind(Parent);
             g.Clear(behind);
-            Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), Enabled ? Theme.Panel : Theme.Mix(behind, Theme.Panel, 0.45),
+            Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(8), Enabled ? Theme.Panel : Theme.Mix(behind, Theme.Panel, 0.45),
                 !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused && ShowFocusCues ? Theme.Accent : Theme.Border);
             const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
             int n = Row.Values.Length;
             for (int i = 0; i < n; i++)
             {
-                Rectangle seg = Rectangle.FromLTRB(i * Width / n + Theme.S(3), Theme.S(3), (i + 1) * Width / n - Theme.S(3) - 1, Height - Theme.S(3) - 1);
-                if (i == Picked) Theme.FillRound(g, seg, Theme.S(4), Enabled ? Theme.Mix(Theme.Panel, Theme.Accent, 0.30) : Theme.Raised, Enabled ? Theme.Accent : Color.Empty);
-                else if (i == Hover && Enabled) Theme.FillRound(g, seg, Theme.S(4), Theme.Raised, Color.Empty);
-                // The name, and after it the value's tag, smaller.
+                // Inset 2 in a field of radius 8: the segment's corners are 6.
+                Rectangle seg = Rectangle.FromLTRB(i * Width / n + Theme.S(2), Theme.S(2), (i + 1) * Width / n - Theme.S(2) - 1, Height - Theme.S(2) - 1);
+                if (i == Picked && Enabled) Theme.FillPicked(g, seg, Theme.S(6));
+                else if (i == Picked) Theme.FillRound(g, seg, Theme.S(6), Theme.Mix(behind, Theme.Raised, 0.5), Color.Empty);
+                else if (i == Hover && Enabled) Theme.FillRound(g, seg, Theme.S(6), Theme.Mix(Theme.Panel, Theme.Raised, 0.5), Color.Empty);
+                // The name, and after it the value's tag, smaller, in the figures' face.
                 string tag = Row.Tags != null ? Row.Tags[i] : null;
                 int name = TextRenderer.MeasureText(g, Row.Names[i], Font, Size.Empty, flags).Width;
-                int after = tag == null ? 0 : TextRenderer.MeasureText(g, tag, Theme.Caption, Size.Empty, flags).Width + Theme.S(6);
+                int after = tag == null ? 0 : TextRenderer.MeasureText(g, tag, Theme.Figures, Size.Empty, flags).Width + Theme.S(8);
                 int x = seg.X + (seg.Width - name - after) / 2;
                 TextRenderer.DrawText(g, Row.Names[i], Font, new Rectangle(x, 0, name, Height), !Enabled ? Theme.Faint : i == Picked ? Theme.Text : Theme.Dim, flags);
-                if (tag != null) TextRenderer.DrawText(g, tag, Theme.Caption, new Rectangle(x + name + Theme.S(6), 1, after, Height), Theme.Faint, flags);
+                if (tag != null) TextRenderer.DrawText(g, tag, Theme.Figures, new Rectangle(x + name + Theme.S(8), 1, after, Height), Theme.Faint, flags);
             }
         }
     }
@@ -767,12 +947,12 @@ namespace Larp
             g.Clear(Theme.Behind(Parent));
             g.SmoothingMode = SmoothingMode.AntiAlias;
             int mid = Height / 2, zero = Array.IndexOf(Row.Values, Row.Otherwise);
-            Color lit = Enabled ? Theme.Accent : Theme.Faint;
+            Color lit = Enabled ? Theme.Dim : Theme.Faint;
             using (Pen track = new Pen(Enabled ? Theme.Border : Theme.Mix(Theme.Behind(Parent), Theme.Border, 0.6), Theme.S(4)))
             using (Pen filled = new Pen(lit, Theme.S(4)))
             using (SolidBrush dot = new SolidBrush(Theme.Faint))
             using (SolidBrush thumb = new SolidBrush(!Enabled ? Theme.Faint : Hover >= 0 || Focused ? Color.White : Theme.Text))
-            using (Pen ring = new Pen(lit, Theme.S(2)))
+            using (Pen ring = new Pen(Theme.Accent, Theme.S(2)))
             {
                 track.StartCap = track.EndCap = filled.StartCap = filled.EndCap = LineCap.Round;
                 g.DrawLine(track, First, mid, Last, mid);
@@ -782,7 +962,7 @@ namespace Larp
                     if (i != Picked) g.FillEllipse(dot, Stop(i) - Theme.S(1), mid - Theme.S(1), Theme.S(2), Theme.S(2));
                 int r = Theme.S(7);
                 g.FillEllipse(thumb, Stop(Picked) - r, mid - r, 2 * r, 2 * r);
-                if (Enabled && (Picked != zero || (Focused && ShowFocusCues))) g.DrawEllipse(ring, Stop(Picked) - r, mid - r, 2 * r, 2 * r);
+                if (Enabled && Focused && ShowFocusCues) g.DrawEllipse(ring, Stop(Picked) - r, mid - r, 2 * r, 2 * r);
             }
             TextRenderer.DrawText(g, Row.Names[Picked], Font, new Rectangle(Last + Theme.S(18), 0, Width - Last - Theme.S(18), Height),
                 !Enabled ? Theme.Faint : Picked == zero ? Theme.Dim : Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
@@ -811,8 +991,8 @@ namespace Larp
         protected override void OnLayout(LayoutEventArgs e)
         {
             base.OnLayout(e);
-            int side = Theme.S(9);
-            if (Box.Multiline) Box.SetBounds(side, Theme.S(5), Width - side - Theme.S(3), Height - 2 * Theme.S(5));
+            int side = Theme.S(12);
+            if (Box.Multiline) Box.SetBounds(side, Theme.S(6), Width - side - Theme.S(4), Height - 2 * Theme.S(6));
             else Box.SetBounds(side, (Height - Box.Height) / 2, Width - 2 * side, Box.Height);
         }
 
@@ -821,37 +1001,115 @@ namespace Larp
         protected override void OnPaintBackground(PaintEventArgs e)
         {
             e.Graphics.Clear(Theme.Behind(Parent));
-            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), Theme.Panel, Box.Focused && !Box.ReadOnly ? Theme.Accent : Theme.Border);
+            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(8), Theme.Panel, Box.Focused && !Box.ReadOnly ? Theme.Accent : Theme.Border);
         }
     }
 
-    // A card: a rounded surface that groups rows, with a small title.
-    class Section : Panel
+    // A plain area of the window: the sidebar (a hairline on its right edge, and across it at Rules) or the
+    // page beside it.
+    class Area : Panel
     {
-        public Section(string title)
+        readonly bool right;
+        public int[] Rules = new int[0];   // rows of hairlines across, in pixels of the 96-DPI layout
+
+        public Area(Color back, bool right)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = back;
+            this.right = right;
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            e.Graphics.Clear(BackColor);
+            using (Pen p = new Pen(Theme.Line, 1))
+            {
+                if (right) e.Graphics.DrawLine(p, Width - 1, 0, Width - 1, Height);
+                foreach (int y in Rules) e.Graphics.DrawLine(p, 0, Theme.S(y), Width - (right ? 1 : 0), Theme.S(y));
+            }
+        }
+    }
+
+    // A card: a rounded surface a step above the page, with a hairline edge. What it holds sits on Surface.
+    class Card : Panel
+    {
+        public Card()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             BackColor = Theme.Surface;
-            if (title.Length == 0) return;
-            Label l = Theme.Label(title.ToUpperInvariant(), Theme.Caption, Theme.Faint);
-            l.Location = new Point(18, 13);
-            Controls.Add(l);
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
             e.Graphics.Clear(Theme.Behind(Parent));
-            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(8), Theme.Surface, Theme.Border);
+            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(14), Theme.Surface, Theme.Border);
         }
     }
 
-    // The card that explains the setting in hand: its name and its text, which scrolls when it is long.
-    class HelpPane : Section
+    // A page's entry in the sidebar: its icon, its name and (if any) the value it is set to, in figures. The
+    // page shown sits on the picked step.
+    class NavButton : Control
     {
+        bool hover, current;
+        string meta = "";
+        public event EventHandler Picked;
+
+        public NavButton(string text)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            Text = text; Font = Theme.Body; TabStop = true;
+            Cursor = Cursors.Hand;
+        }
+
+        public bool Current { get { return current; } set { current = value; Invalidate(); } }
+        public string Meta { get { return meta; } set { if (value != meta) { meta = value ?? ""; Invalidate(); } } }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Picked != null) Picked(this, e);
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if ((e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) && Picked != null) Picked(this, e);
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Color behind = Theme.Behind(Parent);
+            g.Clear(behind);
+            Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (current) Theme.FillPicked(g, box, Theme.S(8));
+            else if (hover) Theme.FillRound(g, box, Theme.S(8), Theme.Mix(behind, Theme.PickedBottom, 0.6), Color.Empty);
+            if (Focused && ShowFocusCues) Theme.FillRound(g, box, Theme.S(8), Color.Empty, Theme.Accent);
+            bool lit = current || hover;
+            int icon = Theme.S(18);
+            Theme.PageIcon(g, Text, new Rectangle(Theme.S(12), (Height - icon) / 2, icon, icon), lit ? Theme.Text : Theme.Dim);
+            const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+            int metaW = meta.Length == 0 ? 0 : TextRenderer.MeasureText(g, meta, Theme.Figures, Size.Empty, flags).Width;
+            if (metaW > 0) TextRenderer.DrawText(g, meta, Theme.Figures, new Rectangle(Width - Theme.S(12) - metaW, 1, metaW, Height), Theme.Faint, flags);
+            int x = Theme.S(40);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(x, 0, Width - x - Theme.S(12) - (metaW > 0 ? metaW + Theme.S(8) : 0), Height), lit ? Theme.Text : Theme.Dim, flags | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // What the setting in hand does: its name and its text, which scrolls when it is long. A card under the
+    // page's rows.
+    class HelpPane : Card
+    {
+        public const string Hint = "Select a setting to read what it does. A right click on a setting puts it back to its default.";
         readonly Label heading, body;
         readonly Panel scroll = new Panel();
 
-        public HelpPane() : base("Help")
+        public HelpPane()
         {
             heading = Theme.Label("", Theme.Strong, Theme.Text);
             heading.AutoSize = false; heading.AutoEllipsis = true;
@@ -864,21 +1122,21 @@ namespace Larp
             scroll.Layout += delegate { Wrap(); };
             Controls.Add(heading);
             Controls.Add(scroll);
-            Set("Settings", "Select a setting to read what it does. A right click on a setting puts it back to its default.");
+            Set("Settings", Hint);
         }
 
         // In pixels of the 96-DPI layout, before the form is scaled.
         public void Place(int x, int y, int width, int height)
         {
             SetBounds(x, y, width, height);
-            heading.SetBounds(18, 36, width - 36, 24);
-            scroll.SetBounds(18, 66, width - 18 - 5, height - 66 - 12);
+            heading.SetBounds(20, 16, width - 40, 24);
+            scroll.SetBounds(20, 44, width - 24, height - 44 - 12);
         }
 
         // The text's lines end before the place of the scroll bar.
         void Wrap()
         {
-            int width = Math.Max(60, scroll.Width - SystemInformation.VerticalScrollBarWidth - Theme.S(6));
+            int width = Math.Max(60, scroll.Width - SystemInformation.VerticalScrollBarWidth - Theme.S(4));
             if (body.MaximumSize.Width != width || body.MaximumSize.Height != 0) body.MaximumSize = new Size(width, 0);
         }
 
@@ -890,7 +1148,7 @@ namespace Larp
         }
     }
 
-    // The mark, as a control.
+    // The mark beside the name: the flame alone, in the accent, its core cut out.
     class LogoBox : Control
     {
         public LogoBox()
@@ -901,9 +1159,11 @@ namespace Larp
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.Clear(Theme.Behind(Parent));
-            int side = Math.Min(Width, Height);
-            Theme.Logo(e.Graphics, new Rectangle(0, 0, side, side));
+            Color behind = Theme.Behind(Parent);
+            e.Graphics.Clear(behind);
+            // The flame is 0.71 of its square's height: a square of 1.4 times the box fills the box's height.
+            int side = Math.Min(Width, Height), big = side * 7 / 5;
+            Theme.Flame(e.Graphics, new Rectangle((side - big) / 2, (side - big) / 2, big, big), Theme.Accent, behind);
         }
     }
 
@@ -917,13 +1177,17 @@ namespace Larp
         bool filling;
         readonly HelpPane help;   // the card with the text of the setting in hand: the window's
         readonly ToolTip tips = new ToolTip();
-        public const int LabelWidth = 124, RowPitch = 32;
-        public event Action<Opt> Changed;
+        readonly Dictionary<string, Label> labels = new Dictionary<string, Label>();
+        public const int LabelWidth = 140, RowHeight = 28, RowPitch = 36;
+        readonly Action changed;
 
-        public OptionsPanel(Store store, HelpPane help, int width, Opt[] list)
+        // `changed`: after a row's new value is in the store. Every window's panel writes the game's
+        // settings.ini there (a panel that did not lost its choice to the file's old value: Advanced, 1.2.x).
+        public OptionsPanel(Store store, HelpPane help, int width, Opt[] list, Action changed)
         {
             this.store = store;
             this.help = help;
+            this.changed = changed;
             options = list;
             BackColor = Theme.Surface;
             Width = width;
@@ -931,11 +1195,10 @@ namespace Larp
             foreach (Opt o in options)
             {
                 Opt row = o;
-                Label l = Theme.Label(o.Label, Theme.Body, Theme.Text);
-                l.Location = new Point(0, y + 5);
+                Label l = Theme.RowLabel(o.Label, 0, y, RowHeight);
                 Controls.Add(l);
                 Control c = o.Kind == Kind.Slider ? new Slider(o) : o.Kind == Kind.Segments ? (Control)new Segmented(o) : new ThemedCombo(o);
-                c.SetBounds(LabelWidth, y, width - LabelWidth, 28);
+                c.SetBounds(LabelWidth, y, width - LabelWidth, RowHeight);
                 IPick pick = (IPick)c;
                 pick.PickedChanged += delegate { OnPick(row, pick.Picked); };
                 c.Enter += delegate { help.Set(row.Label, row.Hint); };
@@ -946,12 +1209,13 @@ namespace Larp
                 c.MouseUp += reset;
                 l.MouseUp += reset;
                 // A greyed-out control shows no tooltip of its own: the label carries it.
-                if (o.Disabled != null) { tips.SetToolTip(l, o.Disabled); c.Enabled = false; }
+                if (o.Disabled != null) { tips.SetToolTip(l, o.Disabled); c.Enabled = false; l.ForeColor = Theme.Faint; }
                 Controls.Add(c);
                 picks[o.Key] = pick;
+                labels[o.Key] = l;
                 y += RowPitch;
             }
-            Height = y - (RowPitch - 28);
+            Height = y - (RowPitch - RowHeight);
             Fill();
         }
 
@@ -963,7 +1227,8 @@ namespace Larp
             {
                 IPick pick = picks[o.Key];
                 if (o.NamesFor != null) o.Names = o.NamesFor(store);
-                pick.Picked = Array.IndexOf(o.Values, o.Of(store));
+                int at = Array.IndexOf(o.Values, o.Of(store));
+                pick.Picked = at < 0 && o.Custom != null ? Array.IndexOf(o.Values, "custom") : at;
                 ((Control)pick).Invalidate();
             }
             filling = false;
@@ -972,10 +1237,31 @@ namespace Larp
         void OnPick(Opt o, int at)
         {
             if (filling || at < 0) return;
-            store.Set(o.Key, o.Values[at]);
+            string v = o.Values[at];
+            if (v == "custom" && o.Custom != null)
+            {
+                v = o.Custom(o.Of(store));
+                if (v == null) { Fill(); return; }
+            }
+            store.Set(o.Key, v);
             store.Save();
             help.Set(o.Label, o.Hint);
-            if (Changed != null) Changed(o);
+            changed();
         }
+
+        // The rows greyed out or not again, after a row's Disabled changed (the Controls page, by the pad found).
+        public void Grey()
+        {
+            foreach (Opt o in options)
+            {
+                ((Control)picks[o.Key]).Enabled = o.Disabled == null;
+                labels[o.Key].ForeColor = o.Disabled == null ? Theme.Text : Theme.Faint;
+                tips.SetToolTip(labels[o.Key], o.Disabled);
+            }
+        }
+
+        // A row's control, by the row's key: which value it shows, and picking one as the player does.
+        public int Picked(string key) { return picks[key].Picked; }
+        public void Pick(string key, int at) { picks[key].Picked = at; }
     }
 }

@@ -20,7 +20,9 @@
 #                   bin\shader-replace (larp stops at its start without the folder); the translator's output runs.
 #   -Runtime <folder>
 #                   laid out as CNF's bin\ (default %USERPROFILE%\larp-play\bin, read only): D3D12\ (Agility SDK,
-#                   the version agility.rs names), dlss\, fsr\
+#                   the version agility.rs names), dlss\, fsr\, streamline\ (NVIDIA Streamline SDK 2.14: sl.*.dll and
+#                   nvngx_dlssg.dll, for the Skodar frame generator), fonts\ (the overlay's three fonts, as
+#                   scripts\get-runtime.ps1 puts them there: checked against the same SHA-256)
 #   -VcRedist <folder>
 #                   the Visual C++ runtime (default: the newest x64 Microsoft.VC*.CRT of the installed Visual Studio)
 #   -Contact <text> how to ask for the source, in SOURCE-OFFER.txt (default: in the channel or server the
@@ -91,10 +93,8 @@ if (-not $VcRedist) {
     if (-not $VcRedist) { throw 'no Visual C++ redistributable in the installed Visual Studio: name one with -VcRedist' }
 }
 
-# The launcher and larp.exe, built in the checkout (the build also compiles the replacement shaders into
-# <checkout>\target\shader-replace).
-& (Join-Path $BuildDir 'scripts\build-launcher.ps1')
-$launcher = Join-Path $BuildDir 'target\launcher\larp-launcher.exe'
+# larp.exe and the launcher, built in the checkout (larp's build also compiles the replacement shaders into
+# <checkout>\target\shader-replace, and makes the icon the launcher's build takes, target\icon\larp.ico).
 # Source paths in the program's messages: the checkout's as '.', the cargo registry's as '~'.
 $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$BuildDir=."
 Push-Location $BuildDir
@@ -103,6 +103,8 @@ try { & cargo build --release --locked -p larp --target-dir (Join-Path $BuildDir
 finally { Pop-Location; Remove-Item Env:RUSTFLAGS; $ErrorActionPreference = 'Stop' }
 if ($built -ne 0) { throw 'larp did not build' }
 $larp = Join-Path $BuildDir 'target\release\larp.exe'
+& (Join-Path $BuildDir 'scripts\build-launcher.ps1')
+$launcher = Join-Path $BuildDir 'target\launcher\larp-launcher.exe'
 
 # No path of this PC's user in either program, as 8-bit or UTF-16 text (the strings check).
 $userPath = '[A-Za-z]:[\\/]+Users[\\/]+' + [regex]::Escape($env:USERNAME) + '\b'
@@ -120,13 +122,38 @@ Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 $bin = Join-Path $dir 'bin'
 New-Item -ItemType Directory $dir | Out-Null
 Copy-Item (Join-Path $here 'package\*') $dir -Recurse
-foreach ($d in 'D3D12', 'dlss', 'fsr', 'shader-replace') { New-Item -ItemType Directory -Force (Join-Path $bin $d) | Out-Null }
+# The default keyboard and mouse layout (the owner's keymap; larp.exe has the same built in) as controls.ini,
+# which larp reads from the package's folder; the repository keeps it as keymap.txt (.ini is not an allowed type).
+Copy-Item (Join-Path $BuildDir 'crates\larp-hle\src\modules\gameinput\keymap.txt') (Join-Path $dir 'controls.ini')
+foreach ($d in 'D3D12', 'dlss', 'fsr', 'streamline', 'shader-replace', 'fonts') { New-Item -ItemType Directory -Force (Join-Path $bin $d) | Out-Null }
+# The overlay's fonts (SIL OFL 1.1; licenses\fonts): the official files get-runtime.ps1 pins, by the same SHA-256.
+$fontSha = [ordered]@{
+    'ChakraPetch-SemiBold.ttf' = '45264DE3204DDBD5FB3E14A2402ACD5C630D16650AE5FC221D2C52DA46A6734B'
+    'InterVariable.ttf'        = '29160A80FF49DDCAB2C97711247E08B1FAB27A484A329CE8B813D820DC559031'
+    'JetBrainsMono-Bold.ttf'   = '5590990C82E097397517F275F430AF4546E1C45CFF408BDE4255DAD142479DCB'
+}
+foreach ($f in $fontSha.Keys) {
+    $src = Join-Path $Runtime "fonts\$f"
+    if (-not (Test-Path $src)) { throw "no $f in $Runtime\fonts (scripts\get-runtime.ps1 -Target $Runtime fetches it)" }
+    if ((Get-FileHash $src -Algorithm SHA256).Hash -ne $fontSha[$f]) { throw "$src is not the official file (SHA-256 differs)" }
+    Copy-Item $src (Join-Path $bin 'fonts')
+}
 Copy-Item $larp $bin
 Copy-Item $launcher $dir
 foreach ($f in 'LICENSE', 'CREDITS.md', 'CHANGELOG.md') { Copy-Item (Join-Path $BuildDir $f) $dir }
 Copy-Item (Join-Path $Runtime 'D3D12\D3D12Core.dll'), (Join-Path $Runtime 'D3D12\d3d12SDKLayers.dll') (Join-Path $bin 'D3D12')
 Copy-Item (Join-Path $Runtime 'dlss\nvngx_dlss*.dll') (Join-Path $bin 'dlss')
 Copy-Item (Join-Path $Runtime 'fsr\amd_fidelityfx_*_dx12.dll') (Join-Path $bin 'fsr')
+# NVIDIA Streamline (MIT; nvngx_dlssg under the DLSS licence) for the Skodar frame generator (owner 2026-12-06:
+# "ship streamline with it"): the six files it loads, each signed by NVIDIA.
+$slFiles = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll'
+foreach ($f in $slFiles) {
+    $src = Join-Path $Runtime "streamline\$f"
+    if (-not (Test-Path $src)) { throw "no $f in $Runtime\streamline (NVIDIA Streamline SDK 2.14 bin\x64)" }
+    $sig = Get-AuthenticodeSignature $src
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'NVIDIA Corporation') { throw "$src is not signed by NVIDIA" }
+    Copy-Item $src (Join-Path $bin 'streamline')
+}
 foreach ($f in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') { Copy-Item (Join-Path $VcRedist $f) $bin }
 # SDL3 (zlib): DualShock 4 / DualSense pads; without it larp sees XInput pads only.
 if (-not (Test-Path (Join-Path $Runtime 'SDL3.dll'))) { throw "no SDL3.dll in $Runtime (the official SDL3 win32-x64 release)" }
@@ -134,12 +161,14 @@ Copy-Item (Join-Path $Runtime 'SDL3.dll') $bin
 
 # Licences: the runtime's come with package\licenses; ours (compiled into larp.exe) from the checkout.
 $lic = Join-Path $dir 'licenses'
-foreach ($part in 'D3D12', 'dlss', 'fsr', 'vcruntime', 'sdl') {
+foreach ($part in 'D3D12', 'dlss', 'fsr', 'vcruntime', 'sdl', 'streamline', 'fonts', 'fontdue', 'libdeflate') {
     if (-not (Get-ChildItem -File (Join-Path $lic $part) -ErrorAction SilentlyContinue)) { throw "no licence text in package\licenses\$part" }
 }
-New-Item -ItemType Directory -Force (Join-Path $lic 'd3d12ma'), (Join-Path $lic 'nis') | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $lic 'd3d12ma'), (Join-Path $lic 'nis'), (Join-Path $lic 'native-truekeys') | Out-Null
 Copy-Item (Join-Path $BuildDir 'crates\larp-gpu\d3d12ma\LICENSE.txt'), (Join-Path $BuildDir 'crates\larp-gpu\d3d12ma\NOTICES.txt') (Join-Path $lic 'd3d12ma')
 Copy-Item (Join-Path $BuildDir 'crates\larp-gpu\src\nis\LICENSE.txt') (Join-Path $lic 'nis')
+# Night6767's native-truekeys (MIT): the native keyboard and mouse in larp.exe (crates\larp-hle\src\native_input.rs).
+Copy-Item (Join-Path $BuildDir 'crates\larp-hle\native-truekeys-LICENSE.txt') (Join-Path $lic 'native-truekeys\LICENSE.txt')
 
 # Replacement shaders: the outputs of today's sources only (the build never deletes an output whose source went).
 $shaderCount = 0
@@ -218,11 +247,13 @@ function Get-Version([string]$file) { (Get-Item (Join-Path $bin $file)).VersionI
 
 # Every file against the allowlist: no game data, no preview runtime, no cache, save or log.
 $allowed = @(
-    '^(README\.txt|HOW-TO-PLAY\.txt|BUILD\.txt|SOURCE-OFFER\.txt|LICENSE|CREDITS\.md|CHANGELOG\.md|options\.ini|configure\.cmd|series-[sx]\.cmd|larp-launcher\.exe)$'
+    '^(README\.txt|HOW-TO-PLAY\.txt|BUILD\.txt|SOURCE-OFFER\.txt|LICENSE|CREDITS\.md|CHANGELOG\.md|options\.ini|configure\.cmd|series-[sx]\.cmd|larp-launcher\.exe|controls\.ini)$'
     '^bin\\(larp\.exe|launch\.ps1|configure\.ps1|msvcp140\.dll|vcruntime140(_1)?\.dll|SDL3\.dll)$'
     '^bin\\D3D12\\(D3D12Core|d3d12SDKLayers)\.dll$'
     '^bin\\dlss\\nvngx_dlss[dg]?\.dll$'
+    '^bin\\streamline\\(sl\.(interposer|common|dlss_g|reflex|pcl)|nvngx_dlssg)\.dll$'
     '^bin\\fsr\\amd_fidelityfx_(loader|upscaler|framegeneration)_dx12\.dll$'
+    '^bin\\fonts\\(ChakraPetch-SemiBold|InterVariable|JetBrainsMono-Bold)\.ttf$'
     '^bin\\shader-replace\\[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$'
     '^licenses\\SOURCES\.txt$'
     '^licenses\\[^\\]+\\[^\\.]+(\.(txt|md|rtf|pdf|html?))?$'

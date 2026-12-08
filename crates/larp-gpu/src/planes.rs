@@ -11,15 +11,19 @@
 //! console's display lays them over each other.
 //!
 //! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, in the order the title
-//! gives them, the first as it is and each later one blended over what is
-//! there by its alpha. The blend takes the plane's colours as already
+//! all of it, stretched if it is of another size, the base plane as it is
+//! and each other one, in the order the title gives them, blended over what
+//! is there by its alpha. The blend takes the plane's colours as already
 //! weighted by its alpha (one, one minus alpha): that is what blending
 //! interface elements into a cleared target leaves in it.
 //!
+//! The base is the first plane, except under an HDR output mode with two
+//! planes: there `frame_end` gives the interface first (sRGB, 8 bits) and
+//! the scene second (HDR10 colour space, 10 bits), and the scene is the
+//! base, the interface blended over it (`queue::base_plane`).
+//!
 //! Not read in the title: the blend its own one-plane path uses for the
-//! same picture, and the order under an HDR output mode, where `frame_end`
-//! gives the interface first (the layer reports no such mode).
+//! same picture.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -59,15 +63,18 @@ float3 linear_to_pq(float3 nits) {
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
+        float alpha = saturate(col.a);
+        float3 straight = col.rgb / max(alpha, 1e-4);
+        float3 lin709 = pow(saturate(straight), 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
+        col.a = alpha;
         return col;
     }
     if (exposure_mul != 1.0) {
@@ -333,6 +340,23 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// The 16:9 UI plane's place in `vp` on a native output of `size`: as high as
+/// the picture and centered on a wider one (21:9, 32:9), as wide and centered on
+/// a narrower one (16:10), so none of it is cut off.
+fn ui_viewport(mut vp: D3D12_VIEWPORT, size: [u32; 2]) -> D3D12_VIEWPORT {
+    let (w9, h16) = (size[0] as f32 * 9.0, size[1] as f32 * 16.0);
+    if w9 >= h16 {
+        let width = vp.Width * h16 / w9;
+        vp.TopLeftX += (vp.Width - width) * 0.5;
+        vp.Width = width;
+    } else {
+        let height = vp.Height * w9 / h16;
+        vp.TopLeftY += (vp.Height - height) * 0.5;
+        vp.Height = height;
+    }
+    vp
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -391,9 +415,7 @@ pub(crate) fn record(
             && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
+                vp = ui_viewport(vp, size);
             }
         }
         if !blend && window_viewport.is_some() {
@@ -414,6 +436,13 @@ mod tests {
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
+        let full = |w: u32, h: u32| D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+        let ui = ui_viewport(full(3440, 1440), [3440, 1440]);
+        assert_eq!((ui.TopLeftX, ui.Width, ui.Height), (440.0, 2560.0, 1440.0));
+        let ui = ui_viewport(full(1920, 1200), [1920, 1200]);
+        assert_eq!((ui.TopLeftY, ui.Width, ui.Height), (60.0, 1920.0, 1080.0));
+        let ui = ui_viewport(full(3200, 1800), [3200, 1800]);
+        assert_eq!((ui.TopLeftX, ui.TopLeftY, ui.Width, ui.Height), (0.0, 0.0, 3200.0, 1800.0));
         assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
         assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
         // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080
@@ -425,5 +454,12 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn pq_and_scrgb_plane_shader_compiles_with_fxc() {
+        use windows::core::s;
+        assert!(crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).is_ok());
+        assert!(crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).is_ok());
     }
 }

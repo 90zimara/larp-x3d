@@ -60,6 +60,9 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+/// `LARP_HEAPFEED_SHARDS`: announcements under several locks by stripe.
+mod lanes;
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -374,6 +377,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             drop(made);
             return false;
         }
+        // (With lanes: none queues or finds the range until it is set.)
+        let lanes = lanes::hold_all();
         #[cfg(feature = "diagnostics")]
         if check_on() {
             feed.model = Some(vec![0; end - start]);
@@ -383,6 +388,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             {
                 feed.model = None;
             }
+            drop(lanes);
             drop(feed);
             drop(made.take());
             match want.make() {
@@ -408,6 +414,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
+        drop(lanes);
         drop(feed);
         drop(made);
         tracing::info!(
@@ -490,6 +497,9 @@ pub fn written(address: usize, len: usize, event: Event) {
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
         return;
+    }
+    if lanes::count_in_use() > 1 {
+        return lanes::written(address, end, len, event);
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -583,7 +593,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    lanes::cards_own(&joined);
+    feed.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1608,10 +1620,12 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
+        let mut queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
+        // After the feed's own (the first fill), under its lock.
+        lanes::drain(&mut queued, number);
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1632,10 +1646,12 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
+        let mut queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
+        // After the feed's own (the first fill), under its lock.
+        lanes::drain(&mut queued, number);
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };

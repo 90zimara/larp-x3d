@@ -1,4 +1,4 @@
-larp-dilih 1.2.1 - how to play
+larp-dilih 1.2.2 - how to play
 ================================
 
 You need your own copy of the game (the Xbox Series files, with game_scarlett_master.exe).
@@ -24,7 +24,7 @@ First start
 4. Before the first Play the launcher prepares the game's shaders ("Precompile shaders").
    This takes a while the first time (several minutes, longer on fewer CPU cores) and shows a
    progress bar. It only redoes work after an update or a settings change. You can also run it
-   any time with the "Precompile shaders" button under Advanced.
+   any time with the "Precompile shaders" button on the Advanced page.
 5. The game starts. The first load into the world is the slowest; later starts are much faster.
 
 Controls
@@ -38,12 +38,14 @@ Good to know
 - Ray-traced sun shadows are Medium at least (the game's own value is Low).
 - Blocky square patches on lit floors, walls or people: see ISSUES.md (known bug, workarounds there).
 - Picture options in the launcher (all off by default): sharpening, luma sharpen, vibrance,
-  vignette; the DLSS sharpener (NIS or CAS) is under Advanced.
+  vignette; the DLSS sharpener (NIS or CAS) is on the Upscaling page.
 - Your saves and settings are in data\ beside the launcher; shader caches are in cache\.
 
 Updating to a newer version
-Unzip the new version into a new folder, then move data\ and cache\ (and game-dir.txt if there is
-one) from the old folder into it.
+Unzip the new version into a new folder (next to the old one), then start its larp-launcher.exe.
+It asks "Bring over your settings, saves and shaders?": press Yes, then Bring over. (Later: the
+Folders page, "Bring over from an older version...".) Your saves, settings, shaders and own
+controls come over; nothing in the old folder is deleted.
 
 If something goes wrong
 - The game closes or the screen freezes: update your graphics driver first, then try again.

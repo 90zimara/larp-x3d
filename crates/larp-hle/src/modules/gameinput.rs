@@ -35,24 +35,32 @@ mod binds;
 pub(crate) mod menumouse;
 pub(crate) mod mnk;
 mod mouse;
+mod padcursor;
 pub(crate) use mnk::aim_settings;
-pub(crate) use mouse::{direct_aim, setting};
+pub(crate) use mouse::{direct_aim, look_scale, mouse_captured, native_bindings_text, set_mouse_sens, setting};
 
 /// The F10 settings menu has the input.
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
+mod haptics;
 mod playstation;
+mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+mod taps;
 
-/// The keys the key-cap prompts show for each pad control: `controls.ini`'s (or
-/// its defaults), unless pads only (`LARP_CONTROLS=pad`) or Darner's
-/// `bindings.ini` (`LARP_MNK_BINDINGS`) has the keyboard; `None` then.
-pub fn prompt_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
-    let ours = mouse::controls_mode() != mouse::ControlsMode::Pad && std::env::var_os("LARP_MNK_BINDINGS").is_none();
-    ours.then(mouse::bound_keys)
+/// The keys the key-cap prompts show for each pad control, a list a situation:
+/// Darner's `bindings.ini`'s where it has the keyboard (`LARP_MNK_BINDINGS`; one
+/// list, the first key bound to each control, the sprint key for running;
+/// larp-frontier), else `controls.ini`'s (or its defaults) for each of its
+/// situations; `None` with pads only (`LARP_CONTROLS=pad`).
+pub fn prompt_keys() -> Option<Vec<Vec<(larp_core::pad::PadControl, Vec<u8>)>>> {
+    if mnk::enabled() {
+        return mnk::prompt_keys().map(|keys| vec![keys]);
+    }
+    (mouse::controls_mode() != mouse::ControlsMode::Pad).then(mouse::bound_keys)
 }
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
@@ -60,9 +68,61 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
+/// Installs the DualSense hooks: the adaptive triggers, light bar, R2 notch and PS5 rumble curve
+/// (`ds_triggers`, on by default while a DualSense is connected) and the haptics (`ds_haptics`, off
+/// by default), and a console handler so Ctrl+C or closing the console releases the triggers
+/// (larp 1.2.0, by way of larp-frontier).
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
+    haptics::install();
+    console_release();
+}
+
+/// Lets go of the pads before the process ends: DualSense triggers released (`0x05`), every
+/// motor still, the haptics stopped (larp 1.2.0's #875, by way of larp-frontier). For every way
+/// out (the title's exit, a window close, a GPU failure, Ctrl+C); more than once is fine, and
+/// before the pads were ever opened it does next to nothing.
+pub fn shutdown() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        haptics::stop();
+        playstation::release();
+        sdl::release();
+        // The rumble thread stops XInput's motors at its next turn (8 ms; `Hub::rumble`).
+        std::thread::sleep(POLL * 2);
+    });
+}
+
+/// Ctrl+C, Ctrl+Break and closing the console run [`shutdown`] before the default handler ends us.
+fn console_release() {
+    unsafe extern "system" fn on_ctrl(kind: u32) -> windows_sys::core::BOOL {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if kind <= 2 {
+            shutdown();
+        }
+        0
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: a handler for the process's lifetime.
+    ONCE.call_once(|| unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1);
+    });
+}
+
+/// `pad_rumble` (`LARP_RUMBLE`): the pads' motors, on unless `off` (or `0`).
+fn rumble_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let given = std::env::var("LARP_RUMBLE").ok().or_else(|| crate::settings::chosen("pad_rumble").map(str::to_owned));
+        !given.is_some_and(|v| matches!(v.trim(), "off" | "0"))
+    });
+    *ON
+}
+
+/// `larp pads` (`--test`): the host's pads, a line each to `say`, for the launcher's Controls page
+/// and support; with `test` each rumbles and a PlayStation pad shows the game's light bar colours.
+/// See [`sdl::pads`].
+pub fn list_pads(test: bool, say: &mut dyn FnMut(&str)) {
+    sdl::pads(test, say);
 }
 
 /// The documented errors.
@@ -148,6 +208,27 @@ impl PadState {
     }
 }
 
+/// Whether a stick of `pad` was pushed past half way since the last poll
+/// (`held`: it was at the last poll; updated). From larp-frontier, after
+/// DelusionFix 1.6.0.
+fn stick_pushed(held: &mut bool, pad: &PadState) -> bool {
+    let now = [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > 0.5);
+    let pushed = now && !*held;
+    *held = now;
+    pushed
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_stick_counts_once() {
+    let mut held = false;
+    let pad = PadState { left_x: 0.8, ..Default::default() };
+    assert!(stick_pushed(&mut held, &pad));
+    assert!(!stick_pushed(&mut held, &pad), "held: not again");
+    assert!(!stick_pushed(&mut held, &PadState::default()));
+    assert!(stick_pushed(&mut held, &pad), "pushed anew");
+}
+
 /// A pad of the host's (not the script, not the keyboard) is the device in use: set when one
 /// presses something new ([`taken_by_pad`]), cleared when the keyboard or a mouse button is used
 /// (`mouse::handle_window_message`). Before 1.1 it was set once for the whole run, so a pad's
@@ -197,8 +278,7 @@ impl Packets {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
-            HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
-            HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+            stats::host_packet(slot, steps);
         }
         // A line per press and release, with the log's own time: beside
         // the kernel's time for the same event (`evtest` on the pad) it
@@ -314,16 +394,21 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// The performance panel's keys, F1 and F9 (`larp_gpu::overlay::perf`):
+/// each press shows or hides the panel. The title is not given them (nor
+/// are controls.ini's bindings). F1 stays the first-person key's if
+/// `LARP_FIRST_PERSON_KEY=F1` asks for it.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F1: u8 = 0x70;
     const F9: u8 = 0x78;
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9);
+    let f1 = first_person_key() != Some(F1);
+    let ours = |vk: u8| vk == F9 || (f1 && vk == F1);
+    let held = keys.iter().any(|k| ours(k.virtual_key));
     if HELD.swap(held, Ordering::Relaxed) != held && held {
         larp_gpu::overlay::perf::toggle();
     }
-    keys.retain(|k| k.virtual_key != F9);
+    keys.retain(|k| !ours(k.virtual_key));
     keys
 }
 
@@ -358,8 +443,8 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// input the title gets a pad at rest and no keys.
 fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
-    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 10] = [
+    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down, Delete, Backspace.
+    const KEYS: [(u8, u32); 12] = [
         (0x79, menu::TOGGLE),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
@@ -370,8 +455,10 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
         (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
+        (0x2E, menu::DEFAULT),
+        (0x08, menu::DEFAULT),
     ];
-    const BUTTONS: [(u32, u32); 8] = [
+    const BUTTONS: [(u32, u32); 9] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
         (LEFT, menu::LEFT),
@@ -380,6 +467,7 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
         (B, menu::BACK),
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
+        (Y, menu::DEFAULT),
     ];
     let mut held = KEYS
         .iter()
@@ -631,6 +719,10 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Key and mouse-button taps kept until the title reads the pad ([`taps`]).
+    taps: taps::Taps,
+    /// A host pad's stick was past half way at the last poll ([`stick_pushed`]).
+    stick_held: bool,
 }
 
 pub struct Hub {
@@ -682,6 +774,8 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                taps: Default::default(),
+                stick_held: false,
             }),
             returned: Condvar::new(),
         }));
@@ -711,22 +805,36 @@ impl Hub {
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
+            let mut last = (0, false);
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble();
+                hub.rumble(&mut last);
             }
         });
         hub
     }
 
     /// Sets on the host the newest motor levels the title asked for since
-    /// the last time, on every host pad: they are all the one pad's.
-    fn rumble(&self) {
+    /// the last time, on every host pad: they are all the one pad's. With
+    /// rumble off (`pad_rumble`), the game not in front or ending, the
+    /// motors are stopped once; the levels asked for last come back with the
+    /// focus. `last`: those levels, and whether the motors are held still.
+    fn rumble(&self, last: &mut (u64, bool)) {
         let wanted = self.rumble.swap(0, Ordering::Relaxed);
         if wanted & RUMBLE_SET != 0 {
+            last.0 = wanted;
+        }
+        let still = !rumble_on() || playstation::let_go();
+        let send = if still {
+            (!last.1).then_some(0)
+        } else {
+            (wanted & RUMBLE_SET != 0 || last.1).then_some(last.0)
+        };
+        last.1 = still;
+        if let Some(levels) = send {
             let mut rumbler = lock(&self.rumbler);
             for slot in 0..PADS {
-                rumbler(slot, (wanted >> 16) as u16, wanted as u16);
+                rumbler(slot, (levels >> 16) as u16, levels as u16);
             }
         }
     }
@@ -758,6 +866,9 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        for pad in pads.iter().flatten() {
+            padcursor::poll(pad);
+        }
         let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
@@ -814,6 +925,19 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
+        // A tap shorter than a title frame stays pressed until the title reads it (`taps`).
+        let typed = self.taps.poll(typed, taps::on() && mnk::enabled(), now);
+        // The input used last, for the button prompts (`button_prompts = last`): a host pad pressing
+        // something, or the keys and mouse buttons (and the mouse moving). A stick counts when it is
+        // pushed, not while it stays held or drifts (DelusionFix 1.6.0's rising-edge rule).
+        let pad_used = stick_pushed(&mut self.stick_held, &pad)
+            || pad.buttons != 0
+            || pad.left_trigger > 0.25
+            || pad.right_trigger > 0.25;
+        let keys_used = typed.pressed() || crate::mouselook::moved_lately();
+        if (pad_used || keys_used) && larp_core::pad::note_input(keys_used && !pad_used) {
+            tracing::debug!(keyboard = keys_used && !pad_used, "input: the input used last changed (button prompts)");
+        }
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -874,7 +998,9 @@ fn host() -> Box<dyn Source> {
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            tracing::warn!(
+                "host pads: from XInput, and PlayStation pads from larp's own reader while XInput lists none (SDL3.dll beside larp.exe reads both together, with the DualSense's triggers): {why}"
+            );
             Box::new(host::Host::default())
         }
     }
@@ -946,7 +1072,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -972,7 +1098,18 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, hub.index(device), found, true);
-    hand(out, found)
+    let seen = found.and_then(|r| match r.value {
+        Value::Pad(p) => Some(p),
+        _ => None,
+    });
+    let result = hand(out, found);
+    // The taps this reading showed are done (`taps`).
+    if result == S_OK
+        && let Some(pad) = seen
+    {
+        state.taps.read(pad);
+    }
+    result
 }
 
 /// Counts what a reading call on `device` answers (`stats`).
@@ -1287,9 +1424,9 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// The trigger levels go to a DualSense's adaptive triggers (`playstation`)
+// and, through SDL, to the trigger motors of an Xbox One or Series pad
+// (`sdl::trigger_levels`); XInput has none. The title sends trigger levels in slot 0x50.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1305,6 +1442,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
+    sdl::trigger_levels(left_trigger, right_trigger);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
@@ -1499,8 +1637,22 @@ mod host {
             // SAFETY: room for the state.
             let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
             stats::get_state(asked.elapsed(), false);
+            if found {
+                tracing::info!(slot, kind = "xinput", "host pads: connected (XInput): XInput controller {}", slot + 1);
+            }
             connected.store(found, Ordering::Relaxed);
         }
+    }
+
+    /// The XInput slots with a pad now (`larp pads`); slow on empty slots.
+    pub(super) fn xinput_slots() -> Vec<usize> {
+        (0..PADS)
+            .filter(|&slot| {
+                let mut state = XINPUT_STATE::default();
+                // SAFETY: room for the state.
+                unsafe { XInputGetState(slot as u32, &mut state) == 0 }
+            })
+            .collect()
     }
 
     const BUTTONS: [(u16, u32); 14] = [
@@ -1646,7 +1798,7 @@ mod host {
         down.into_iter()
             .map(|vk| KeyState {
                 // SAFETY: plain query.
-                scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                scan_code: native_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }),
                 virtual_key: vk,
                 // shortcut: no characters (code point 0);
                 // the title reads scan codes and virtual keys only.
@@ -1655,8 +1807,48 @@ mod host {
             .collect()
     }
 
+    /// With native keyboard and mouse (`crate::native`, where the title reads the keyboard
+    /// itself) the extended keys' scan codes (0xE0xx): `MapVirtualKeyW(.., MAPVK_VK_TO_VSC_EX)`
+    /// can leave the 0xE0 off, and the title then took the arrows, Page Up / Down, Home, End,
+    /// Insert and Delete for the numpad keys of the same code. From FiveNine's truekeys larp
+    /// patch (native-truekeys, MIT).
+    fn native_scan(vk: u8, mapped: u32) -> u32 {
+        if crate::native::enabled() { extended_scan(vk, mapped) } else { mapped }
+    }
+
+    pub(super) fn extended_scan(vk: u8, mapped: u32) -> u32 {
+        let code = match vk {
+            0x21 => 0xE049, // Page Up
+            0x22 => 0xE051, // Page Down
+            0x23 => 0xE04F, // End
+            0x24 => 0xE047, // Home
+            0x25 => 0xE04B, // Left
+            0x26 => 0xE048, // Up
+            0x27 => 0xE04D, // Right
+            0x28 => 0xE050, // Down
+            0x2D => 0xE052, // Insert
+            0x2E => 0xE053, // Delete
+            0x5B => 0xE05B, // left Windows
+            0x5C => 0xE05C, // right Windows
+            0x5D => 0xE05D, // menu
+            0x6F => 0xE035, // numpad /
+            0xA3 => 0xE01D, // right Ctrl
+            0xA5 => 0xE038, // right Alt
+            _ => return mapped,
+        };
+        if mapped & 0xFF00 == 0 { code } else { mapped }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_arrows_are_extended_keys() {
+        assert_eq!(extended_scan(0x26, 0x48), 0xE048);
+        assert_eq!(extended_scan(0x26, 0xE048), 0xE048);
+        assert_eq!(extended_scan(b'W', 0x11), 0x11);
+    }
+
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

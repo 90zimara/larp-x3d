@@ -305,9 +305,22 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    // `<hash>.<stage>.hdr.dxil`: the HDR tone mapping's replacement of the
+    // program (`crate::tonemap`), in place of its plain one where tone
+    // mapping is on for the run, else not read at all (sorted after the
+    // plain one: it takes its place).
+    let tonemap = crate::tonemap::wanted();
     for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let hdr = name.ends_with(".hdr.dxil");
+        if hdr && !tonemap {
+            continue;
+        }
         match load(&path) {
             Ok((key, file)) => {
+                if hdr {
+                    tracing::info!(file = %path.display(), "shader replacement: the HDR tone mapping's (crate::tonemap)");
+                }
                 files.insert(key, file);
             }
             Err(why) => {
@@ -509,7 +522,7 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
+    let Some((hash, stage, kind)) = key(name, ".hdr.dxil").or_else(|| key(name, ".dxil")) else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
@@ -589,6 +602,11 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 /// (`t<SLOT_RTAS + k>`), and nothing else does.
 fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     let root = |slots: &[u8]| b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r));
+    // The layer's constants (`crate::tonemap`): a root parameter the host
+    // pipeline adds for a replacement that binds them.
+    if layer_constants_binding(b) {
+        return register == crate::tonemap::LAYER_CONSTANTS_REGISTER;
+    }
     match b.kind {
         2 => {
             (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0) || root(&host.root_cbvs)
@@ -598,6 +616,61 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
         1 => b.space == SAMPLER_SPACE && (register as usize) < host.static_samplers.len(),
         _ => false,
     }
+}
+
+/// The input signature's elements (`ISG1`) a container names: semantic
+/// name, index, system value and register, sorted; `None` without one.
+fn inputs(bytes: &[u8]) -> Option<Vec<(String, u32, u32, u32)>> {
+    let c = Container::parse(bytes).ok()?;
+    let part = c.part(FourCC::ISG1)?.data;
+    let word = |at: usize| part.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let (count, first) = (word(0)? as usize, word(4)? as usize);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = first + i * 32;
+        let name_at = word(at + 4)? as usize;
+        let name: String = part.get(name_at..)?.iter().take_while(|&&b| b != 0).map(|&b| char::from(b)).collect();
+        // (stream at +0; index +8, system value +12, register +20)
+        out.push((name.to_ascii_uppercase(), word(at + 8)?, word(at + 12)?, word(at + 20)?));
+    }
+    out.sort();
+    Some(out)
+}
+
+/// Why a replacement's inputs are not the translation's (`translation`,
+/// `replacement`: their containers), if they are not.
+fn inputs_differ(translation: &[u8], replacement: &[u8]) -> Option<String> {
+    let (Some(t), Some(r)) = (inputs(translation), inputs(replacement)) else {
+        return None;
+    };
+    // The replacement may read fewer of them; each it names must be one of the translation's.
+    // By semantic and index: where a subset packs, its registers may differ.
+    let missing: Vec<String> = r
+        .iter()
+        .filter(|e| !t.iter().any(|f| (&f.0, f.1) == (&e.0, e.1)))
+        .map(|e| format!("{}{} v{}", e.0, e.1, e.3))
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "it reads {} that the translation does not have (the translation's: {})",
+            missing.join(", "),
+            t.iter().map(|e| format!("{}{} v{}", e.0, e.1, e.3)).collect::<Vec<_>>().join(", ")
+        )
+    })
+}
+
+/// Whether `b` is the layer's constants (`b13 space50`, [`crate::tonemap`]).
+fn layer_constants_binding(b: &Binding) -> bool {
+    b.kind == 2 && b.space == crate::tonemap::LAYER_CONSTANTS_SPACE
+}
+
+/// The programs whose replacement in use binds the layer's constants, by hash.
+static LAYER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the replacement in use for program `hash` binds the layer's
+/// constants (`crate::tonemap`): its pipelines get the root parameter.
+pub fn layer_constants(hash: &str) -> bool {
+    LAYER.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
 }
 
 /// What the host declares for a stage translated as `host`, for the log.
@@ -721,7 +794,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 hash,
                 driver = ?version,
                 "shader replacement left out: the translation runs (16 x 16 shadow blocks above Low soft and local \
-                 shadows with the replacement, #180; LARP_NVIDIA_SHADOW_REPLACE=1 keeps it)"
+                 shadows with the replacement, #180; LARP_NVIDIA_SHADOW_REPLACE=1 with LARP_DEV=1 keeps it)"
             );
             return None;
         }
@@ -756,6 +829,20 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
+    // A pixel program's inputs are the vertex program's outputs: a
+    // replacement that names them otherwise makes no pipeline.
+    if stage == "pixel"
+        && let Some(why) = inputs_differ(&with.dxil, &file.bytes)
+    {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: its inputs are not the translation's ({why}); the translation is used"
+        );
+        return None;
+    }
     *host = with;
     host.dxil = file.bytes.clone();
     // The replacement's own code says how it reads its views: no place is
@@ -776,6 +863,13 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
+    let layer = file.bindings.iter().any(layer_constants_binding);
+    if layer {
+        let mut list = LAYER.lock().unwrap_or_else(|e| e.into_inner());
+        if !list.iter().any(|h| h == hash) {
+            list.push(hash.to_owned());
+        }
+    }
     if file.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
         if !heap.iter().any(|h| h == hash) {
@@ -792,6 +886,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
+        layer_constants = layer,
         positions = if reads_positions(file) { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"

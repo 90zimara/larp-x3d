@@ -236,8 +236,100 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
-/// Whether frame `n` is saved.
+/// The frame a photo is to be taken of ([`photo`]), `u64::MAX` for none.
+static PHOTO_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// The folder photos go to ([`photo`]).
+static PHOTO_FOLDER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// Presents a photo waits past its frame for a picture it can save,
+/// before it is given up.
+const PHOTO_WAIT: u64 = 30;
+
+/// Takes a photo: the picture shown two presents from now (what the
+/// screen shows, larp's own panel left out) is saved whole as
+/// `<folder>/photo_<date>_<time>_<ms>.png`, whether or not a capture folder
+/// is set. For the title's own photos (photo mode's shutter), which larp
+/// cannot hand to the console's photo store. Gives the folder.
+pub fn photo() -> PathBuf {
+    let folder = photo_folder();
+    *PHOTO_FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(folder.clone());
+    PHOTO_AT.store(crate::queue::presented() + 2, std::sync::atomic::Ordering::Relaxed);
+    folder
+}
+
+/// Where screenshots go: `LARP_PHOTO_DIR`, else `larp photos` in the user's
+/// Pictures folder (where Windows has it, OneDrive's included).
+fn photo_folder() -> PathBuf {
+    static FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            if let Some(dir) = std::env::var_os("LARP_PHOTO_DIR").filter(|d| !d.is_empty()) {
+                return PathBuf::from(dir);
+            }
+            let pictures = pictures_folder()
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Pictures"))
+                })
+                .unwrap_or_else(|| PathBuf::from("."));
+            pictures.join("larp photos")
+        })
+        .clone()
+}
+
+/// The user's Pictures folder, as Explorer's shell folders name it.
+fn pictures_folder() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders");
+    let value = wide("My Pictures");
+    let mut buffer = vec![0u16; 1024];
+    let mut bytes = (buffer.len() * 2) as u32;
+    // SAFETY: terminated strings and a buffer of `bytes` bytes. An
+    // expandable value comes back expanded (`RRF_RT_REG_SZ` without
+    // `RRF_NOEXPAND`).
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let path = String::from_utf16_lossy(&buffer[..len]);
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Whether frame `n` is to be a photo ([`photo`]).
+fn photo_due(n: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = PHOTO_AT.load(Relaxed);
+    if at == u64::MAX || n < at {
+        return false;
+    }
+    if n - at > PHOTO_WAIT {
+        if PHOTO_AT.compare_exchange(at, u64::MAX, Relaxed, Relaxed).is_ok() {
+            tracing::warn!(
+                "photo: not taken, no picture could be read back in {PHOTO_WAIT} presents"
+            );
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether frame `n` is saved: a photo ([`photo`]) or for the capture folder.
 pub(crate) fn wanted(n: u64) -> bool {
+    photo_due(n) || folder_wants(n)
+}
+
+/// Whether frame `n` is saved in the capture folder.
+fn folder_wants(n: u64) -> bool {
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -283,25 +375,123 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         }
     }
     let path = folder.join(format!("{name}.png"));
-    let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
-            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
-        }
+    let write = move || match std::fs::write(&path, png(w, h, &raw)) {
+        Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+        Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
     };
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    }
+}
+
+/// An 8-bit RGB picture of `w` by `h` as a PNG file; `raw` is its rows,
+/// each led by its filter byte (0).
+fn png(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
+    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// How a texel of a picture read back holds its colour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Texel {
+    Rgba8,
+    Bgra8,
+    /// `R10G10B10A2_UNORM`, red in the low bits.
+    Rgb10,
+}
+
+impl Texel {
+    fn of(format: DXGI_FORMAT) -> Option<Texel> {
+        match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Some(Texel::Rgba8),
+            DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB => Some(Texel::Bgra8),
+            DXGI_FORMAT_R10G10B10A2_UNORM => Some(Texel::Rgb10),
+            _ => None,
+        }
+    }
+
+    /// The texel's red, green and blue, 8 bits each.
+    fn rgb(self, p: &[u8]) -> [u8; 3] {
+        match self {
+            Texel::Rgba8 => [p[0], p[1], p[2]],
+            Texel::Bgra8 => [p[2], p[1], p[0]],
+            Texel::Rgb10 => {
+                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                [v >> 2 & 0xff, v >> 12 & 0xff, v >> 22 & 0xff].map(|c| c as u8)
+            }
+        }
+    }
+}
+
+/// The rows of a picture (`pitch` bytes apart, 4 bytes a texel) as PNG
+/// rows of 8-bit RGB, whole.
+fn photo_rows(width: u32, height: u32, pitch: usize, texel: Texel, rows: &[u8]) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+    for y in 0..h {
+        raw.push(0);
+        let row = &rows[y * pitch..][..w * 4];
+        for p in row.chunks_exact(4) {
+            raw.extend(texel.rgb(p));
+        }
+    }
+    raw
+}
+
+/// The local time as `<date>_<time>_<milliseconds>`.
+fn photo_stamp() -> String {
+    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    // SAFETY: a plain query into a structure of ours.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
+/// Saves the photo [`photo`] asked for from rows read back: whole, in a
+/// thread of its own.
+fn save_photo(width: u32, height: u32, pitch: usize, format: DXGI_FORMAT, rows: &[u8]) {
+    let folder = PHOTO_FOLDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(folder) = folder else { return };
+    let Some(texel) = Texel::of(format) else {
+        tracing::warn!(
+            format = format.0,
+            "photo: not saved, the picture is not in a colour format larp writes"
+        );
+        return;
+    };
+    if crate::hdr::hdr_active() {
+        tracing::warn!(
+            "photo: the screen is in HDR10; the photo's colours are the screen's PQ values, \
+             not tone mapped"
+        );
+    }
+    let raw = photo_rows(width, height, pitch, texel, rows);
+    let write = move || {
+        let path = folder.join(format!("photo_{}.png", photo_stamp()));
+        let written = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(&path, png(width, height, &raw)));
+        match written {
+            Ok(()) => tracing::info!(path = %path.display(), width, height, "photo: saved"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "photo: not saved"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("photo".into()).spawn(write) {
+        tracing::warn!(error = %e, "photo: not saved; no thread for it");
     }
 }
 
@@ -410,13 +600,36 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`] (8-bit color only; a photo,
+/// [`photo`], also 10-bit).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
+    let photo = photo_due(frame)
+        && PHOTO_AT.swap(u64::MAX, std::sync::atomic::Ordering::Relaxed) != u64::MAX;
+    if photo {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy finished (every submission is waited for); the
+        // mapping spans the footprint's rows.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() {
+                tracing::warn!("photo: not saved, the picture read back could not be mapped");
+                return;
+            }
+            // The buffer ends with the last row's texels, not its padding.
+            let len = f.RowPitch as usize * (f.Height as usize).saturating_sub(1) + f.Width as usize * 4;
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+            save_photo(f.Width, f.Height, f.RowPitch as usize, f.Format, rows);
+            buffer.Unmap(0, None);
+        }
+        // A frame the capture folder wants as well is saved there too.
+        if !folder_wants(frame) {
+            return;
+        }
+    }
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
@@ -1606,4 +1819,44 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Texel, photo_rows, png};
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn texels_give_red_green_blue() {
+        assert_eq!(Texel::Rgba8.rgb(&[1, 2, 3, 4]), [1, 2, 3]);
+        assert_eq!(Texel::Bgra8.rgb(&[1, 2, 3, 4]), [3, 2, 1]);
+        // Red 1023, green 512, blue 4, alpha 3.
+        let v: u32 = 1023 | 512 << 10 | 4 << 20 | 3 << 30;
+        assert_eq!(Texel::Rgb10.rgb(&v.to_le_bytes()), [255, 128, 1]);
+    }
+
+    #[test]
+    fn formats_photos_take() {
+        assert_eq!(Texel::of(DXGI_FORMAT_R8G8B8A8_UNORM), Some(Texel::Rgba8));
+        assert_eq!(Texel::of(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB), Some(Texel::Bgra8));
+        assert_eq!(Texel::of(DXGI_FORMAT_R10G10B10A2_UNORM), Some(Texel::Rgb10));
+        assert_eq!(Texel::of(DXGI_FORMAT_R16G16B16A16_FLOAT), None);
+    }
+
+    #[test]
+    fn photo_rows_are_whole_and_skip_the_padding() {
+        // 2 by 2, rows 12 bytes apart (4 bytes of padding each).
+        let rows = [1, 2, 3, 0, 4, 5, 6, 0, 9, 9, 9, 9, 7, 8, 9, 0, 10, 11, 12, 0, 9, 9, 9, 9];
+        let raw = photo_rows(2, 2, 12, Texel::Rgba8, &rows);
+        assert_eq!(raw, [0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn png_has_its_header_and_size() {
+        let file = png(2, 1, &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(&file[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&file[12..16], b"IHDR");
+        assert_eq!(file[16..24], [0, 0, 0, 2, 0, 0, 0, 1]);
+        assert_eq!(&file[file.len() - 8..file.len() - 4], b"IEND");
+    }
 }

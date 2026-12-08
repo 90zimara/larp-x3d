@@ -50,6 +50,16 @@ pub(super) fn asked() -> Strips {
     })
 }
 
+/// `LARP_NO_VIGNETTE=tint`: the vignette's darkening alone is left out (the tint test of
+/// `by_hash/no_vignette.rs`); the radial edge colour behind [`vignette_branch`]'s guard stays.
+/// That block colours the picture by a 1-D ramp sampled at the distance from its own centre
+/// (constants 0x210..0x24c), which may be the focus mode's waves toward what it points at
+/// (player report on 1.2.3, Vignette Off; not confirmed). `1` leaves out both, as before.
+pub(super) fn vignette_tint_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_NO_VIGNETTE").is_some_and(|v| v == "tint"))
+}
+
 /// `s_cbranch_scc1 +83` and the `s_branch +83` that replaces it.
 const GUARD: u32 = 0xbf85_0053;
 const ALWAYS: u32 = 0xbf82_0053;

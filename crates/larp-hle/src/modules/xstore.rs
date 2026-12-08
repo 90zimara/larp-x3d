@@ -1,7 +1,9 @@
 //! XStore as an offline console answers it: the game's own licence is
 //! local and active (a full, owned game); the user owns no add-ons but
-//! those named in `LARP_OWNED` (durables the user bought on their console
-//! account, whose licences are then valid); what
+//! those named in `LARP_OWNED_DURABLES`, `LARP_OWNED` (the launcher's Owned
+//! add-ons row), `VICTORY_OWNED_DURABLES` or settings.ini's `owned_addons`
+//! (durables the user bought on their console account, whose licences are
+//! then valid); what
 //! needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
@@ -143,28 +145,94 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
+/// Whether `id` is a store id as the store names them: 12 letters and digits
+/// (`9PN4LLBR8RCH`, the Ultimate Edition Upgrade).
+fn store_id(id: &str) -> bool {
+    id.len() == 12 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The store ids of a list (commas or spaces between them), upper-cased and
+/// each once, and the words that are not store ids. Empty, `none`, `off`,
+/// `false` or `0`: none.
+fn parse_owned(raw: &str) -> (Vec<String>, Vec<String>) {
+    let (mut ids, mut bad) = (Vec::new(), Vec::new());
+    let raw = raw.trim();
+    if ["none", "off", "false", "0"].iter().any(|w| raw.eq_ignore_ascii_case(w)) {
+        return (ids, bad);
+    }
+    for word in raw.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+        let id = word.to_ascii_uppercase();
+        if !store_id(&id) {
+            bad.push(word.to_owned());
+        } else if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    (ids, bad)
+}
+
+/// Where the owned ids come from, the first set of: `LARP_OWNED_DURABLES`,
+/// `LARP_OWNED`, `VICTORY_OWNED_DURABLES` (Bad3r's alias, from larp-linux
+/// 8c32f20), settings.ini's `owned_addons`. Its name and its text.
+fn owned_source<'a>(given: [(&'static str, Option<&'a str>); 4]) -> Option<(&'static str, &'a str)> {
+    given.into_iter().find_map(|(name, text)| text.map(|t| (name, t)))
+}
+
 /// The store ids of add-ons the user owns on their console account
-/// (`LARP_OWNED`: ids separated by commas, as the store names them, such as
-/// `9PN4LLBR8RCH`, the Ultimate Edition Upgrade). Not set: none, as before.
-/// Only durables named here get a valid licence; nothing is granted by
-/// pattern or to every id asked.
+/// ([`owned_source`]). Not set: none, as before. Only durables named here get
+/// a valid licence; nothing is granted by pattern or to every id asked.
+/// Words that are not store ids are said and skipped.
 fn owned_ids() -> &'static [String] {
     static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     OWNED.get_or_init(|| {
-        let ids: Vec<String> = std::env::var("LARP_OWNED")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        tracing::info!(owned = ?ids, "store: add-ons the user owns (LARP_OWNED)");
+        let var = |name: &str| std::env::var(name).ok();
+        let (durables, owned, victory) = (var("LARP_OWNED_DURABLES"), var("LARP_OWNED"), var("VICTORY_OWNED_DURABLES"));
+        let file = crate::settings::owned_addons();
+        let Some((from, text)) = owned_source([
+            ("LARP_OWNED_DURABLES", durables.as_deref()),
+            ("LARP_OWNED", owned.as_deref()),
+            ("VICTORY_OWNED_DURABLES", victory.as_deref()),
+            ("owned_addons in settings.ini", file),
+        ]) else {
+            return Vec::new();
+        };
+        let (ids, bad) = parse_owned(text);
+        for word in bad {
+            tracing::warn!("store: `{word}` in {from} is not a store id (12 letters and digits), skipped");
+        }
+        tracing::info!(owned = ?ids, "store: add-ons the user owns ({from})");
         ids
     })
 }
 
+/// The durables the title asked about, each once with whether it was granted
+/// (at most [`ASKED_MAX`]).
+static ASKED: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+const ASKED_MAX: usize = 64;
+
+/// The add-ons the title asked about this run, with whether each was granted
+/// (the F10 About page's Owned add-ons row).
+pub fn asked() -> Vec<(String, bool)> {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The one log line of what was asked: the ids, granted or not, and the
+/// granted ones as the launcher's row takes them.
+fn asked_line(asked: &[(String, bool)]) -> String {
+    let each: Vec<String> =
+        asked.iter().map(|(id, owned)| format!("{id} ({})", if *owned { "granted" } else { "not owned" })).collect();
+    let granted: Vec<&str> = asked.iter().filter(|(_, owned)| *owned).map(|(id, _)| id.as_str()).collect();
+    format!(
+        "store: add-ons the game asked about: {}; granted: {} (the launcher's Owned add-ons row takes the ids you own, commas between)",
+        each.join(", "),
+        if granted.is_empty() { "none".to_owned() } else { granted.join(",") }
+    )
+}
+
 /// A durable's licence is valid if the user owns it ([`owned_ids`]). Every
-/// id asked is said once, with the answer, so the ids a title asks for can
-/// be read from the log.
+/// id asked is said once, with the answer, and then every id asked so far in
+/// one line ([`asked_line`]) so the ids a title asks for can be read from the
+/// log and copied.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
@@ -173,13 +241,13 @@ extern "system" fn license_for_durables_async(
 ) -> HRESULT {
     let id = text(store_id).unwrap_or_default();
     let owned = owned_ids().iter().any(|o| o.eq_ignore_ascii_case(&id));
-    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
-        said.push(id.to_string());
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if asked.len() < ASKED_MAX && !asked.iter().any(|(s, _)| s.eq_ignore_ascii_case(&id)) {
+        asked.push((id.to_string(), owned));
         tracing::info!(store_id = %id, owned, "store: durable licence asked");
+        tracing::info!("{}", asked_line(&asked));
     }
-    drop(said);
+    drop(asked);
     license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
@@ -360,7 +428,7 @@ extern "system" fn unregister(_: This, _: Handle, _token: u64, _wait: bool) -> b
     true
 }
 
-static VTABLE: Methods<76> = Methods([
+static VTABLE: Methods<77> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -395,9 +463,9 @@ static VTABLE: Methods<76> = Methods([
     missing::<31> as *const (),              // 0xf8
     missing::<32> as *const (),              // 0x100
     consumable_balance_async as *const (),   // 0x108
-    status as *const (),                     // 0x110
+    count_status as *const (),               // 0x110 consumable balance result
     report_fulfillment_async as *const (),   // 0x118
-    missing::<36> as *const (),              // 0x120
+    count_status as *const (),               // 0x120 consumable fulfillment result
     user_id_async as *const (),              // 0x128 collections id
     size_status as *const (),                // 0x130
     string_status as *const (),              // 0x138
@@ -411,11 +479,11 @@ static VTABLE: Methods<76> = Methods([
     missing::<47> as *const (),              // 0x178
     missing::<48> as *const (),              // 0x180
     purchase_ui_async as *const (),          // 0x188
-    missing::<50> as *const (),              // 0x190
+    status as *const (),                     // 0x190 purchase page result
     missing::<51> as *const (),              // 0x198 rate and review
     missing::<52> as *const (),              // 0x1a0
     redeem_ui_async as *const (),            // 0x1a8
-    missing::<54> as *const (),              // 0x1b0
+    status as *const (),                     // 0x1b0 redeem page result
     updates_async as *const (),              // 0x1b8
     count_status as *const (),               // 0x1c0
     array_status as *const (),               // 0x1c8
@@ -437,4 +505,107 @@ static VTABLE: Methods<76> = Methods([
     missing::<73> as *const (),              // 0x248 associated products page
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
+    status as *const (),                     // 0x260 product page result
 ]);
+
+#[cfg(test)]
+mod owned_tests {
+    use super::*;
+
+    #[test]
+    fn store_ids_are_12_letters_and_digits_upper_cased_once() {
+        let (ids, bad) = parse_owned(" 9pn4llbr8rch, 9PLVSSH8849X 9PN4LLBR8RCH,,bad;id, 9PN-1, 9PN4LLBR8RC, é9ABCDEFGHIJ ");
+        assert_eq!(ids, ["9PN4LLBR8RCH", "9PLVSSH8849X"]);
+        assert_eq!(bad, ["bad;id", "9PN-1", "9PN4LLBR8RC", "é9ABCDEFGHIJ"]);
+        for off in ["", "  ", "none", "OFF", "false", "0"] {
+            assert_eq!(parse_owned(off), (Vec::new(), Vec::new()), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_list_given_wins_the_file_last() {
+        let given = |d, o, v, f| owned_source([("LARP_OWNED_DURABLES", d), ("LARP_OWNED", o), ("VICTORY_OWNED_DURABLES", v), ("file", f)]);
+        assert_eq!(given(Some("A"), Some("B"), Some("C"), Some("D")), Some(("LARP_OWNED_DURABLES", "A")));
+        assert_eq!(given(None, Some("B"), Some("C"), Some("D")), Some(("LARP_OWNED", "B")));
+        assert_eq!(given(None, None, Some("C"), Some("D")), Some(("VICTORY_OWNED_DURABLES", "C")));
+        assert_eq!(given(None, None, None, Some("D")), Some(("file", "D")));
+        assert_eq!(given(None, None, None, None), None);
+        // Set but empty still wins: an empty LARP_OWNED turns the file's list off.
+        assert_eq!(given(None, Some(""), None, Some("D")), Some(("LARP_OWNED", "")));
+    }
+
+    #[test]
+    fn the_asked_line_lists_each_and_the_granted_ones_to_copy() {
+        let line = asked_line(&[("9PN4LLBR8RCH".into(), true), ("9ABCDEFGHIJK".into(), false)]);
+        assert!(line.contains("9PN4LLBR8RCH (granted), 9ABCDEFGHIJK (not owned); granted: 9PN4LLBR8RCH "), "{line}");
+        assert!(asked_line(&[("9ABCDEFGHIJK".into(), false)]).contains("granted: none"));
+    }
+}
+
+/// The result functions of the store's offline calls (Skodar's larp-dilih 1.2.2 build): each
+/// has its slot, and the product page's result is in the table, not past its end.
+#[cfg(test)]
+mod result_tests {
+    use super::*;
+
+    fn block() -> AsyncBlock {
+        AsyncBlock { queue: std::ptr::null(), context: std::ptr::null_mut(), callback: None, internal: [0; 4] }
+    }
+
+    /// The table's function at byte offset `at`, as `F`.
+    fn method<F: Copy>(at: usize) -> F {
+        assert_eq!(size_of::<F>(), size_of::<*const ()>());
+        // SAFETY: a function address of the table, read as the function type the caller names.
+        unsafe { std::mem::transmute_copy(&VTABLE.0[at / 8]) }
+    }
+
+    type StatusResult = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
+    type CountResult = extern "system" fn(This, *mut AsyncBlock, *mut u32) -> HRESULT;
+
+    #[test]
+    fn offline_calls_give_the_network_error_from_their_result_slots() {
+        assert!(VTABLE.0.len() > 0x260 / 8);
+        let this: This = &OBJECT;
+        let id = c"9DUMMY".as_ptr();
+
+        type StoreIdAsync = extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT;
+        for (begin, result) in [(0x258, 0x260), (0x108, 0x110)] {
+            let mut b = block();
+            assert_eq!(method::<StoreIdAsync>(begin)(this, handle(&CONTEXT), id, &mut b), S_OK);
+            assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+            if result == 0x110 {
+                let mut balance = 3;
+                assert_eq!(method::<CountResult>(result)(this, &mut b, &mut balance), NETWORK_ERROR);
+                assert_eq!(balance, 3);
+            } else {
+                assert_eq!(method::<StatusResult>(result)(this, &mut b), NETWORK_ERROR);
+            }
+        }
+
+        type FulfillAsync = extern "system" fn(This, Handle, *const c_char, u32, *const c_void, *mut AsyncBlock) -> HRESULT;
+        let mut b = block();
+        assert_eq!(method::<FulfillAsync>(0x118)(this, handle(&CONTEXT), id, 1, std::ptr::null(), &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+        let mut remaining = 7;
+        assert_eq!(method::<CountResult>(0x120)(this, &mut b, &mut remaining), NETWORK_ERROR);
+        assert_eq!(remaining, 7);
+
+        type PurchaseAsync =
+            extern "system" fn(This, Handle, *const c_char, *const c_char, *const c_char, *mut AsyncBlock) -> HRESULT;
+        let mut b = block();
+        let none = std::ptr::null();
+        assert_eq!(method::<PurchaseAsync>(0x188)(this, handle(&CONTEXT), id, none, none, &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+        assert_eq!(method::<StatusResult>(0x190)(this, &mut b), NETWORK_ERROR);
+
+        type RedeemAsync =
+            extern "system" fn(This, Handle, *const c_char, *const *const c_char, usize, bool, *mut AsyncBlock) -> HRESULT;
+        let mut b = block();
+        assert_eq!(
+            method::<RedeemAsync>(0x1a8)(this, handle(&CONTEXT), c"DUMMY-TOKEN".as_ptr(), std::ptr::null(), 0, false, &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+        assert_eq!(method::<StatusResult>(0x1b0)(this, &mut b), NETWORK_ERROR);
+    }
+}

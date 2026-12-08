@@ -74,9 +74,12 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then), and the switches whose default is the host's
         // vendor (`LARP_LOOP_EXIT` and the other AMD switches): their names
-        // in `SWITCHES` below see only what the environment says.
+        // in `SWITCHES` below see only what the environment says. Also
+        // whether the host is NVIDIA's, whose graphics stages add the host's
+        // zero to their user-data rows (`larp_shader::emit::USER_ZERO`).
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::nv_user_zero()),
             u8::from(larp_shader::emit::bvh_fences()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
@@ -101,6 +104,42 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// `LARP_INTERP_HIGH_HALF` (`report` or `1`, GIMZZY's larp fork v3.0.0): the translation
+/// tally (`larp_shader::emit::interp_high_half_summary`) every 20 s while it changes. Started
+/// at the first translation asked for, once; off: nothing (an unknown value said once).
+fn interp_report_start() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (mode, unknown) = larp_shader::emit::interp_high_half_setting();
+    if let Some(v) = unknown {
+        tracing::warn!(value = v, "LARP_INTERP_HIGH_HALF: not report, 1 or 0; off");
+    }
+    if mode == larp_shader::emit::InterpHigh::Off {
+        return;
+    }
+    tracing::info!(
+        "interp high half (LARP_INTERP_HIGH_HALF={}): f16 pixel interpolations counted at translation{}; a line every          20 s while it changes",
+        mode.name(),
+        if mode == larp_shader::emit::InterpHigh::Live { " and written into the half op_sel[3] names" } else { "" }
+    );
+    let spawned = std::thread::Builder::new().name("larp-interp-report".into()).spawn(|| {
+        let mut last = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            let line = larp_shader::emit::interp_high_half_summary();
+            if line.is_some() && line != last {
+                tracing::info!("{}", line.as_deref().unwrap_or_default());
+            }
+            last = line;
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "interp high half: the report thread was not started");
+    }
 }
 
 /// This translator's key ([`build`]) as hex: what a precompile filled the
@@ -143,6 +182,7 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    interp_report_start();
     match CACHE.get() {
         Some(cache) => cached(
             cache,

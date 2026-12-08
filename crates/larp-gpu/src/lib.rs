@@ -17,6 +17,10 @@
 
 mod submitzones;
 pub mod framewaits;
+pub mod monitor;
+pub mod mfg_unlock;
+pub mod framecap;
+pub mod tonemap;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -34,6 +38,7 @@ pub mod cardmem;
 mod hostmem;
 mod drivercache;
 mod memline;
+mod memwatch;
 #[cfg(not(feature = "diagnostics"))]
 mod heapcount;
 mod poolheap;
@@ -74,6 +79,7 @@ mod copystat;
 mod cpusample;
 pub mod descriptor;
 pub mod device;
+mod bindfast;
 mod draw;
 mod perf_flags;
 pub mod dxgi;
@@ -81,6 +87,13 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+// cnf-extras (GPL-3.0-or-later): `LARP_COPY_SLABS=0|report|verify|1` (on by default),
+// `LARP_ONE_MAKER=0|report|1` (on by default) (small host copies from standing heaps; one maker
+// per new copy), `LARP_BUFFER_AHEAD=report|1` (buffer host copies made by a
+// worker at the title's view write), and the thread roles they count by.
+mod copyslab;
+mod bufahead;
+mod hoststall;
 mod fillclose;
 mod formatviews;
 mod halves;
@@ -103,6 +116,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+pub mod skodar;
 pub mod streamline;
 pub mod vendor;
 pub mod regions;
@@ -134,6 +148,7 @@ mod texlevels;
 mod tdr;
 mod texture;
 mod titleviews;
+mod vrs;
 pub mod planes;
 mod stall;
 pub mod streamed;
@@ -145,6 +160,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use stall::our_wait_open;
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;

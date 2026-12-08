@@ -28,15 +28,21 @@ heaps (ReBAR), memory, and what larp does differently on that card. Testers: alw
 | Streamline | Loaded only with `LARP_FG_BACKEND=streamline` and its folder | Not loaded | Not loaded |
 | Reflex | Driver's NVAPI, or through Streamline | Off (no AMD Anti-Lag in larp) | Off |
 | Driver profile (`larp nvprofile`) | Shader heap setting | Nothing to do | Nothing to do |
-| Console wave64 compute | 32-lane forms (the console's wave split into two host waves) | Runs at wave64, as on the console | 32-lane forms |
+| Console wave64 compute | 32-lane forms (the console's wave split into two host waves) | Runs at wave64, as on the console; a program that does not translate so gets the 32-lane forms | 32-lane forms |
 | AMD shader switches | Off | On (see below) | Off |
 | View heap | 1,000,000 views (the driver's cap) | 1,000,000 by default (was 2,097,152) | 1,000,000, or the driver's cap |
-| Known issues | - | Breakable glass prepass crashes `amdxc64` (left out; `LARP_AMD_GLASS_PREPASS=1` keeps it); amdxc64 null fault on buffer size queries (fixed, from port/larp-homie) | Arc B580 hung with a mesh pipeline left bound (upstream fix 63d8873c2); not ported (see below) |
+| Known issues | - | Breakable glass prepass crashes `amdxc64` (left out; `LARP_AMD_GLASS_PREPASS=1` with `LARP_DEV=1` keeps it); amdxc64 null fault on buffer size queries (fixed, from port/larp-homie) | Arc B580 hung with a mesh pipeline left bound (upstream fix 63d8873c2); not ported (see below) |
 
 ### NVIDIA
 
 Nothing changes: the defaults are the ones the project measures. DLSS, Ray Reconstruction, DLSS frame
 generation, Reflex and the driver profile are used where the driver and the model files are there.
+
+- User data at rows the driver cannot know (`LARP_NV_USER_ZERO`, on by default on NVIDIA, `0` turns it off): every
+  user-data read of a graphics program adds a dword the host sets to 0 to its row. NVIDIA drivers (RTX 20 to 50,
+  drivers 566 to 621) gave pixel programs of mesh-shader pipelines an older draw's values at rows the code names:
+  objects black, grey or flashing, more over a session. Compute programs and other cards are translated as before.
+  larpcity/larp#2811 by cafeoh.
 
 ### AMD
 
@@ -49,6 +55,13 @@ generation, Reflex and the driver profile are used where the driver and the mode
   On NVIDIA and Intel the same programs need the 32-lane forms (exchanges, lane pairs, local waves),
   some of them approximate. So native wave64 should be the faster and more exact path on AMD.
   It has not been measured. `LARP_HOST_MAX_WAVE=32` makes the 32-lane forms on AMD too, for an A/B.
+  A wave64 program refused where not every lane runs (16-bit wave sums under a per-lane branch,
+  lane masks read as data) is tried again without its early-outs and skips. One that still does
+  not translate is translated with the 32-lane forms and declares `WaveSize(32)`, which RDNA also
+  runs. Before this, such programs were dropped on AMD. Every program that translated before is
+  unchanged (iceboerg00/larp-amd@750aabb, by larp-amd-fix). The replacement shaders, made on NVIDIA, run in
+  waves of 32 on AMD too: the build pins `[WaveSize(32)]` on each compute replacement that declares
+  no wave size (750aabb pinned four in the sources, which are not in this repository).
 - **View heap.** The replacement shaders are built for the 1,000,000-view heap: null slot 999,999,
   the title's end and heap view at fixed slots. An AMD card takes a 2,097,152-view heap, and
   the replacements then read other slots, giving black textures and black RT lighting (homie
@@ -70,7 +83,7 @@ generation, Reflex and the driver profile are used where the driver and the mode
   upscaler without auto exposure. `LARP_FSR_PRE_EXPOSURE=<number>` replaces the pre-exposure (`0.25`
   with auto exposure off was reported against FSR 4's dark shadows on RDNA 3/4).
 - **From port/larp-homie:** the `amdxc64` buffer-size handle fix (RX 9060 XT/9070/9070 XT exit
-  -1073741819) and leaving out the breakable glass prepass (`LARP_AMD_GLASS_PREPASS=1` keeps it).
+  -1073741819) and leaving out the breakable glass prepass (`LARP_AMD_GLASS_PREPASS=1` with `LARP_DEV=1` keeps it).
 - **Not ported:** DILIH's AMD loss guard (it turns DILIH's relay off; larp has no relay). DILIH's
   "at most eight warm processes on AMD" (larp has no warm processes). `LARP_LEGACY_FINITE`, which
   Darner kept off for speckles, is already off by default in larp.

@@ -75,6 +75,7 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::copyslab::frame(); // `LARP_COPY_SLABS`: per-frame counts, the worker's nudge
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -222,6 +223,7 @@ impl Meter {
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
         crate::drivercache::second();
+        crate::memwatch::start();
         super::objects_line();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -336,6 +338,7 @@ impl Meter {
             }
             crate::made::log(frames);
             crate::allocators::log(frames);
+            crate::rt::log_switches(frames);
             {
                 let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -393,6 +396,8 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
+            crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::posfetch::report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
@@ -412,6 +417,12 @@ impl Meter {
                     );
                 }
             }
+        }
+        // Borderless the caption is not seen, and a text change each second makes the
+        // shell look at the full-screen window again (its taskbar button), which can take
+        // it out of independent flip and back: a display re-sync each second.
+        if super::window_mode::borderless() {
+            return;
         }
         if self.caption.is_none() {
             // The window's own text, read without a message.

@@ -191,6 +191,12 @@ pub fn not_used(why: &str) {
     let _ = NOT_USED.set(why.to_owned());
 }
 
+/// Whether DLSS or FSR is asked for and can answer in place of the title's
+/// own upscaler (`LARP_BYPASS_GAME_TAA`; DelusionFix v1.6.0).
+pub fn external_active() -> bool {
+    wanted() && NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
+}
+
 /// What is asked for is taken while the title runs.
 pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
@@ -236,8 +242,21 @@ pub fn status() -> String {
 fn taken() -> u64 {
     let asked = asked_for();
     match TAKEN.compare_exchange(NOT_TAKEN, asked, Relaxed, Relaxed) {
-        Ok(_) => asked,
+        Ok(_) => {
+            say_fallback();
+            asked
+        }
         Err(taken) => taken,
+    }
+}
+
+/// An upscaler asked for that cannot answer in this run (DLSS on an AMD or Intel card, a GTX card,
+/// files missing): one line saying what answers instead (`larp_core::sense`).
+fn say_fallback() {
+    let asked = ASKED_UPSCALER.load(Relaxed);
+    if matches!(asked, DLSS | FSR | DLSS_RR | DITTO) && !ready(asked) {
+        let why = MISSING[asked as usize - 1].get().or(MISSING[0].get()).map_or("not there in this run", String::as_str);
+        larp_core::sense::fixed("upscaler", name(asked), why, name(asked_upscaler()));
     }
 }
 
@@ -280,6 +299,7 @@ pub fn resetting() {
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        say_fallback();
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),
@@ -297,8 +317,64 @@ pub fn answers() -> bool {
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `LARP_DLSS_CROP_PADDING=1` (off by default; larpcity/larp #2111 by scratchyone): DLSS is
+/// told the render size without the lines the grid's rounding put past the output's aspect.
+fn crop_padding() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_DLSS_CROP_PADDING"))
+}
+
+/// The part of a `render` size that holds the picture for an output of `output`. Rounding a
+/// side up to the grid ([`GRID`]) can leave up to 16 lines past the output's aspect
+/// (`1920x1088` for `3840x2160`) that the title never draws: the size at the output's exact
+/// aspect, where it is a whole number of pixels at most 16 short, else `render` as it is.
+fn crop_grid_padding(render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    let [rw, rh] = render.map(u64::from);
+    let [ow, oh] = output.map(u64::from);
+    if rw == 0 || rh == 0 || ow == 0 || oh == 0 {
+        return render;
+    }
+    let padding = |side: u64, exact: u64, of: u64| {
+        let fits =
+            exact.is_multiple_of(of) && exact / of > 0 && side > exact / of && side - exact / of <= GRID as u64;
+        fits.then(|| (exact / of) as u32)
+    };
+    if let Some(height) = padding(rh, rw * oh, ow) {
+        return [render[0], height];
+    }
+    if let Some(width) = padding(rw, rh * ow, oh) {
+        return [width, render[1]];
+    }
+    render
+}
+
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    capped_render_size(width, height, f64::from(f32::from_bits(taken() as u32)))
+}
+
+/// The most 16x16 tiles of a render size: the final gather's indirect dispatch
+/// (8 groups a tile) runs in [`crate::indirect::SPLIT`] parts of
+/// [`crate::indirect::PART`] groups, and the title's screen-tile dispatches stay
+/// under one part. 4K's 32,400 fit; 5K or 8K at full size would not.
+pub const MOST_RENDER_TILES: u64 = crate::indirect::SPLIT as u64 * crate::indirect::PART as u64 / 8;
+// The final gather's 8 groups a tile fit the parts at the most tiles.
+const _: () = assert!(MOST_RENDER_TILES * 8 <= crate::indirect::SPLIT as u64 * crate::indirect::PART as u64);
+
+/// The largest render scale for a `width` x `height` output whose render size,
+/// each side rounded up to the grid, has at most [`MOST_RENDER_TILES`]: 1.0 up to
+/// 4K's pixels (5120x2880 0.75, 7680x4320 0.5).
+pub fn most_render_scale(width: i32, height: i32) -> f64 {
+    let tiles = |s: f64| (f64::from(width) * s / f64::from(GRID)).ceil() * (f64::from(height) * s / f64::from(GRID)).ceil();
+    let mut scale = 1.0;
+    while scale > 0.1 && tiles(scale) > MOST_RENDER_TILES as f64 {
+        scale -= 0.005;
+    }
+    scale
+}
+
+/// [`render_size`] at `scale`, kept under [`most_render_scale`].
+fn capped_render_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    let scale = scale.min(most_render_scale(width, height));
     (render_side(width, scale), render_side(height, scale))
 }
 
@@ -868,6 +944,11 @@ pub fn mfg_unlocker(path: &str) {
     let _ = MFG_UNLOCKER.set(path.to_owned());
 }
 
+/// Whether the MFG Unlocker mod was loaded (`crate::mfg_unlock` then leaves the model to it).
+pub(crate) fn mfg_unlocker_loaded() -> bool {
+    MFG_UNLOCKER.get().is_some()
+}
+
 /// What NGX's capability parameters say of its frame generation: the most
 /// frames it generates to one of the title's (1 where it does not say:
 /// a model before multi frame generation), or why it is not there.
@@ -915,6 +996,81 @@ struct Feature {
     /// map points at (world to view, view to clip), kept while it lives.
     rr: bool,
     camera: Mutex<[[[f32; 4]; 4]; 2]>,
+    /// The flags of the context it was made for: a spare ([`SPARE`]) serves
+    /// a new context only with the same.
+    ctx_flags: u32,
+}
+
+/// `LARP_DLSS_REUSE=1` (off by default): the features of contexts the title
+/// destroyed are kept ([`SPARE`]) for the next context that asks for the
+/// same. The title makes its upscaler context again at its frame resets
+/// (scene changes, cut-scenes, a settings change), and making a DLSS
+/// feature holds the render thread 1.5 to 2 s each time. From
+/// cuddlyblanket/larp-frontier (e3236731d).
+fn reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DLSS_REUSE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("DLSS: features of destroyed contexts kept for the next context (LARP_DLSS_REUSE=1)");
+        }
+        on
+    })
+}
+
+/// [`reuse`]'s kept features, two at most (Super Resolution's and Ray
+/// Reconstruction's); a feature made anew lets them go.
+static SPARE: Mutex<Vec<Arc<Feature>>> = Mutex::new(Vec::new());
+static REUSED: AtomicU64 = AtomicU64::new(0);
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if !reuse() {
+            return;
+        }
+        let Some(feature) = self.feature.get_mut().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let gone = {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            spare.push(feature);
+            let over = spare.len().saturating_sub(2);
+            spare.drain(..over).collect::<Vec<_>>()
+        };
+        // Released outside the lock (each takes NGX's).
+        drop(gone);
+    }
+}
+
+/// Whether kept feature `f` serves a context of `ctx_flags` asking for
+/// `render` (at most) to `output`, of kind `rr`, with `auto_exposure`.
+fn spare_fits(f: &Feature, ctx_flags: u32, render: [u32; 2], output: [u32; 2], auto_exposure: bool, rr: bool) -> bool {
+    f.output == output
+        && render[0] <= f.render[0]
+        && render[1] <= f.render[1]
+        && (f.auto_exposure || !auto_exposure)
+        && f.rr == rr
+        && f.ctx_flags == ctx_flags
+}
+
+#[cfg(test)]
+#[test]
+fn a_spare_serves_only_the_same_ask() {
+    let f = Feature {
+        handle: 0,
+        params: 0,
+        render: [1712, 960],
+        output: [2560, 1440],
+        auto_exposure: false,
+        rr: true,
+        camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+        ctx_flags: 0x10,
+    };
+    assert!(spare_fits(&f, 0x10, [1712, 960], [2560, 1440], false, true));
+    assert!(spare_fits(&f, 0x10, [1280, 720], [2560, 1440], false, true), "a smaller render fits");
+    assert!(!spare_fits(&f, 0x10, [1920, 1080], [2560, 1440], false, true), "a larger render does not");
+    assert!(!spare_fits(&f, 0x10, [1712, 960], [3840, 2160], false, true), "another output");
+    assert!(!spare_fits(&f, 0x10, [1712, 960], [2560, 1440], true, true), "auto exposure asked, not made with it");
+    assert!(!spare_fits(&f, 0x10, [1712, 960], [2560, 1440], false, false), "Super Resolution, not RR");
+    assert!(!spare_fits(&f, 0x11, [1712, 960], [2560, 1440], false, true), "another context's flags");
 }
 
 impl Drop for Feature {
@@ -1358,6 +1514,7 @@ fn make_feature(
         auto_exposure,
         rr,
         camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+        ctx_flags: ctx.flags,
     })
 }
 
@@ -1485,6 +1642,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    // The feature, its subrect and frame generation see only the lines the title draws
+    // (`LARP_DLSS_CROP_PADDING`).
+    let title_render = render;
+    let render = if crop_padding() { crop_grid_padding(render, upscale) } else { render };
+    if render != title_render {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                title = format_args!("{}x{}", title_render[0], title_render[1]),
+                render = format_args!("{}x{}", render[0], render[1]),
+                output = format_args!("{}x{}", upscale[0], upscale[1]),
+                "DLSS: the render size taken without the grid's padding past the output's aspect (said once)"
+            );
+        }
+    }
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
@@ -1528,6 +1700,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
         let mut made_here = false;
+        // Taken from [`SPARE`]: its history is the last context's, so this frame resets it.
+        let mut reused = false;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
@@ -1541,12 +1715,33 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             });
             let asked = (wanted_render, upscale, auto_exposure, rr);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+            let spare = if fits || !reuse() {
+                None
+            } else {
+                let mut spares = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+                let at = spares.iter().position(|f| spare_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
+                at.map(|i| spares.remove(i))
+            };
             if fits {
                 (slot.clone(), None)
+            } else if let Some(feature) = spare {
+                reused = true;
+                tracing::info!(
+                    render = format_args!("{}x{}", feature.render[0], feature.render[1]),
+                    output = format_args!("{}x{}", feature.output[0], feature.output[1]),
+                    ray_reconstruction = rr,
+                    reused = REUSED.fetch_add(1, Relaxed) + 1,
+                    "DLSS: the feature of the title's last context taken again (no new feature made)"
+                );
+                let old = slot.replace(feature.clone());
+                (Some(feature), old)
             } else if *refused == Some(asked) {
                 (None, slot.take())
             } else {
                 made_here = true;
+                // Nothing kept fitted: the spares go before a new feature takes the card's memory.
+                let spares = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+                drop(spares);
                 let made = {
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
@@ -1606,17 +1801,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
-            map.set_i32(c"Reset", i32::from(reset));
+            // ZerefDragnee1l 3c88d8940 / 1fd05bbf0: no NaN or infinity reaches NGX (one spreads as pink/white blobs).
+            let safe_jitter = sanitize_jitter(jitter);
+            let safe_scale = sanitize_mv_scale(scale);
+            let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
+            map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
+            map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
+            map.set_f32(c"MV.Scale.X", safe_scale[0]);
+            map.set_f32(c"MV.Scale.Y", safe_scale[1]);
+            map.set_i32(c"Reset", i32::from(reset || reused));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            map.set_f32(c"FrameTimeDeltaInMsec", safe_frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
         };
@@ -1779,6 +1978,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grid_padding_past_the_output_aspect_is_cropped() {
+        // Performance at 3840x2160: 1080 lines rounded up to the grid's 1088.
+        assert_eq!(crop_grid_padding([1920, 1088], [3840, 2160]), [1920, 1080]);
+        // 0.6 of 2560x1080: 648 lines rounded up to 656.
+        assert_eq!(crop_grid_padding([1536, 656], [2560, 1080]), [1536, 648]);
+        assert_eq!(crop_grid_padding([1936, 1080], [3840, 2160]), [1920, 1080]);
+        // At the output's aspect already, or no whole-pixel size there: as it is.
+        assert_eq!(crop_grid_padding([1920, 1080], [3840, 2160]), [1920, 1080]);
+        assert_eq!(crop_grid_padding([1712, 960], [2560, 1440]), [1712, 960]);
+        assert_eq!(crop_grid_padding([1000, 576], [2560, 1440]), [1000, 576]);
+        // More than the grid's 16 lines is the title's own size; never grown; zeros.
+        assert_eq!(crop_grid_padding([1920, 1200], [3840, 2160]), [1920, 1200]);
+        assert_eq!(crop_grid_padding([1920, 1072], [3840, 2160]), [1920, 1072]);
+        assert_eq!(crop_grid_padding([0, 1088], [3840, 2160]), [0, 1088]);
+        assert_eq!(crop_grid_padding([1920, 1088], [0, 0]), [1920, 1088]);
+    }
+
+    #[test]
     fn rr_presets_follow_the_header() {
         assert_eq!(rr_preset("default"), Some(0));
         assert_eq!(rr_preset(""), Some(0));
@@ -1840,6 +2057,39 @@ mod tests {
         assert_eq!(perf_quality(render_side(1440, 1.0 / 3.0) as f32 / 1440.0), 3);
     }
 
+    /// Every output `resolution` takes at each upscaler mode: the render size is on
+    /// the grid, inside the output, at its aspect within a grid line, and within
+    /// the tiles the title's dispatches hold; up to 4K's pixels it is the mode's.
+    #[test]
+    fn render_sizes_hold_at_every_output_and_mode() {
+        let outputs = [
+            (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (5120, 2880), (7680, 4320),
+            (1920, 1200), (2560, 1600), (3840, 2400),
+            (2560, 1080), (3440, 1440), (3840, 1600), (5120, 2160),
+            (3840, 1080), (5120, 1440), (7680, 2160), (1360, 768), (16384, 1024),
+        ];
+        for (w, h) in outputs {
+            for scale in [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0] {
+                let (rw, rh) = capped_render_size(w, h, scale);
+                assert!(rw % GRID == 0 && rh % GRID == 0 && rw <= w && rh <= h, "{w}x{h} at {scale}: {rw}x{rh}");
+                assert!(i64::from(rw / GRID) * i64::from(rh / GRID) <= MOST_RENDER_TILES as i64, "{w}x{h} at {scale}: {rw}x{rh}");
+                // Each side within half a grid line of one scale: the output's aspect.
+                let off = (f64::from(rw) / f64::from(w) - f64::from(rh) / f64::from(h)).abs();
+                assert!(off <= 8.0 / f64::from(rw) + 8.0 / f64::from(rh) + 1e-9, "{w}x{h} at {scale}: {rw}x{rh}");
+                if u64::try_from(w * h).unwrap() <= 3840 * 2160 {
+                    assert_eq!((rw, rh), (render_side(w, scale), render_side(h, scale)));
+                }
+            }
+        }
+        assert_eq!(capped_render_size(3840, 2160, 1.0), (3840, 2160));
+        assert_eq!(capped_render_size(5120, 1440, 1.0), (5120, 1440));
+        assert_eq!(capped_render_size(7680, 4320, 0.5), (3840, 2160));
+        assert!(most_render_scale(5120, 2880) < 0.76 && most_render_scale(5120, 2880) > 0.74);
+        // The final gather's groups at the largest render size fit the parts.
+        let (rw, rh) = capped_render_size(3840, 2400, 1.0);
+        assert!(u64::try_from(rw / GRID * (rh / GRID) * 8).unwrap() <= u64::from(crate::indirect::SPLIT * crate::indirect::PART));
+    }
+
     #[test]
     fn frame_generation_capability_from_ngx() {
         let ok = |most| fg_capability(Some(1), Some(0), Some(1), (None, None), most);
@@ -1865,5 +2115,39 @@ mod tests {
         assert_eq!(pick(DLSS, none), OWN);
         assert_eq!(pick(FSR, none), OWN);
         assert_eq!(pick(OWN, rtx), OWN);
+    }
+}
+
+/// Non-finite jitter offsets become 0 before NGX (ZerefDragnee1l 3c88d8940).
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// Zero or non-finite motion-vector scales become 1, valid negative ones stay (ZerefDragnee1l 1fd05bbf0).
+fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+/// A non-positive or non-finite pre-exposure becomes 1, a negative or non-finite frame delta 16.667 ms (3c88d8940).
+fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
+    let pre = if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 };
+    let delta = if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 };
+    (pre, delta)
+}
+
+#[cfg(test)]
+mod nan_guard_tests {
+    use super::{sanitize_jitter, sanitize_mv_scale, sanitize_scalars};
+
+    #[test]
+    fn sanitizes_nonfinite_and_out_of_range_dlss_scalars() {
+        assert_eq!(sanitize_jitter([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(sanitize_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sanitize_mv_scale([-1.0, -0.5]), [-1.0, -0.5]);
+        assert_eq!(sanitize_mv_scale([0.0, -0.0]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NAN, f32::INFINITY]), [1.0, 1.0]);
+        assert_eq!(sanitize_scalars(2.5, 8.3), (2.5, 8.3));
+        assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
     }
 }

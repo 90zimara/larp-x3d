@@ -3,7 +3,7 @@ BUILD.txt says which commit this is. You need your own copy of the game; nothing
 
 New here? Read HOW-TO-PLAY.txt first.
 
-What is new compared to CNF's larp (larp-dilih 1.2.1; full list in CHANGELOG.md)
+What is new compared to CNF's larp (larp-dilih 1.2.2; full list in CHANGELOG.md)
 - Ray-traced sun shadows Medium at least (the game's own value is Low).
 - Fixes: a GPU hang ("gun shop" crash), black flickering textures and trees, cascade shadow staircases,
   AMD / Intel fixes with an FSR fallback, safer behaviour on GeForce GTX 10 cards.
@@ -18,7 +18,7 @@ Start, with the launcher
 1. larp-launcher.exe   asks once for the game's exe (game_scarlett_master.exe in the game's folder).
 2. Set resolution (1440p by default), frame rate, upscaler, frame generation, texture detail; Play.
    Upscaler, its quality, sharpening, frame generation, frame rate and texture detail are the same
-   settings as the game's F10 menu: a change in either shows in the other. The rest is under Advanced.
+   settings as the game's F10 menu: a change in either shows in the other. The sidebar has a page each.
    Its settings: %LOCALAPPDATA%\larp-launcher\launcher.ini; its logs: %LOCALAPPDATA%\larp-launcher\logs.
 
 Start, the way CNF's larp does (no launcher)
@@ -35,7 +35,10 @@ What runs write stays in this folder: cache\ (translated shaders, made during th
 loads are slow), data\ (the game's saves and settings), logs\. To report a problem send the log (the
 launcher's newest log, or logs\play.log), BUILD.txt, your card and driver version, and what you saw.
 
-To update: unpack the new package into a new folder and move data\ (and cache\, game-dir.txt) over.
+To update: unpack the new package into a new folder beside the old one and start its larp-launcher.exe. It
+offers to bring over your settings and saves (data\), shaders (cache\) and your own controls.ini from the older
+folder: press Yes, or later Folders > Bring over from an older version... Nothing in the old folder is deleted.
+With the scripts only: move data\ (and cache\, game-dir.txt) over by hand.
 
 Needs Windows 10/11 x64 and a current graphics driver; DLSS needs an NVIDIA RTX card. Resizable BAR on in
 the BIOS is recommended.

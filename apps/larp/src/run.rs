@@ -41,6 +41,10 @@ pub fn run(
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
+        // And from a stall watcher while a wait of ours is open
+        // (`LARP_FEED_ON_STALL=report|1`, cnf-extras; unset: nothing).
+        larp_hle::stallfeed::our_waits_from(larp_hle::stallfeed::layer_waits);
+        larp_hle::stallfeed::start(heartbeat);
     }
     quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -124,22 +128,42 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // The settings file before the hooks that read it (the prompts and the DualSense read theirs at the start).
+    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // Memory below its rated speed (XMP/EXPO off): a line (`advisor`, larp-frontier).
+    crate::advisor::check();
     // Button prompts (after gamingwithhomie/larp dfb445b01): PlayStation symbols (Cross / Circle /
     // Square / Triangle / L1-R2 / Touchpad) or PC keyboard key caps.
     //   LARP_PROMPTS=auto (default): PlayStation symbols if a DualSense/DS4 pad is connected
     //   LARP_PROMPTS=playstation|ps|dualsense: PlayStation symbols
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: keyboard key caps
     //   LARP_PROMPTS=xbox: the stock Xbox prompts
+    //   LARP_PROMPTS=last: key caps after the keyboard or mouse, the pad's pictures after a pad
+    //     (PlayStation with a DualSense/DS4, else Xbox), for each menu or HUD part loaded after
+    //     the switch (larp-frontier)
+    // Unset: settings.ini's button_prompts (the F10 menu's Controller page).
     {
         use larp_game::prompts::Style;
-        let prompts_env = std::env::var("LARP_PROMPTS").ok();
-        let style = match prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Style::KeyCaps),
-            _ if larp_hle::modules::gameinput::playstation_pad_present() => Some(Style::PlayStation),
-            _ => None,
-        };
+        let prompts_env = std::env::var("LARP_PROMPTS").ok().or_else(|| larp_hle::settings::chosen("button_prompts").map(str::to_owned));
+        let asked = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        if matches!(asked.as_deref(), Some("last" | "follow"))
+            && let Some(b) = build
+        {
+            let pad = larp_hle::modules::gameinput::playstation_pad_present().then_some(Style::PlayStation);
+            let keys = larp_hle::modules::gameinput::prompt_keys();
+            // The keyboard first where it drives the game, else the pad, until either is used.
+            larp_core::pad::note_input(keys.is_some() || std::env::var_os("LARP_MNK_BINDINGS").is_some());
+            if let Some(keys) = keys {
+                larp_game::prompts::use_bound_keys(keys);
+            }
+            let label = if pad.is_some() { "key caps or PlayStation symbols" } else { "key caps or the Xbox pictures" };
+            // SAFETY: the mapped image of this build, before the title runs.
+            match unsafe { larp_game::prompts::hook::install_auto(&image, b.key_prompts, pad) } {
+                Ok(()) => println!("prompts        {label}, by the input used last: hook placed"),
+                Err(refused) => println!("prompts        {label}: {refused}"),
+            }
+        }
+        let style = prompt_style(asked.as_deref(), larp_hle::modules::gameinput::playstation_pad_present);
         if let Some(style) = style
             && let Some(b) = build
         {
@@ -163,18 +187,25 @@ pub fn run(
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
-    // The settings file before the hooks that read it.
-    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
-    // An output wider than 16:9 (2560x1080, 3440x1440, 5120x1440, a monitor's
+    // Any output but the title's own five modes (21:9, 32:9, 16:10, 5K, a monitor's
     // own size) is made the title's own display mode (gamingwithhomie/larp
-    // 8e0097f14, there for 3440x1440 alone); 16:9 sizes go as before.
-    if let Some(res) = larp_hle::settings::output_size()
-        && larp_hle::settings::wider_than_16_9(res)
-    {
-        // SAFETY: the mapped image is live and no title thread has started.
-        unsafe { crate::hooks::ultrawide_output(&hash, image.base(), res)? };
-        let _ = larp_core::NATIVE_OUTPUT.set(res);
-        println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+    // 8e0097f14, there for 3440x1440 alone; every custom size, as Tom Stefanou's
+    // 0fe7ec18b found); the title's modes go as before.
+    if let Some(res) = larp_hle::settings::output_size() {
+        let most = larp_hle::dlss::most_render_scale(res.0 as i32, res.1 as i32);
+        if most < 1.0 {
+            println!("resolution     render size at most {:.0}% of {}x{} a side (4K's pixels: what the title's dispatches hold)", most * 100.0, res.0, res.1);
+        }
+        if larp_hle::settings::resolution::native(res) {
+            // SAFETY: the mapped image is live and no title thread has started.
+            match unsafe { crate::hooks::ultrawide_output(&hash, image.base(), res, most as f32) } {
+                Ok(()) => {
+                    let _ = larp_core::NATIVE_OUTPUT.set(res);
+                    println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+                }
+                Err(e) => tracing::warn!("resolution: no native display mode for {}x{} ({e}); the title takes its nearest own mode", res.0, res.1),
+            }
+        }
     }
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -188,6 +219,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::tintfix::install(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
@@ -196,6 +228,8 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    // Native keyboard and mouse (native-truekeys), only with LARP_NATIVE_INPUT=1.
+    larp_hle::native_input::install(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
@@ -211,7 +245,11 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // The pause menu's Exit Game (`exit_game`, off by default; build 1.0.2.1).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::exitgame::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -219,6 +257,20 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Last of the hooks in the title's code, so that its byte checks see
+    // what every other hook left: the record-set guard
+    // (`LARP_RECSET_GUARD=report|1`, cnf-extras; unset: nothing is changed).
+    // Only for the build the hook tables know; every byte relied on is
+    // compared first and nothing is placed on a difference.
+    // SAFETY: the image is mapped at its base, its size in bytes, and no
+    // title code runs yet.
+    unsafe {
+        larp_hle::recguard::install(
+            image.base(),
+            image.info().size_of_image as usize,
+            larp_game::hooks::hooks(&hash).is_some(),
+        )
+    };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -512,5 +564,37 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+/// The prompts' pictures for `button_prompts` / `LARP_PROMPTS` (lower case): `None` for the game's
+/// Xbox ones (and `last`, placed apart); auto (unset, `auto`, anything else) asks whether a
+/// PlayStation pad is connected.
+fn prompt_style(asked: Option<&str>, playstation: impl FnOnce() -> bool) -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    match asked {
+        Some("last" | "follow" | "xbox") => None,
+        Some("playstation" | "ps" | "dualsense") => Some(Style::PlayStation),
+        Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Style::KeyCaps),
+        _ if playstation() => Some(Style::PlayStation),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::prompt_style;
+    use larp_game::prompts::Style;
+
+    #[test]
+    fn auto_follows_a_playstation_pad() {
+        assert_eq!(prompt_style(None, || true), Some(Style::PlayStation));
+        assert_eq!(prompt_style(Some("auto"), || true), Some(Style::PlayStation));
+        assert_eq!(prompt_style(None, || false), None);
+        assert_eq!(prompt_style(Some("xbox"), || true), None);
+        assert_eq!(prompt_style(Some("keys"), || true), Some(Style::KeyCaps));
+        assert_eq!(prompt_style(Some("playstation"), || false), Some(Style::PlayStation));
+        // `last` places its own hook.
+        assert_eq!(prompt_style(Some("last"), || true), None);
     }
 }

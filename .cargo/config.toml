@@ -3,6 +3,9 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+# libdeflate (`libdeflater`, LARP_INFLATE=fast) includes <stdatomic.h> unless the compiler says it has no C11
+# atomics, and MSVC 14.5x no longer says so but refuses the header below C11.
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"
 
 [alias]
 xtask = "run --quiet --package xtask --"

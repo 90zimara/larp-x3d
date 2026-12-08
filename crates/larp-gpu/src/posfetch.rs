@@ -135,14 +135,11 @@ pub(crate) fn after_device(device: &ID3D12Device) {
             "ray tracing position fetch: on (LARP_RT_POSITION_FETCH=1, preview runtime): bottom levels with \
              ALLOW_DATA_ACCESS, replacements from the 6.10 folder"
         ),
-        Some(why) => tracing::warn!(
-            sdk,
-            experimental,
-            sm,
-            tier,
-            why,
-            "ray tracing position fetch: off, not supported here; the run goes on as without LARP_RT_POSITION_FETCH \
-             (the copies of positions, the 6.6 replacements)"
+        Some(why) => larp_core::sense::fixed(
+            "LARP_RT_POSITION_FETCH",
+            "1",
+            &format!("not supported here: {why}; SDK {sdk}, shader model {sm}, RT tier {tier}, {experimental} experimental features"),
+            "off (the copies of positions, the 6.6 replacements)",
         ),
     }
 }

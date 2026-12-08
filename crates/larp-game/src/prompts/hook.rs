@@ -25,8 +25,9 @@ const TEXT_BUFFER_BYTES: usize = 512;
 /// The largest movie copied: the icon movie is 28 KB (Series 1.0.2.1), and
 /// a larger one costs a copy and a parse on the loading thread for nothing.
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
-/// The most distinct icon movies redrawn in one run; the title has one.
-const MOST_DRAWN: usize = 8;
+/// The most redrawn copies kept in one run: the title has one icon movie, drawn as key caps
+/// for each situation with keys of its own (13 at most) and as PlayStation symbols.
+const MOST_DRAWN: usize = 32;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
 /// A UI runtime string is a pointer to a block, with flags in these bits
@@ -85,9 +86,29 @@ struct Title {
 
 static TITLE: OnceLock<Title> = OnceLock::new();
 
-/// What the icon movie is redrawn as, set once with the hook; key caps
+/// What the icon movie is answered with, set once with the hook; key caps
 /// until then.
-static STYLE: OnceLock<Style> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Always this style.
+    Fixed(Style),
+    /// Key caps while the keyboard and mouse were used last
+    /// (`larp_core::pad::keyboard_last`), the pad's pictures otherwise: its
+    /// style, or the title's own (Xbox) for `None`. A movie that loads the
+    /// icon movie after the switch gets the other set.
+    Auto { pad: Option<Style> },
+}
+
+static STYLE: OnceLock<Mode> = OnceLock::new();
+
+/// The set a style is drawn for: the key caps' situation ([`super::key_set`]), 0 for symbols.
+fn set_for(style: Style) -> usize {
+    if style == Style::KeyCaps { super::key_set() } else { 0 }
+}
+
+fn mode() -> Mode {
+    STYLE.get().copied().unwrap_or(Mode::Fixed(Style::KeyCaps))
+}
 
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
@@ -113,18 +134,21 @@ fn warn_once(warning: Warning) {
     }
 }
 
-/// A movie the store handed over and our redrawn copy of it.
+/// A movie the store handed over and our redrawn copy of it in a style (and, for key caps,
+/// a situation's set).
 struct Drawn {
     original: Box<[u8]>,
+    style: Style,
+    set: usize,
     redrawn: &'static [u8],
 }
 
-/// Where the store keeps a movie we have a redrawn copy of.
+/// Where the store keeps an icon movie, and a copy of it to draw from.
 struct Stored {
     tag: String,
     address: usize,
     len: usize,
-    redrawn: &'static [u8],
+    original: Box<[u8]>,
 }
 
 /// The redrawn movies, one per distinct original; icon movies that could
@@ -132,7 +156,7 @@ struct Stored {
 /// is never freed: the title may read it for as long as it runs.
 struct Kept {
     drawn: Vec<Drawn>,
-    refused: Vec<Box<[u8]>>,
+    refused: Vec<(Box<[u8]>, Style, usize)>,
     stored: Vec<Stored>,
 }
 
@@ -172,6 +196,27 @@ pub unsafe fn install(
     offsets: HookOffsets,
     style: Style,
 ) -> Result<(), Refused> {
+    // SAFETY: forwarded.
+    unsafe { place(image, offsets, Mode::Fixed(style)) }
+}
+
+/// [`install`], with the icons following the input used last: key caps
+/// after the keyboard or mouse, `pad` (`None`: the title's own Xbox
+/// pictures) after a pad, for every movie that loads the icon movie from
+/// then on.
+///
+/// # Safety
+///
+/// As [`install`].
+pub unsafe fn install_auto(image: &LoadedImage, offsets: HookOffsets, pad: Option<Style>) -> Result<(), Refused> {
+    // SAFETY: forwarded.
+    unsafe { place(image, offsets, Mode::Auto { pad }) }
+}
+
+/// # Safety
+///
+/// As [`install`].
+unsafe fn place(image: &LoadedImage, offsets: HookOffsets, mode: Mode) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
     let slot = offsets.movie_address_builder.0;
     // SAFETY: no title thread runs, per the caller.
@@ -193,7 +238,7 @@ pub unsafe fn install(
         }
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
-    STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?;
+    STYLE.set(mode).map_err(|_| Refused::AlreadyPlaced)?;
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
@@ -308,11 +353,11 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
 /// The redrawn copy of `original`, drawn once for each distinct original.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+fn redrawn(original: Box<[u8]>, style: Style, set: usize) -> Option<&'static [u8]> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
-            .find(|drawn| drawn.original == original)
+            .find(|drawn| drawn.original == original && drawn.style == style && drawn.set == set)
             .map(|drawn| drawn.redrawn)
     };
     {
@@ -320,7 +365,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         if let Some(redrawn) = drawn_before(&kept) {
             return Some(redrawn);
         }
-        if kept.refused.contains(&original) {
+        if kept.refused.iter().any(|(o, s, n)| *o == original && *s == style && *n == set) {
             return None;
         }
         if kept.drawn.len() >= MOST_DRAWN {
@@ -331,8 +376,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     }
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
+    let warning = match style.redraw(set, &original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
@@ -340,11 +384,12 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
                 return Some(redrawn);
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
+            kept.drawn.push(Drawn { original, style, set, redrawn });
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
                     bytes = redrawn.len(),
+                    set,
                     "prompts: key caps drawn into the icon movie"
                 ),
                 Style::PlayStation => tracing::info!(
@@ -359,8 +404,8 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
     let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN && !kept.refused.contains(&original) {
-        kept.refused.push(original);
+    if kept.refused.len() < MOST_DRAWN * 2 && !kept.refused.iter().any(|(o, s, n)| *o == original && *s == style && *n == set) {
+        kept.refused.push((original, style, set));
     }
     drop(kept);
     warn_once(warning);
@@ -375,10 +420,17 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
+    let original = unsafe { copy_of(memory) };
+    // Only the icon movie is redrawn at all (another movie keeps its own): drawn once here to
+    // know it, in the fixed style or as key caps; the other pictures and situations when asked for.
+    let probe = match mode() {
+        Mode::Fixed(style) => style,
+        Mode::Auto { .. } => Style::KeyCaps,
+    };
+    let icons = original.filter(|o| redrawn(o.clone(), probe, set_for(probe)).is_some());
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
-    let Some(redrawn) = redrawn else {
+    let Some(original) = icons else {
         return;
     };
     if kept.stored.len() >= MOST_STORED {
@@ -388,19 +440,28 @@ unsafe fn keep(memory: &InMemory) {
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
-        redrawn,
+        original,
     });
 }
 
-/// The redrawn copy of the movie the store keeps at `memory`.
+/// The redrawn copy of the movie the store keeps at `memory` for the input
+/// used last ([`Mode`]) and, for key caps, the keyboard's situation now; `None`: the title's own.
 fn served(memory: &InMemory) -> Option<&'static [u8]> {
-    kept()
+    let style = match mode() {
+        Mode::Fixed(style) => style,
+        Mode::Auto { .. } if larp_core::pad::keyboard_last() => Style::KeyCaps,
+        Mode::Auto { pad } => pad?,
+    };
+    let original = kept()
         .stored
         .iter()
         .find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
-        })
-        .map(|stored| stored.redrawn)
+        })?
+        .original
+        .clone();
+    // Drawn once a style and set, outside the lock.
+    redrawn(original, style, set_for(style))
 }
 
 /// Answers a movie that loads the icon movie by name with our copy.
@@ -418,13 +479,16 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
-        match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
-            Style::KeyCaps => {
+        match mode() {
+            Mode::Fixed(Style::KeyCaps) => {
                 tracing::info!("prompts: the title loads the icon movie with key caps");
             }
-            Style::PlayStation => {
+            Mode::Fixed(Style::PlayStation) => {
                 tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
             }
+            Mode::Auto { .. } => tracing::info!(
+                "prompts: the title loads the icon movie with the icons of the input used last (key caps or the pad's)"
+            ),
         }
     }
 }

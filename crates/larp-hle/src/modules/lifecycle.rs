@@ -215,7 +215,30 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    set_icon(hwnd);
     detach_ime(hwnd);
+    super::theme::apply(hwnd);
+}
+
+/// Gives a top-level title window the program's icon (`apps/larp/build.rs`: icon group 1) in
+/// its title bar and on the taskbar; the title's own class has none. Nothing without it.
+fn set_icon(hwnd: HWND) {
+    // SAFETY: a window this thread just created; the icons are shared, owned by the system.
+    unsafe {
+        if !wm::GetParent(hwnd).is_null() {
+            return;
+        }
+        let exe = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+        let icon = |cx, cy, flags| wm::LoadImageW(exe, 1 as PCWSTR, wm::IMAGE_ICON, cx, cy, flags | wm::LR_SHARED);
+        for (kind, image) in [
+            (wm::ICON_BIG, icon(0, 0, wm::LR_DEFAULTSIZE)),
+            (wm::ICON_SMALL, icon(wm::GetSystemMetrics(wm::SM_CXSMICON), wm::GetSystemMetrics(wm::SM_CYSMICON), 0)),
+        ] {
+            if !image.is_null() {
+                wm::SendMessageW(hwnd, wm::WM_SETICON, kind as WPARAM, image as LPARAM);
+            }
+        }
+    }
 }
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
@@ -246,10 +269,15 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+    // A user close (close button, Alt+F4, window or taskbar menu), or a
+    // WM_CLOSE another program sends the top-level window
+    // (`Process.CloseMainWindow`, `taskkill` without `/F`): a console title
+    // never sees either, and a WM_CLOSE passed on destroyed the window while
+    // the title kept presenting to it (larpcity/larp #2035).
+    // SAFETY: `hwnd` is the window this procedure runs for.
+    let top_level = message == wm::WM_CLOSE && unsafe { wm::GetParent(hwnd) }.is_null();
+    if let Some(why) = close_request(message, wparam, top_level) {
+        end_title(why, Box::new(|| {}));
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -267,6 +295,10 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
+    // The system's dark or light theme changed: the title bar follows (`theme`).
+    if message == wm::WM_SETTINGCHANGE {
+        super::theme::apply_for_setting(hwnd, lparam);
+    }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
@@ -282,6 +314,17 @@ extern "system" fn window_proc(
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    }
+}
+
+/// How a close asked of the window is logged, if `message` is one: a user close
+/// (`WM_SYSCOMMAND`/`SC_CLOSE`) or a `WM_CLOSE` to the top-level window. A child
+/// window's `WM_CLOSE` is its own.
+fn close_request(message: u32, wparam: WPARAM, top_level: bool) -> Option<&'static str> {
+    match message {
+        wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
+        wm::WM_CLOSE if top_level => Some("window closed (WM_CLOSE)"),
+        _ => None,
     }
 }
 
@@ -376,6 +419,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // No DualSense trigger left stiff, no pad left rumbling (larp 1.2.0's #875).
+    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
@@ -426,5 +471,19 @@ mod suspend_tests {
         assert_eq!(s.suspend.register(Some(save), ctx, &mut id), 0);
         constrain_then_suspend(&constrained, &s.suspend);
         assert_eq!(*s.calls.lock().unwrap(), [1, 2]);
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn close_request_handles_sc_close_and_top_level_wm_close_only() {
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, false), Some("window closed"));
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, (wm::SC_CLOSE as usize) | 0x4, true), Some("window closed"));
+        assert_eq!(close_request(wm::WM_CLOSE, 0, true), Some("window closed (WM_CLOSE)"));
+        assert_eq!(close_request(wm::WM_CLOSE, 0, false), None);
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, true), None);
     }
 }

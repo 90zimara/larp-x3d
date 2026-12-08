@@ -308,12 +308,59 @@ fn config() -> Option<&'static Bindings> {
                     Some(b)
                 }
                 Err(e) => {
-                    tracing::warn!("mouse and keyboard: off, bindings.ini does not read: {e}");
+                    tracing::warn!(
+                        "bindings.ini ({}) not used, it does not read: {e}; controls.ini's keyboard and mouse instead (1:1 look). Clear the launcher's Folders > Mouse and keys row",
+                        std::path::Path::new(&file).display()
+                    );
                     None
                 }
             }
         })
         .as_ref()
+}
+
+/// The keys `bindings.ini` binds to each pad control, first choice first, for the key-cap prompts
+/// (`larp_game::prompts::use_bound_keys`): a prompt then shows the key the player presses (F for
+/// Y, Interact), not the stand-in pad's. The sprint keys come first for the left stick (they click
+/// it); the wheel has no cap and is passed over there. `None` with mouse and keyboard off.
+pub(crate) fn prompt_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
+    use larp_core::pad::PadControl as P;
+    let b = config()?;
+    let button = |name: &str| -> Vec<u8> {
+        let bit = BUTTONS.iter().find(|(n, _)| *n == name).map(|(_, bit)| *bit);
+        b.buttons.iter().filter(|(_, at)| Some(*at) == bit).map(|(vk, _)| *vk).collect()
+    };
+    let axis = |name: &str| -> Vec<u8> {
+        AXES.iter().position(|n| *n == name).map(|i| b.axes[i].clone()).unwrap_or_default()
+    };
+    let mut left_stick = b.sprint.clone();
+    left_stick.extend(button("LS"));
+    Some(vec![
+        (P::A, button("A")),
+        (P::B, button("B")),
+        (P::X, button("X")),
+        (P::Y, button("Y")),
+        (P::LeftShoulder, button("LB")),
+        (P::RightShoulder, button("RB")),
+        (P::LeftStick, left_stick),
+        (P::RightStick, button("RS")),
+        (P::Menu, button("Menu")),
+        (P::View, button("View")),
+        (P::Up, button("DpadUp")),
+        (P::Down, button("DpadDown")),
+        (P::Left, button("DpadLeft")),
+        (P::Right, button("DpadRight")),
+        (P::LeftTrigger, axis("LT")),
+        (P::RightTrigger, axis("RT")),
+        (P::LeftStickUp, axis("MoveUp")),
+        (P::LeftStickDown, axis("MoveDown")),
+        (P::LeftStickLeft, axis("MoveLeft")),
+        (P::LeftStickRight, axis("MoveRight")),
+        (P::RightStickUp, axis("LookUp")),
+        (P::RightStickDown, axis("LookDown")),
+        (P::RightStickLeft, axis("LookLeft")),
+        (P::RightStickRight, axis("LookRight")),
+    ])
 }
 
 pub(crate) fn enabled() -> bool {
@@ -592,6 +639,10 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // A pad in use and the window fullscreen: no cursor (`padcursor`, pad_hides_cursor).
+    if let Some(answer) = super::padcursor::window_message(hwnd, message, lparam) {
+        return Some(answer);
+    }
     // Without bindings.ini: the keyboard and mouse of `LARP_CONTROLS` (`mouse`).
     if !enabled() {
         return super::mouse::handle_window_message(hwnd, message, wparam, lparam).then_some(0);

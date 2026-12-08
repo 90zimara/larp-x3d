@@ -31,6 +31,8 @@ pub const INTEL: u32 = 0x8086;
 /// The host card's PCI vendor id; 0 until the device is made or where it
 /// cannot be asked.
 static VENDOR: AtomicU32 = AtomicU32::new(0);
+/// The host card's PCI device id; 0 until the device is made.
+static DEVICE: AtomicU32 = AtomicU32::new(0);
 /// The line [`at_device`] wrote.
 static LINE: OnceLock<String> = OnceLock::new();
 
@@ -55,6 +57,49 @@ pub fn vendor() -> u32 {
 /// known, or any card under Wine (module comment); else why not.
 pub(crate) fn nvidia_only() -> Result<(), String> {
     nvidia_only_for(vendor(), crate::host::on_wine())
+}
+
+/// Whether NVIDIA's features may be tried ([`nvidia_only`]), for the settings menu's choices.
+pub fn nvidia_features() -> bool {
+    nvidia_only().is_ok()
+}
+
+/// An NVIDIA card with tensor cores, which DLSS Super Resolution and Ray Reconstruction run on: RTX 20
+/// (Turing TU10x) and every later family, by PCI device id (pci-ids, pciutils/pciids): not Pascal and
+/// before (under 0x1E00), nor Turing's GTX 16 / MX chips TU116 (0x2180-0x21FF) and TU117
+/// (0x1F80-0x1FFF), nor the two GTX cards on TU106 (GTX 1660 SUPER 0x1F09, GTX 1650 0x1F0A).
+pub(crate) fn rtx(device: u32) -> bool {
+    device >= 0x1e00
+        && !(0x1f80..=0x1fff).contains(&device)
+        && !(0x2180..=0x21ff).contains(&device)
+        && !matches!(device, 0x1f09 | 0x1f0a)
+}
+
+/// An NVIDIA RTX 40 (Ada, AD10x) or RTX 50 (Blackwell, GB20x) card: PCI device ids 0x2680 to 0x2FFF
+/// (RTX 30, Ampere, ends below 0x2600), the cards DLSS frame generation runs on.
+pub(crate) fn ada_or_blackwell(vendor: u32, device: u32) -> bool {
+    vendor == NVIDIA && (0x2680..=0x2fff).contains(&device)
+}
+
+/// The host card runs DLSS Super Resolution and Ray Reconstruction (for the settings menu): NGX
+/// said so where it is ready, else its device id says so
+/// ([`rtx`]); a card whose maker is not known to be NVIDIA where NVIDIA's features are tried
+/// ([`nvidia_only`]) too. Not under `LARP_PRETEND_GPU=pascal`.
+pub fn dlss_card() -> bool {
+    nvidia_only().is_ok()
+        && !crate::hostcaps::pretend_pascal()
+        && (crate::dlss::ngx().is_some() || vendor() != NVIDIA || rtx(DEVICE.load(Relaxed)))
+}
+
+/// The host card runs DLSS frame generation (the layer's own or Skodar's): NGX said so where it
+/// answered yes, else its device id says it is an RTX 40/50 card ([`ada_or_blackwell`]); as
+/// [`dlss_card`] for a card not known to be NVIDIA's.
+pub fn dlss_fg_card() -> bool {
+    nvidia_only().is_ok()
+        && !crate::hostcaps::pretend_pascal()
+        && (crate::dlss::ngx().is_some_and(|ngx| ngx.fg.is_ok())
+            || vendor() != NVIDIA
+            || ada_or_blackwell(NVIDIA, DEVICE.load(Relaxed)))
 }
 
 fn nvidia_only_for(vendor: u32, wine: bool) -> Result<(), String> {
@@ -118,6 +163,7 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     // SAFETY: the driver package version (as `host::windows_pipeline_identity` asks it).
     let umd = adapter.as_ref().and_then(|a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()).unwrap_or(0) as u64;
     VENDOR.store(desc.VendorId, Relaxed);
+    DEVICE.store(desc.DeviceId, Relaxed);
     larp_shader::emit::set_host_vendor(desc.VendorId);
 
     // The features, from the one query of `crate::hostcaps` (less what LARP_PRETEND_GPU hides).
@@ -179,6 +225,33 @@ mod tests {
         assert!(nvidia_only_for(AMD, true).is_ok());
         assert_eq!(nvidia_only_for(AMD, false).unwrap_err(), "the host card is AMD's, not NVIDIA's");
         assert!(nvidia_only_for(INTEL, false).is_err());
+    }
+
+    #[test]
+    fn nvidia_cards_by_device_id() {
+        // (device id, tensor cores: DLSS SR/RR, RTX 40/50: DLSS frame generation)
+        for (id, sr, fg, card) in [
+            (0x1b06, false, false, "GTX 1080 Ti"),
+            (0x1f82, false, false, "GTX 1650 (TU117)"),
+            (0x1f0a, false, false, "GTX 1650 (TU106)"),
+            (0x1f09, false, false, "GTX 1660 SUPER (TU106)"),
+            (0x21c4, false, false, "GTX 1660 SUPER"),
+            (0x2182, false, false, "GTX 1660 Ti"),
+            (0x1f08, true, false, "RTX 2060"),
+            (0x1e07, true, false, "RTX 2080 Ti"),
+            (0x2503, true, false, "RTX 3060"),
+            (0x2206, true, false, "RTX 3080"),
+            (0x2204, true, false, "RTX 3090"),
+            (0x2482, true, false, "RTX 3070 Ti"),
+            (0x2786, true, true, "RTX 4070"),
+            (0x2684, true, true, "RTX 4090"),
+            (0x2c02, true, true, "RTX 5080"),
+            (0x2f58, true, true, "RTX 5070 Ti laptop"),
+        ] {
+            assert_eq!(rtx(id), sr, "{card} DLSS");
+            assert_eq!(ada_or_blackwell(NVIDIA, id), fg, "{card} DLSS frame generation");
+        }
+        assert!(!ada_or_blackwell(AMD, 0x2c02));
     }
 
     #[test]

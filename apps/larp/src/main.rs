@@ -3,13 +3,20 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod advisor;
 mod agility;
 mod census;
 mod copyback;
 mod heap_events;
 mod hooks;
 mod host_name;
+// The icon is made by build.rs; here only for its tests.
+#[cfg(test)]
+mod icon;
 mod inspect;
+#[cfg(test)]
+#[path = "../../../crates/larp-gpu/src/overlay/logo.rs"]
+mod logo;
 mod mips;
 mod mods;
 mod pieces;
@@ -17,7 +24,10 @@ mod precompile;
 mod run;
 mod shader;
 mod subrender;
+mod tintfix;
 mod translate;
+mod weather;
+mod ziplogs;
 
 use std::path::PathBuf;
 
@@ -138,6 +148,19 @@ enum Command {
     /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     Nvprofile,
+    /// Put the newest logs, the game's settings.ini and crash notes and the
+    /// launcher's settings into one .zip for a bug report, the Windows user
+    /// name taken out of every path (`ziplogs.rs`).
+    ZipLogs,
+    /// List the connected controllers and exit: a line for SDL3.dll (`sdl ...`
+    /// or `sdl missing ...`), then `pad <type> <source> <name>` for each pad.
+    /// The launcher's Controls page runs it; no game, no GPU.
+    Pads {
+        /// Then rumble each pad (heavy, then light) and show the game's light
+        /// bar colours on a PlayStation pad, saying each step.
+        #[arg(long)]
+        test: bool,
+    },
     /// Make the game's pipelines before play, outside the game: translate
     /// the shaders in the given files (the game's shaders.rpf, its exe and
     /// DLLs) and create every pipeline earlier runs listed, on every
@@ -155,6 +178,9 @@ enum Command {
         /// Threads (default: every logical processor).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Progress as lines on stdout (`progress <done>/<total> <phase> <seconds left>`), for the launcher.
+        #[arg(long)]
+        progress: bool,
     },
 }
 
@@ -173,6 +199,8 @@ enum Console {
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
+    // SAFETY: no other thread runs yet.
+    unsafe { larp_core::sense::scrub_env() };
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -218,6 +246,8 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            let stream_budget = larp_core::sense::budget_mb("--stream-budget", stream_budget);
+            let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
             if execute {
                 // Before anything that can pull a mod in (`host_name::apply`); MFG Unlocker
                 // before the D3D12 device, NGX and Streamline are set up in `run`.
@@ -228,7 +258,15 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
-        Command::Precompile { paths, used_only, if_needed, jobs } => precompile::run(paths, used_only, if_needed, jobs),
+        Command::ZipLogs => ziplogs::run(),
+        Command::Pads { test } => {
+            if test {
+                println!("testing your controller: rumble then light bar colours");
+            }
+            larp_hle::modules::gameinput::list_pads(test, &mut |line| println!("{line}"));
+            Ok(())
+        }
+        Command::Precompile { paths, used_only, if_needed, jobs, progress } => precompile::run(paths, used_only, if_needed, jobs, progress),
     }
 }
 
@@ -258,4 +296,17 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let game = larp_core::Config::load()?.game_dir;
     anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
     Ok(game.into_iter().collect())
+}
+
+#[cfg(test)]
+mod pads_tests {
+    use super::{Cli, Command};
+    use clap::Parser;
+
+    #[test]
+    fn pads_takes_test() {
+        assert!(matches!(Cli::try_parse_from(["larp", "pads"]).unwrap().command, Command::Pads { test: false }));
+        assert!(matches!(Cli::try_parse_from(["larp", "pads", "--test"]).unwrap().command, Command::Pads { test: true }));
+        assert!(Cli::try_parse_from(["larp", "pads", "--rumble"]).is_err());
+    }
 }

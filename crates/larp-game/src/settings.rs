@@ -64,6 +64,98 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// The performance panel (`larp_gpu::overlay::perf`): where it goes,
+    /// its size, what it shows and its background. Its choices' values
+    /// are the panel's own numbers.
+    Perf(Perf),
+    /// The pads (`larp_hle` gameinput, `apps/larp` prompts): read once at
+    /// the start, by the text of the choice.
+    Pad(PadPart),
+    /// Game options of the layer's own (`larp_hle`): [`Extra`].
+    Extra(Extra),
+    /// The monitor the window opens on (`larp_gpu::monitor`): 0 the primary
+    /// one, else its number in Windows' order.
+    Monitor,
+    /// DLSS multi frame generation past 2x on RTX 40 cards
+    /// (`larp_gpu::mfg_unlock`): 0 off, 1 on.
+    MfgUnlock,
+    /// The layer's cap on pictures shown a second (`larp_gpu::framecap`):
+    /// 0 off, 1 auto (just under the monitor's refresh), else the number.
+    FrameCap,
+    /// The layer's frame pacing (`larp_gpu::framecap`): 0 the cap alone,
+    /// 1 smooth.
+    FramePacing,
+    /// One setting of the HDR tone mapping before the interface
+    /// (`larp_gpu::tonemap`, hdr-larp's): `field` its dword
+    /// (`larp_gpu::tonemap::Field`), the tone mapper's with -1 for off.
+    HdrTonemap { field: u8 },
+    /// The video memory limit (`larp_gpu::cardmem::ask_percent`): 0 none, else
+    /// 50 to 90 percent of the card's own memory.
+    VramLimit,
+    /// The kept textures' cap (`larp_gpu::mips::ask_kept`): MiB.
+    KeptTextures,
+    /// The automatic kept textures' cap
+    /// (`larp_gpu::mips::ask_auto_cap`): 0 off, 1 on.
+    KeptAutoCap,
+    /// Read by the launcher, not the game: whether Play prepares the
+    /// shaders first (`larp precompile`), by the text of the choice.
+    Launcher,
+}
+
+/// A setting of the performance panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Perf {
+    /// 0 top left to 5 bottom right.
+    Position,
+    /// In percent.
+    Size,
+    /// 0 full, 1 compact.
+    Layout,
+    /// 0 see-through, 1 solid.
+    Background,
+}
+
+/// A setting of the pads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadPart {
+    /// The title's button pictures (`LARP_PROMPTS`).
+    Prompts,
+    /// A DualSense's adaptive triggers (`LARP_DS_TRIGGERS`).
+    Triggers,
+    /// A DualSense's lightbar (`LARP_DS_LIGHTBAR`).
+    Lightbar,
+    /// The pads' motors (`LARP_RUMBLE`).
+    Rumble,
+    /// How strong a DualSense's trigger effects are (`LARP_DS_TRIGGER_STRENGTH`).
+    TriggerStrength,
+    /// A DualSense's haptics on its actuators (`LARP_DS_HAPTICS`).
+    Haptics,
+    /// The cursor hidden in fullscreen while a pad plays (`LARP_PAD_HIDES_CURSOR`).
+    HidesCursor,
+}
+
+/// A game option of the layer's own (QoL ports for 1.2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Extra {
+    /// The first-person camera's horizontal field of view at 16:9, in
+    /// degrees (`larp_hle::firstperson`): 0 the game's own, 70 to 120.
+    FirstPersonFov,
+    /// The pause menu's Exit Game (`larp_hle::exitgame`): read once at the
+    /// start, 0 off, 1 on.
+    ExitGame,
+    /// A mouse look sensitivity of controls.ini's keyboard and mouse
+    /// (`larp_hle` gameinput), taken at once: a multiplier, 0.1 to 5.
+    MouseSens(MouseSens),
+}
+
+/// Which mouse look sensitivity: the base, or the one over it while aiming,
+/// in a vehicle (a bicycle too) or in an aircraft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseSens {
+    Look,
+    Aim,
+    Vehicle,
+    Aircraft,
 }
 
 impl Target {
@@ -72,19 +164,45 @@ impl Target {
     /// title's value.
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => None,
+            Target::Field { .. } => None,
+            Target::OutputSize { .. } => Some("auto: this display's size"),
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
-            Target::Reflex => Some("on"),
+            Target::Reflex => Some("off; on with frame generation"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::NvapiCvv => Some("off"),
+            Target::Perf(Perf::Position) => Some("top left"),
+            Target::Perf(Perf::Size) => Some("100%"),
+            Target::Perf(Perf::Layout) => Some("full"),
+            Target::Perf(Perf::Background) => Some("see-through"),
+            Target::Pad(PadPart::Prompts) => Some("PlayStation with a DualSense or DS4, else Xbox"),
+            Target::Pad(PadPart::Triggers) => Some("on with a DualSense at the start"),
+            Target::Pad(PadPart::Lightbar) => Some("the game's colours with a PlayStation pad at the start"),
+            Target::Pad(PadPart::Rumble) => Some("on"),
+            Target::Pad(PadPart::TriggerStrength) => Some("100%"),
+            Target::Pad(PadPart::Haptics) => Some("off"),
+            Target::Extra(Extra::FirstPersonFov) => Some("the game's"),
+            Target::Extra(Extra::ExitGame) => Some("off"),
+            Target::Extra(Extra::MouseSens(_)) => Some("controls.ini's, else 1"),
+            Target::Pad(PadPart::HidesCursor) => Some("off"),
+            Target::Monitor => Some("primary"),
+            Target::MfgUnlock => Some("off"),
+            Target::FrameCap => Some("off"),
+            Target::FramePacing => Some("cap"),
+            Target::HdrTonemap { field: 0 } => Some("off"),
+            Target::HdrTonemap { field: 1 } => Some("the display's peak"),
+            Target::HdrTonemap { .. } => Some("neutral (hdr-larp's Reference preset)"),
+            Target::VramLimit => Some("off: the system's budget"),
+            Target::KeptTextures => Some("a 24th of the target (128 MB to 1 GB)"),
+            Target::KeptAutoCap => Some("on"),
+            Target::Launcher => Some("auto"),
         }
     }
 
@@ -104,7 +222,19 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::NvapiCvv => false,
+            | Target::NvapiCvv
+            | Target::Perf(_)
+            | Target::Pad(_)
+            | Target::Extra(_)
+            | Target::Monitor
+            | Target::MfgUnlock
+            | Target::FrameCap
+            | Target::FramePacing
+            | Target::HdrTonemap { .. }
+            | Target::VramLimit
+            | Target::KeptTextures
+            | Target::KeptAutoCap
+            | Target::Launcher => false,
         }
     }
 }
@@ -145,6 +275,56 @@ pub enum When {
     /// runs once. An option declared so is given at the launch alone
     /// ([`Setting::at_launch`]).
     Start(&'static str),
+    /// At the next start, for the reason given, as [`When::Start`]; but in
+    /// the file and the menu (marked RESTART there): what reads it at the
+    /// start reads the file's value.
+    Restart(&'static str),
+}
+
+/// A page of the menu: the options of one topic ([`Setting::topic`]). The
+/// file keeps its sections ([`Page`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Topic {
+    Display,
+    Upscaling,
+    RayTracing,
+    /// The title's own detail settings that belong to no other topic.
+    Detail,
+    FrameGeneration,
+    Controller,
+    PerfOverlay,
+}
+
+/// The topics in the menu's order.
+pub const TOPICS: [Topic; 7] =
+    [Topic::Display, Topic::Upscaling, Topic::RayTracing, Topic::Detail, Topic::FrameGeneration, Topic::Controller, Topic::PerfOverlay];
+
+impl Topic {
+    /// The page's name in the menu's rail and title.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Topic::Display => "Display",
+            Topic::Upscaling => "Upscaling",
+            Topic::RayTracing => "Ray tracing",
+            Topic::Detail => "Detail",
+            Topic::FrameGeneration => "Frame generation",
+            Topic::Controller => "Controller",
+            Topic::PerfOverlay => "Performance overlay",
+        }
+    }
+
+    /// The line beside the page's title.
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Topic::Display => "Output, frame pacing and the picture",
+            Topic::Upscaling => "DLSS, Ray Reconstruction, FSR",
+            Topic::RayTracing => "Settings that break shadows are not offered",
+            Topic::Detail => "The game's own detail settings, most untested here",
+            Topic::FrameGeneration => "Extra frames in between (not counted as game fps)",
+            Topic::Controller => "Pads, prompts, DualSense, mouse",
+            Topic::PerfOverlay => "Move and size the panel (F1 or F9 shows it)",
+        }
+    }
 }
 
 /// The page of the menu and the section of the file.
@@ -185,6 +365,29 @@ pub struct Setting {
 }
 
 impl Setting {
+    /// The menu page the option is on.
+    pub fn topic(&self) -> Topic {
+        match self.target {
+            Target::Perf(_) => return Topic::PerfOverlay,
+            Target::Pad(_) | Target::Extra(Extra::MouseSens(_)) => return Topic::Controller,
+            Target::Extra(_) => return Topic::Display,
+            _ => {}
+        }
+        match self.key {
+            "resolution" | "frame_rate" | "sync_interval" | "desired_fps" | "exposure" | "gamma" | "hud_placement" | "hud_scale"
+            | "first_person" | "prepare_shaders" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "monitor" | "frame_cap"
+            | "frame_pacing" => Topic::Display,
+            "hdr_tonemap" | "hdr_peak_nits" | "hdr_game_nits" | "hdr_black_floor" | "hdr_highlights" | "hdr_shadows" | "hdr_contrast" | "hdr_saturation" | "hdr_vignette" => Topic::Display,
+            "upscaler" | "upscaler_mode" | "upscaler_sharpening" | "scaling_mode" | "taa" | "sharpen_intensity" | "texture_detail" => {
+                Topic::Upscaling
+            }
+            "rt_directional_shadows" | "rt_local_shadows" | "rt_lod_light_shadows" | "rt_dynamic_shadows" | "shadow_soft_shadows"
+            | "bvh_quality" => Topic::RayTracing,
+            "frame_generation" | "frame_generator" | "reflex" | "dlss_mfg_unlock" => Topic::FrameGeneration,
+            _ => Topic::Detail,
+        }
+    }
+
     /// Whether the option is given at the launch alone, by its environment
     /// variable: one the title takes only at its start ([`When::Start`]).
     /// It is in neither the file nor the menu, where a choice would do
@@ -209,6 +412,9 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// A mouse look sensitivity's multipliers (the launcher's rows offer the same).
+const MOUSE_SENS: &[Choice] =
+    &[c("0.1", 0.1), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0), c("3", 3.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -244,10 +450,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
-        // Sizes wider than 16:9 (these and any other `WxH` of the
-        // environment) are made the title's own mode by `apps/larp`
-        // `ultrawide_output`; the 16:9 ones are the title's own.
+        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it). auto: this display's size. Any WxH works in the file (1440p, 4k too); odd sides are rounded (larp_hle::settings::resolution).",
+        // Any size but the title's own five (these, the display's modes and
+        // any `WxH` given, `larp_hle::settings::resolution`) is made the
+        // title's own mode by `apps/larp` `ultrawide_output`.
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
         // the title's own fixed list (these five sizes; one not in it
@@ -256,17 +462,29 @@ pub const SETTINGS: &[Setting] = &[
         // buffers at the config's size, once; nothing makes the back
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
+        // The run's list is `resolution::setting`'s: auto's value is the
+        // display's size, and the display's own modes join these.
         choices: &[
+            c("auto", 0.0),
+            c("7680x4320", size(7680, 4320)),
+            c("7680x2160", size(7680, 2160)),
+            c("5120x2880", size(5120, 2880)),
+            c("5120x2160", size(5120, 2160)),
+            c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
+            c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
+            c("2560x1600", size(2560, 1600)),
+            c("3840x1080", size(3840, 1080)),
             c("2560x1440", size(2560, 1440)),
             c("2560x1080", size(2560, 1080)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
         ],
-        when: When::Start("the title makes its window and back buffers at this size once, at start"),
+        when: When::Restart("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
     },
     Setting {
@@ -389,11 +607,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (RTX 40 and 50 cards; 3x and 4x on RTX 50; through NGX, shown and paced by the layer, or through NVIDIA Streamline with LARP_FG_BACKEND=streamline) AMD FSR's (any card; shown by the layer), or MVFG, the layer's own from the title's motion vectors (any card, up to 4x). Each works with either upscaler; DLSS on an AMD or Intel card gives FSR's.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (RTX 40 and 50 cards; 3x and 4x on RTX 50; through NGX, shown and paced by the layer, or through NVIDIA Streamline with LARP_FG_BACKEND=streamline) AMD FSR's (any card; shown by the layer), or MVFG, the layer's own from the title's motion vectors (any card, up to 4x), or Skodar: DLSS frame generation through NVIDIA Streamline, whose swap chain shows and paces the frames (RTX 40 and 50; Streamline's files in the streamline folder; taken at the next start). Each works with either upscaler; DLSS on an AMD or Intel card gives FSR's.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("skodar", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "dlss_mfg_unlock",
+        page: Page::Picture,
+        label: "RTX 40: DLSS 3x and 4x",
+        about: "Lets DLSS frame generation make 3x and 4x on RTX 40 cards, through Streamline or Skodar: NVIDIA's model and Streamline are changed in memory, never on disk, and nothing changes where their versions do not match. RTX 40 has no hardware frame pacing past 2x; RTX 50 has 3x and 4x already. Taken at the next start (CNF's larp, after dashdogy's MFG Unlocker).",
+        target: Target::MfgUnlock,
+        choices: SWITCH,
+        when: When::Restart("Streamline's maximum is read at its start"),
+        env: Some("LARP_DLSSG_UNLOCK"),
     },
     Setting {
         key: "reflex",
@@ -409,7 +637,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
-        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).",
+        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the performance panel, F1 or F9).",
         target: Target::TextureDetail,
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
@@ -426,14 +654,365 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FIRST_PERSON"),
     },
     Setting {
-        key: "nvapi_cvv",
+        key: "first_person_fov",
         page: Page::Picture,
-        label: "NVAPI CPU-Visible VRAM (CVV)",
-        about: "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.",
-        target: Target::NvapiCvv,
+        label: "First-person field of view",
+        about: "The first-person camera's horizontal field of view, in degrees at 16:9 (wider screens see more at the sides); aiming and sprinting zoom keep their share of it. game leaves the game's own. Game build 1.0.2.1 only (larpcity/larp #1871 by reqlay).",
+        target: Target::Extra(Extra::FirstPersonFov),
+        choices: &[
+            c("game", 0.0),
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_FOV"),
+    },
+    Setting {
+        key: "mouse_sensitivity",
+        page: Page::Picture,
+        label: "Mouse look sensitivity",
+        about: "How far the camera turns for a mouse movement with controls.ini's keyboard and mouse: 1 is 0.086 degrees a mouse count (0.1 for a mouse of very high DPI). Taken at once; controls.ini's sensitivity where left at default.",
+        target: Target::Extra(Extra::MouseSens(MouseSens::Look)),
+        choices: MOUSE_SENS,
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENS"),
+    },
+    Setting {
+        key: "aim_sensitivity",
+        page: Page::Picture,
+        label: "Mouse aiming sensitivity",
+        about: "The look sensitivity times this while aiming on foot (the right mouse button held); a scope's zoom slows it further, as the game does. Taken at once; controls.ini's aim_sensitivity where left at default.",
+        target: Target::Extra(Extra::MouseSens(MouseSens::Aim)),
+        choices: MOUSE_SENS,
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENS_AIM"),
+    },
+    Setting {
+        key: "vehicle_sensitivity",
+        page: Page::Picture,
+        label: "Mouse vehicle sensitivity",
+        about: "The look sensitivity times this in a car, on a motorbike, a boat or a bicycle. Taken at once; controls.ini's vehicle_sensitivity where left at default.",
+        target: Target::Extra(Extra::MouseSens(MouseSens::Vehicle)),
+        choices: MOUSE_SENS,
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENS_VEHICLE"),
+    },
+    Setting {
+        key: "aircraft_sensitivity",
+        page: Page::Picture,
+        label: "Mouse aircraft sensitivity",
+        about: "The look sensitivity times this in a plane, a helicopter or a blimp. Taken at once; controls.ini's aircraft_sensitivity where left at default.",
+        target: Target::Extra(Extra::MouseSens(MouseSens::Aircraft)),
+        choices: MOUSE_SENS,
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENS_AIRCRAFT"),
+    },
+    Setting {
+        key: "exit_game",
+        page: Page::Picture,
+        label: "Exit Game in the pause menu",
+        about: "Pause, Game shows the game's own Exit item (hidden on consoles); after its Quit Game warning the game closes to the desktop as the window's close button closes it, instead of loading the last save. Game build 1.0.2.1 only (larpcity/larp #613 by muhammed-aksoy).",
+        target: Target::Extra(Extra::ExitGame),
+        choices: SWITCH,
+        when: When::Restart("the pause menu's hook is placed once, at the start"),
+        env: Some("LARP_EXIT_GAME"),
+    },
+    Setting {
+        key: "frame_cap",
+        page: Page::Picture,
+        label: "Pictures-shown cap",
+        about: "The layer's cap on the pictures the screen shows a second, frame generation's included (the game's own frame-rate cap above holds the game's frames): off; auto, just under the monitor's refresh (144 Hz: 138) so variable refresh (G-SYNC, FreeSync) stays in its range; or a number. LARP_FRAME_CAP also takes any number from 30 to 360 (larp-frontier).",
+        target: Target::FrameCap,
+        choices: &[
+            c("off", 0.0),
+            c("auto", 1.0),
+            c("60", 60.0),
+            c("90", 90.0),
+            c("120", 120.0),
+            c("138", 138.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("225", 225.0),
+            c("240", 240.0),
+        ],
+        when: When::Restart("read once, at the first present"),
+        env: Some("LARP_FRAME_CAP"),
+    },
+    Setting {
+        key: "frame_pacing",
+        page: Page::Picture,
+        label: "Frame pacing",
+        about: "cap: the game runs as fast as it can under the caps. smooth: its frames are held to the time they have lately taken, so they come at one even rate (and frame generation's pictures with them), at some cost in average frame rate where they are uneven (larp-frontier).",
+        target: Target::FramePacing,
+        choices: &[c("cap", 0.0), c("smooth", 1.0)],
+        when: When::Restart("read once, at the first present"),
+        env: Some("LARP_FRAME_PACING"),
+    },
+    Setting {
+        key: "hdr_tonemap",
+        page: Page::Picture,
+        label: "HDR tone mapper",
+        about: "Tone mapping and grading of the game's HDR scene before its HUD (hdr-larp's, after RenoDX; built in). RenoDRT is the reference; game keeps the game's own curve with the grading below; off leaves the game's picture untouched. Only with HDR on, and only where a tone mapper was chosen at the start (its shaders are read then); the rows below change at once (larp-frontier).",
+        target: Target::HdrTonemap { field: 0 },
+        choices: &[c("off", -1.0), c("game", 0.0), c("renodrt", 1.0), c("aces", 2.0), c("dice", 3.0), c("reinhard", 4.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_TONEMAP"),
+    },
+    Setting {
+        key: "hdr_peak_nits",
+        page: Page::Picture,
+        label: "HDR tone mapper peak",
+        about: "The brightest the tone mapper lets highlights go, in nits; display: what Windows reports for the monitor (or LARP_HDR_MAX_NITS). Run Windows HDR Calibration for it to be right.",
+        target: Target::HdrTonemap { field: 1 },
+        choices: &[c("display", 0.0), c("400", 400.0), c("600", 600.0), c("800", 800.0), c("1000", 1000.0), c("1500", 1500.0), c("2000", 2000.0), c("4000", 4000.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_PEAK_NITS"),
+    },
+    Setting {
+        key: "hdr_game_nits",
+        page: Page::Picture,
+        label: "HDR scene paper white",
+        about: "How bright the scene's white is, in nits (203 the reference). The HUD's own is LARP_HDR_PAPER_WHITE.",
+        target: Target::HdrTonemap { field: 2 },
+        choices: &[c("150", 150.0), c("175", 175.0), c("203", 203.0), c("250", 250.0), c("300", 300.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_GAME_NITS"),
+    },
+    Setting {
+        key: "hdr_black_floor",
+        page: Page::Picture,
+        label: "HDR black floor",
+        about: "Lowers raised blacks toward true black without crushing shadows (OLEDs: 0.05 to 0.2).",
+        target: Target::HdrTonemap { field: 11 },
+        choices: &[c("0", 0.0), c("0.05", 0.05), c("0.1", 0.1), c("0.15", 0.15), c("0.2", 0.2), c("0.3", 0.3)],
+        when: When::Now,
+        env: Some("LARP_HDR_FLARE"),
+    },
+    Setting {
+        key: "hdr_highlights",
+        page: Page::Picture,
+        label: "HDR highlights",
+        about: "Highlight gain (1 neutral).",
+        target: Target::HdrTonemap { field: 5 },
+        choices: &[c("0.5", 0.5), c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25), c("1.5", 1.5)],
+        when: When::Now,
+        env: Some("LARP_HDR_HIGHLIGHTS"),
+    },
+    Setting {
+        key: "hdr_shadows",
+        page: Page::Picture,
+        label: "HDR shadows",
+        about: "Shadow lift or depth (1 neutral).",
+        target: Target::HdrTonemap { field: 6 },
+        choices: &[c("0.5", 0.5), c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25), c("1.5", 1.5)],
+        when: When::Now,
+        env: Some("LARP_HDR_SHADOWS"),
+    },
+    Setting {
+        key: "hdr_contrast",
+        page: Page::Picture,
+        label: "HDR contrast",
+        about: "Contrast around mid grey (1 neutral).",
+        target: Target::HdrTonemap { field: 7 },
+        choices: &[c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25)],
+        when: When::Now,
+        env: Some("LARP_HDR_CONTRAST"),
+    },
+    Setting {
+        key: "hdr_saturation",
+        page: Page::Picture,
+        label: "HDR saturation",
+        about: "Global saturation (1 neutral).",
+        target: Target::HdrTonemap { field: 8 },
+        choices: &[c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25)],
+        when: When::Now,
+        env: Some("LARP_HDR_SATURATION"),
+    },
+    Setting {
+        key: "hdr_vignette",
+        page: Page::Picture,
+        label: "HDR vignette",
+        about: "The game's vignette in the tone mapped picture: 0 removed (hdr-larp's reference), 1 as the game draws it.",
+        target: Target::HdrTonemap { field: 14 },
+        choices: &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_VIGNETTE"),
+    },
+    Setting {
+        key: "vram_limit",
+        page: Page::Picture,
+        label: "Video memory limit",
+        about: "Keeps larp under a share of the card's own memory: its kept textures and pools stay under it, leaving room for OBS, a browser or a second program. Off: the budget Windows gives. Taken at once; Windows' budget still holds where it is lower, and the memory watch may hold it lower for a while. The game's own streaming is not changed (larp-frontier).",
+        target: Target::VramLimit,
+        choices: &[c("off", 0.0), c("90%", 90.0), c("85%", 85.0), c("80%", 80.0), c("75%", 75.0), c("70%", 70.0), c("65%", 65.0), c("60%", 60.0), c("55%", 55.0), c("50%", 50.0)],
+        when: When::Now,
+        env: Some("LARP_CARD_BUDGET_PERCENT"),
+    },
+    Setting {
+        key: "kept_textures",
+        page: Page::Picture,
+        label: "Kept texture cache",
+        about: "The most video memory the cache of texture detail the game let go may keep. By default a 24th of the target (128 MB to 1 GB), on every card since 1.2.4.1. Taken at the next start (DelusionFix 1.6.0, larp-frontier).",
+        target: Target::KeptTextures,
+        choices: &[c("2 GB", 2048.0), c("4 GB", 4096.0), c("8 GB", 8192.0), c("16 GB", 16384.0)],
+        when: When::Restart("read once, at the first trim"),
+        env: Some("LARP_KEPT_MAX_MB"),
+    },
+    Setting {
+        key: "kept_auto_cap",
+        page: Page::Picture,
+        label: "Automatic kept texture cap",
+        about: "The texture cache is capped by default (a 24th of the target, 128 MB to 1 GB) so it does not crowd out what the game streams nor grow for hours on large cards; off keeps as much as the budget leaves. Taken at the next start (larp-frontier).",
+        target: Target::KeptAutoCap,
+        choices: SWITCH,
+        when: When::Restart("read once, at the first trim"),
+        env: Some("LARP_KEPT_AUTO_CAP"),
+    },
+    Setting {
+        key: "monitor",
+        page: Page::Picture,
+        label: "Monitor",
+        about: "The monitor the game's window opens on, in its middle: primary (where Windows puts it), or its number in Windows' order (Settings > System > Display). LARP_MONITOR also takes a device name such as \\\\.\\DISPLAY2.",
+        target: Target::Monitor,
+        choices: &[c("primary", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        when: When::Restart("the window is made once, at the start"),
+        env: Some("LARP_MONITOR"),
+    },
+    Setting {
+        key: "prepare_shaders",
+        page: Page::Picture,
+        label: "Prepare shaders before play",
+        about: "The launcher's Play first makes the game's shaders and pipelines with the game closed, on every core, so the game does not stutter making them. Auto: only when something changed (first install, a larp, game or driver update, new pipelines the last session used). On: a full check at every Play. Off: the game makes them itself while it plays.",
+        target: Target::Launcher,
+        choices: &[c("auto", 0.0), c("on", 1.0), c("off", 2.0)],
+        when: When::Restart("the launcher reads it at the next Play"),
+        env: None,
+    },
+    Setting {
+        key: "button_prompts",
+        page: Page::Picture,
+        label: "Button prompts",
+        about: "The button pictures in the game's prompts: auto shows PlayStation symbols when a DualSense or DualShock 4 is connected at the start, else Xbox's; keys shows the keyboard keys controls.ini binds; last follows the input used last (key caps after the keyboard or mouse, the pad's pictures after a pad) in each menu or HUD part loaded after the switch.",
+        target: Target::Pad(PadPart::Prompts),
+        choices: &[c("auto", 0.0), c("xbox", 1.0), c("playstation", 2.0), c("keys", 3.0), c("last", 4.0)],
+        when: When::Restart("the title loads its button pictures once, at start"),
+        env: Some("LARP_PROMPTS"),
+    },
+    Setting {
+        key: "ds_triggers",
+        page: Page::Picture,
+        label: "Adaptive triggers",
+        about: "A DualSense's adaptive triggers carry the game's effects (the PlayStation version's resistance and trigger rumble). By default on while a DualSense is connected, also one plugged in or woken after the start.",
+        target: Target::Pad(PadPart::Triggers),
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Restart("read once, when the pads are first opened"),
+        env: Some("LARP_DS_TRIGGERS"),
+    },
+    Setting {
+        key: "pad_rumble",
+        page: Page::Picture,
+        label: "Rumble",
+        about: "The controller's vibration motors (a DualSense's and DualShock 4's too). Off keeps every pad still. While the game is not the window in front the motors stop.",
+        target: Target::Pad(PadPart::Rumble),
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Restart("read once, when the pads are first opened"),
+        env: Some("LARP_RUMBLE"),
+    },
+    Setting {
+        key: "ds_trigger_strength",
+        page: Page::Picture,
+        label: "Trigger strength",
+        about: "How hard a DualSense's adaptive triggers push back: the game's own strength, or three quarters, half or a quarter of it. Every effect stays, only weaker.",
+        target: Target::Pad(PadPart::TriggerStrength),
+        choices: &[c("100%", 100.0), c("75%", 75.0), c("50%", 50.0), c("25%", 25.0)],
+        when: When::Restart("read once, when the pads are first opened"),
+        env: Some("LARP_DS_TRIGGER_STRENGTH"),
+    },
+    Setting {
+        key: "ds_haptics",
+        page: Page::Picture,
+        label: "Haptics",
+        about: "A DualSense on USB plays the PlayStation version's haptic effects on its actuators (the game's PadHaptics sounds, through the controller's audio device). Off by default; Bluetooth has no such device.",
+        target: Target::Pad(PadPart::Haptics),
         choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Start("host GPU upload buffers are chosen once at device startup"),
-        env: Some("LARP_CVV"),
+        when: When::Restart("hooked once, at the start"),
+        env: Some("LARP_DS_HAPTICS"),
+    },
+    Setting {
+        key: "ds_lightbar",
+        page: Page::Picture,
+        label: "Light bar",
+        about: "The light bar of a DualSense or DualShock 4: by default the game's colours (the PlayStation version's magenta, police red and blue) while a PlayStation pad is connected (also one plugged in later); a colour picked stays fixed; off leaves it as the pad has it. LARP_DS_LIGHTBAR also takes any #RRGGBB.",
+        target: Target::Pad(PadPart::Lightbar),
+        choices: &[c("magenta", 0.0), c("red", 1.0), c("amber", 2.0), c("white", 3.0), c("off", 4.0)],
+        when: When::Restart("read once, when the pads are first opened"),
+        env: Some("LARP_DS_LIGHTBAR"),
+    },
+    Setting {
+        key: "pad_hides_cursor",
+        page: Page::Picture,
+        label: "Hide cursor on controller",
+        about: "In fullscreen the mouse cursor hides while a pad plays; moving the mouse, a mouse button or a key shows it again (CNF's larp, by way of larp-frontier).",
+        target: Target::Pad(PadPart::HidesCursor),
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Restart("read once, when the pads are first opened"),
+        env: Some("LARP_PAD_HIDES_CURSOR"),
+    },
+    Setting {
+        key: "perf_position",
+        page: Page::Picture,
+        label: "Position",
+        about: "Where the performance panel (F1 or F9) sits on the picture. It moves at once.",
+        target: Target::Perf(Perf::Position),
+        choices: &[
+            c("top left", 0.0),
+            c("top centre", 1.0),
+            c("top right", 2.0),
+            c("bottom left", 3.0),
+            c("bottom centre", 4.0),
+            c("bottom right", 5.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "perf_size",
+        page: Page::Picture,
+        label: "Size",
+        about: "The performance panel's size: its text is drawn at that size, sharp at every one.",
+        target: Target::Perf(Perf::Size),
+        choices: &[c("75%", 75.0), c("100%", 100.0), c("125%", 125.0), c("150%", 150.0), c("175%", 175.0), c("200%", 200.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "perf_layout",
+        page: Page::Picture,
+        label: "Layout",
+        about: "Full: frame rate, the frames' graph, lows, the card, the processor (the game's share and the system's), memory and pipelines. Compact: the frame rate, the game's processor share and the frame time.",
+        target: Target::Perf(Perf::Layout),
+        choices: &[c("full", 0.0), c("compact", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "perf_background",
+        page: Page::Picture,
+        label: "Background",
+        about: "See-through lets the game show behind the performance panel; solid hides it.",
+        target: Target::Perf(Perf::Background),
+        choices: &[c("see-through", 0.0), c("solid", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "scaling_mode",
@@ -548,7 +1127,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures (default: Low).", 0x4f8, Kind::I32, QUALITY, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -588,7 +1167,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
     untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_soft_shadows", "Soft shadows", "Soft shadows (default: Low; above Low they can leave blocky tiles).", 0x5ac, Kind::I32, QUALITY, When::Reset),
+    untested("shadow_soft_shadows", "Soft shadows", "Soft shadows (default: Low).", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
@@ -614,3 +1193,64 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_unique_and_every_menu_option_is_on_a_topic_page() {
+        let mut keys: Vec<&str> = SETTINGS.iter().map(|s| s.key).collect();
+        keys.sort_unstable();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "a key twice");
+        for s in SETTINGS.iter().filter(|s| !s.at_launch()) {
+            assert!(TOPICS.contains(&s.topic()), "{}", s.key);
+        }
+        // Every topic page has options.
+        for t in TOPICS {
+            assert!(SETTINGS.iter().any(|s| !s.at_launch() && s.topic() == t), "{} is empty", t.name());
+        }
+    }
+
+    #[test]
+    fn options_land_on_the_pages_of_their_topic() {
+        let topic = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap().topic();
+        assert_eq!(topic("frame_rate"), Topic::Display);
+        assert_eq!(topic("upscaler"), Topic::Upscaling);
+        assert_eq!(topic("texture_detail"), Topic::Upscaling);
+        assert_eq!(topic("rt_directional_shadows"), Topic::RayTracing);
+        assert_eq!(topic("shadow_soft_shadows"), Topic::RayTracing);
+        assert_eq!(topic("bvh_quality"), Topic::RayTracing);
+        assert_eq!(topic("water_quality"), Topic::Detail);
+        assert_eq!(topic("reflex"), Topic::FrameGeneration);
+        assert_eq!(topic("ds_triggers"), Topic::Controller);
+        assert_eq!(topic("button_prompts"), Topic::Controller);
+        assert_eq!(topic("first_person_fov"), Topic::Display);
+        assert_eq!(topic("exit_game"), Topic::Display);
+        assert_eq!(topic("pad_hides_cursor"), Topic::Controller);
+        for key in ["mouse_sensitivity", "aim_sensitivity", "vehicle_sensitivity", "aircraft_sensitivity"] {
+            assert_eq!(topic(key), Topic::Controller);
+        }
+        assert_eq!(topic("pad_rumble"), Topic::Controller);
+        assert_eq!(topic("ds_trigger_strength"), Topic::Controller);
+        assert_eq!(topic("ds_haptics"), Topic::Controller);
+        assert_eq!(topic("monitor"), Topic::Display);
+        assert_eq!(topic("frame_cap"), Topic::Display);
+        assert_eq!(topic("frame_pacing"), Topic::Display);
+        assert_eq!(topic("hdr_tonemap"), Topic::Display);
+        assert_eq!(topic("dlss_mfg_unlock"), Topic::FrameGeneration);
+        for key in ["perf_position", "perf_size", "perf_layout", "perf_background"] {
+            assert_eq!(topic(key), Topic::PerfOverlay);
+        }
+    }
+
+    #[test]
+    fn restart_options_are_in_the_file_and_the_menu() {
+        let s = SETTINGS.iter().find(|s| s.key == "button_prompts").unwrap();
+        assert!(matches!(s.when, When::Restart(_)) && !s.at_launch());
+        let r = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        assert!(matches!(r.when, When::Restart(_)) && !r.at_launch());
+    }
+}

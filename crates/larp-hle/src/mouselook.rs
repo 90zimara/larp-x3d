@@ -170,6 +170,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
+    LOOK_BLOCK.store(block, Ordering::Relaxed);
+    LOOK_RUNS.fetch_add(1, Ordering::Relaxed);
     let (dx, dy) = take_delta(block as usize);
     if dx == 0 && dy == 0 {
         return;
@@ -177,7 +179,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     crate::vehicle::note_mouse_motion();
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
+        // The situation's own sensitivity (aiming, a vehicle, an aircraft) over the base.
+        let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)) * crate::modules::gameinput::look_scale();
         // SAFETY: `block` is the live `LookInputBlock` the look just filled;
         // the engine clock lies in the image's data.
         unsafe {
@@ -195,6 +198,39 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x94).write(1);
         }
     });
+}
+
+/// The look block the title's look last filled (0 before its first run), and how often it ran.
+static LOOK_BLOCK: AtomicU64 = AtomicU64::new(0);
+static LOOK_RUNS: AtomicU32 = AtomicU32::new(0);
+
+/// The look block the look last filled (`crate::native`; 0 before the first run).
+pub fn look_block() -> u64 {
+    LOOK_BLOCK.load(Ordering::Relaxed)
+}
+
+fn block_f32(at: u64) -> Option<f32> {
+    let block = LOOK_BLOCK.load(Ordering::Relaxed);
+    // SAFETY: a look block the title filled (it lives as long as its camera), pointer-checked.
+    (ptr_ok(block)).then(|| unsafe { ((block + at) as *const f32).read_unaligned() })
+}
+
+/// The look block's zoom scale at `+0x20` (about 1 on foot, 0.5 in binoculars; native-truekeys'
+/// reading), 1 before the first run.
+pub fn look_zoom() -> f32 {
+    block_f32(0x20).filter(|z| z.is_finite()).unwrap_or(1.0)
+}
+
+/// The look block's heading and pitch after the last run, and the runs so far.
+pub fn look_out() -> (f32, f32, u32) {
+    (block_f32(0).unwrap_or(0.0), block_f32(4).unwrap_or(0.0), LOOK_RUNS.load(Ordering::Relaxed))
+}
+
+/// The radians a mouse count turns the look from now on (the F10 menu's look sensitivity).
+pub fn set_sensitivity(sens: f32) {
+    if sens.is_finite() && sens > 0.0 {
+        SENS_BITS.store(sens.clamp(0.00005, 0.05).to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// The heading and pitch (radians) `dx`, `dy` mouse counts turn the look: `sens` radians a count,
@@ -345,7 +381,20 @@ fn raw_input(lparam: isize) {
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
         RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
         RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        if mouse.lLastX.unsigned_abs() + mouse.lLastY.unsigned_abs() > 2 {
+            MOVED_US.store(now_us(), Ordering::Relaxed);
+        }
     }
+}
+
+/// When the mouse last moved more than a jitter (raw input), microseconds.
+static MOVED_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the mouse moved in the last 100 ms (the input used last, for the
+/// button prompts; larp-frontier).
+pub fn moved_lately() -> bool {
+    let at = MOVED_US.load(Ordering::Relaxed);
+    at != 0 && now_us().saturating_sub(at) < 100_000
 }
 
 /// Whether a HUD component of `hash` shows, in the HUD manager's sorted

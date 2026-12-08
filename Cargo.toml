@@ -38,9 +38,13 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate for the streamed zlib data, LARP_INFLATE=fast (libdeflater: Apache-2.0; libdeflate: MIT; C, built by cc).
+libdeflater = "1"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Font rasterising for the overlay's menu and panels (MIT OR Apache-2.0 OR Zlib; licence texts in package/licenses/fontdue).
+fontdue = { version = "0.9.5", default-features = false, features = ["simd"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

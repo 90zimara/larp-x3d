@@ -14,11 +14,11 @@ pub fn ask_scale(value: f64) {
     SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
-/// On a native ultrawide output (`larp_core::NATIVE_OUTPUT`) with the radar
+/// On a native output wider than 16:9 (`larp_core::NATIVE_OUTPUT`) with the radar
 /// at the screen's edge or not at 100%. (Upstream's experimental virtual HUD,
 /// `LARP_EXPERIMENTAL_VIRTUAL_HUD`, is not ported.)
 pub(crate) fn active() -> bool {
-    larp_core::NATIVE_OUTPUT.get().is_some()
+    larp_core::NATIVE_OUTPUT.get().is_some_and(|&(w, h)| u64::from(w) * 9 > u64::from(h) * 16)
         && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }
 
