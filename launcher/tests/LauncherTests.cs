@@ -112,14 +112,18 @@ namespace Larp
             foreach (string dir in new string[] { "crates", "apps" })
                 foreach (string f in Directory.GetFiles(Path.Combine(repo, dir), "*.rs", SearchOption.AllDirectories)) rust.Append(File.ReadAllText(f));
             string all = rust.ToString();
-            // One rule for "locked" (Opt.Locked, hidden unless Developer mode is on): the game's. settings.rs holds no
-            // settings.ini value back in a player's run any more (console defaults replaced HELD_BACK and the Low/High
-            // lists), so no row that writes settings.ini is locked or offers a player fewer values. A list of what the
-            // game holds back, put in again, must be mirrored here (Held, PlayerValues) and checked.
-            Same("settings.rs holds nothing back in a player's run", Regex.IsMatch(settings[0], "const (HELD_BACK|QUALITY_LOW_ONLY|QUALITY_UP_TO_HIGH|TITLE_ONLY):").ToString(), "False");
+            // One rule for "locked" (Opt.Locked, hidden unless Developer mode is on): the game's. settings.rs holds back
+            // in a player's run only what HELD_BACK names (1.3.1, as in 1.3 RC4: the ray-tracing structures and sun and
+            // lamp shadows Low alone), mirrored here by the Ray tracing row's PlayerValues; no other row that writes
+            // settings.ini is locked or offers a player fewer values.
+            Same("settings.rs holds back the structures and sun and lamp shadows alone in a player's run",
+                Regex.Match(settings[0], "const HELD_BACK: &\\[\\(&str, &\\[Choice\\]\\)\\] = &\\[(.*?)\\];").Groups[1].Value,
+                "(\"bvh_quality\", QUALITY_BVH), (\"rt_directional_shadows\", QUALITY), (\"rt_local_shadows\", QUALITY)");
+            Same("settings.rs holds nothing else back", Regex.IsMatch(settings[0], "const (QUALITY_UP_TO_HIGH|TITLE_ONLY):").ToString(), "False");
             foreach (Opt o in opts)
                 if (o.Ini != null || o.Inis != null)
-                    Same(o.Key + ": writes settings.ini, which the game holds nothing of: shown, every value", (!o.Locked && o.PlayerValues == null).ToString(), "True");
+                    Same(o.Key + ": writes settings.ini, which the game holds nothing of but the held three: shown, every value",
+                        (!o.Locked && (o.Key == "raytracing" ? string.Join(" ", o.PlayerValues) == "auto low custom" : o.PlayerValues == null)).ToString(), "True");
             foreach (Opt o in opts)
             {
                 Same(o.Key + ": a name for every value", o.Names.Length.ToString(), o.Values.Length.ToString());
@@ -140,12 +144,19 @@ namespace Larp
                     Same(o.Key + ": texts for every value", o.Presets.Length.ToString(), o.Values.Length.ToString());
                     for (int k = 0; k < o.Inis.Length; k++)
                     {
-                        // A title's field (untested) or one whose default is the console's (console_field): its list.
+                        // A title's field (untested) or one whose default is the console's (console_field): its list, a
+                        // player's; HELD_BACK's whole one for a held key in Developer mode.
                         Match m = Regex.Match(settings[0], "(?:untested|console_field)\\(\"" + o.Inis[k] + "\",[^\n]*?Kind::\\w+, (\\w+), When");
                         string list = Regex.Match(settings[0], "const " + m.Groups[1].Value + ": &\\[Choice\\] = &\\[(.*?)\\];").Groups[1].Value;
-                        Same(o.Key + ": settings.ini has " + o.Inis[k], (m.Success && list.Length > 0).ToString(), "True");
-                        foreach (string[] texts in o.Presets)
-                            if (texts != null) Same(o.Key + ": " + o.Inis[k] + " takes " + texts[k], (texts[k] == "default" || list.Contains("c(\"" + texts[k] + "\"")).ToString(), "True");
+                        Match held = Regex.Match(settings[0], "\\(\"" + o.Inis[k] + "\", (\\w+)\\)");
+                        string whole = held.Success ? Regex.Match(settings[0], "const " + held.Groups[1].Value + ": &\\[Choice\\] = &\\[(.*?)\\];").Groups[1].Value : list;
+                        Same(o.Key + ": settings.ini has " + o.Inis[k], (m.Success && list.Length > 0 && whole.Length > 0).ToString(), "True");
+                        for (int n = 0; n < o.Presets.Length; n++)
+                        {
+                            string[] texts = o.Presets[n];
+                            string offered = o.Offers(o.Values[n], false) ? list : whole;
+                            if (texts != null) Same(o.Key + " " + o.Values[n] + ": " + o.Inis[k] + " takes " + texts[k], (texts[k] == "default" || offered.Contains("c(\"" + texts[k] + "\"")).ToString(), "True");
+                        }
                     }
                 }
                 if (o.Ini == null) continue;
@@ -624,10 +635,12 @@ namespace Larp
             // Locked settings are not shown unless Developer mode is on (owner, 1.3): a held row or one of a single
             // value is hidden; a row with some values locked offers a player only the others; in Developer mode all.
             Opt rtRow = Array.Find(opts, o => o.Key == "raytracing"), grad = Array.Find(opts, o => o.Key == "gradient"), vig = Array.Find(opts, o => o.Key == "vignette");
-            // Ray tracing is held no more (console defaults): shown to every player. Screen gradient (held On, #203,
-            // one value) is hidden unless Developer mode is on.
-            Same("locked: ray tracing shown, screen gradient (one value) hidden off-dev and shown in dev; vignette always",
-                (rtRow.Shown(false) == rtRow) + " " + rtRow.Locked + " " + (grad.Shown(false) == null) + " " + (grad.Shown(true) == grad) + " " + (vig.Shown(false) == vig), "True False True True True");
+            // Ray tracing: shown to every player, Auto, Low and Custom alone off-dev (1.3.1: larp holds the structures at
+            // Low), every preset in Developer mode. Screen gradient (held On, #203, one value) is hidden unless
+            // Developer mode is on.
+            Same("locked: ray tracing shown (some values off-dev), screen gradient (one value) hidden off-dev and shown in dev; vignette always",
+                string.Join(",", rtRow.Shown(false).Values) + " " + (rtRow.Shown(true) == rtRow) + " " + rtRow.Locked + " " + (grad.Shown(false) == null) + " " + (grad.Shown(true) == grad) + " " + (vig.Shown(false) == vig),
+                "auto,low,custom True False True True True");
             Opt some = new Opt(Group.Picture, "test_quality", "Test quality", "low", new string[] { "low", "medium", "high", "ultra" }, new string[] { "Low", "Medium", "High", "Ultra" }, "")
                 { PlayerValues = new string[] { "low", "medium", "high" }, Notes = new string[] { "l", "m", "h", "u" } };
             Opt shownSome = some.Shown(false);
@@ -655,14 +668,15 @@ namespace Larp
             Same("dev: the switch words", Settings.Dev(Stored("extra", "DEV=1")) + " " + Settings.Dev(Stored("extra", "LARP_DEV=on")) + " " + Settings.Dev(Stored("extra", "reflex=boost dev=yes"))
                 + " " + Settings.Dev(Stored("extra", "DEV=0")) + " " + Settings.Dev(Stored("extra", "DEV=1\nDEV=off")) + " " + Settings.Dev(Stored("extra", "DEVICE=1")) + " " + Settings.Dev(new Store()),
                 "True True True False False False False");
-            // Ray tracing is held no more (console defaults): Auto, the game's own for the console chosen, by default, and
-            // every preset a player's to pick; F10 marks the values neither console uses.
+            // Ray tracing is not held (console defaults): Auto, the game's own for the console chosen, by default; a
+            // player's run offers Auto, Low and Custom (1.3.1), Developer mode every preset; F10 marks the values neither
+            // console uses.
             Opt rays1 = Array.Find(opts, o => o.Key == "raytracing");
             Same("ray tracing: Auto by default, not held", (rays1.Held ?? "(not held)") + " " + rays1.Otherwise, "(not held) auto");
             Same("ray tracing: the note says Auto is the console's", rays1.Hint.Contains("Auto is the game's own for the console chosen").ToString(), "True");
             foreach (string v in new string[] { "auto", "ultra", "high", "medium", "low", "custom" })
             {
-                Same("ray tracing: a player's stored " + v + " stays", Settings.Value(Stored("raytracing", v), opts, "raytracing"), v);
+                Same("ray tracing: a player's stored " + v, Settings.Value(Stored("raytracing", v), opts, "raytracing"), v == "auto" || v == "low" || v == "custom" ? v : "auto");
                 Same("ray tracing: DEV=1 keeps " + v, Settings.Value(Stored("raytracing", v, "extra", "DEV=1"), opts, "raytracing"), v);
             }
             Same("ray tracing: a stored value no list has reads as auto", Settings.Value(Stored("raytracing", "bogus"), opts, "raytracing"), "auto");
@@ -889,13 +903,14 @@ namespace Larp
                 File.WriteAllText(ini, File.ReadAllText(ini).Replace("upscaler = dlss-rr", "upscaler = off"));
                 Settings.Pull(s, opts, ini);
                 Same("F10's change after that", s.Get("upscaler", ""), "off");
-                // Ray tracing: each choice's keys; Auto writes nothing; the file's keys name the choice again. No preset
-                // is held (console defaults): a player's run offers every one, and a mix set in F10 is Custom, left alone.
+                // Ray tracing: each choice's keys; Auto writes nothing; the file's keys name the choice again. Ultra, High
+                // and Medium in Developer mode alone (1.3.1: larp holds the structures at Low in a player's run); a mix
+                // set in F10 is Custom, left alone.
                 string rt = Path.Combine(dir, @"rt\settings.ini");
                 Opt[] rays = Array.FindAll(opts, o => o.Key == "raytracing");
                 Func<string, string> chosen = delegate(string choice)
                 {
-                    Settings.Push(Stored("raytracing", choice), rays, rt);
+                    Settings.Push(Stored("raytracing", choice, "extra", "DEV=1"), rays, rt);
                     Store back = Stored("synced", "1");
                     Settings.Pull(back, rays, rt);
                     return (File.Exists(rt) ? File.ReadAllText(rt).Replace("\r\n", "|") : "(no file)") + " -> " + back.Get("raytracing", "");
@@ -907,6 +922,19 @@ namespace Larp
                 Same("ray tracing medium", chosen("medium"), "[picture]|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = medium|rt_local_shadows = low|rt_directional_shadows = low| -> medium");
                 Same("ray tracing low", chosen("low"), "[picture]|rt_lod_light_shadows = off|rt_dynamic_shadows = default|bvh_quality = low|rt_local_shadows = low|rt_directional_shadows = low| -> low");
                 Same("ray tracing auto, over low", chosen("auto"), allDefault);
+                // A player's run: Ultra, High and Medium (an older launcher's choice, or the file's) run as Auto, and
+                // the file's structures go back to default.
+                foreach (string devOnly in new string[] { "ultra", "high", "medium" })
+                {
+                    chosen(devOnly);
+                    Settings.Push(Stored("raytracing", devOnly), rays, rt);
+                    Store player = Stored("synced", "1");
+                    Settings.Pull(player, rays, rt);
+                    Same("ray tracing " + devOnly + ", a player's run", File.ReadAllText(rt).Replace("\r\n", "|") + " -> " + player.Get("raytracing", ""), allDefault);
+                }
+                Settings.Push(Stored("raytracing", "low"), rays, rt);
+                Same("ray tracing low, a player's run", File.ReadAllText(rt).Replace("\r\n", "|"), "[picture]|rt_lod_light_shadows = off|rt_dynamic_shadows = default|bvh_quality = low|rt_local_shadows = low|rt_directional_shadows = low|");
+                chosen("auto");
                 // A mix from the F10 menu is Custom, and Play leaves it alone: in a player's run as in a developer's.
                 foreach (Store mix in new Store[] { Stored("synced", "1", "raytracing", "ultra"), Stored("synced", "1", "raytracing", "ultra", "extra", "DEV=1") })
                 {
@@ -943,14 +971,16 @@ namespace Larp
                     foreach (Opt o in rows)
                     {
                         if ((o.Ini == null && o.Inis == null) || o.Disabled != null) continue;
-                        // MVFG for the generator; else a value that is not the one shown (not Custom).
-                        int at = o.Key == "framegen_by" ? Array.IndexOf(o.Values, "mvfg") : window.Picked(o.Key) == 0 ? 1 : 0;
+                        // MVFG for the generator; else a value that is not the one shown (not Custom). The window's
+                        // list is the row as shown (Opt.Shown: a player's Ray tracing is Auto, Low and Custom).
+                        Opt view = o.Shown(Settings.Dev(live)) ?? o;
+                        int at = o.Key == "framegen_by" ? Array.IndexOf(view.Values, "mvfg") : window.Picked(o.Key) == 0 ? 1 : 0;
                         window.Pick(o.Key, at);
                         Settings.Pull(live, opts, shared);
                         OptionsPanel again = new OptionsPanel(live, new HelpPane(), 500, rows, delegate { });
                         Store restarted = Store.Load();
                         Settings.Pull(restarted, opts, shared);
-                        Same(o.Key + " picked, window closed and opened / launcher restarted", o.Values[again.Picked(o.Key)] + " / " + o.Of(restarted), o.Values[at] + " / " + o.Values[at]);
+                        Same(o.Key + " picked, window closed and opened / launcher restarted", view.Values[again.Picked(o.Key)] + " / " + o.Of(restarted), view.Values[at] + " / " + view.Values[at]);
                     }
                 }
                 try { Directory.Delete(Store.Dir, true); } catch (IOException) { }

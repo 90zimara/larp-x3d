@@ -21,8 +21,8 @@ pub fn on_by_default(name: &str) -> bool {
     value_on_by_default(name, std::env::var_os(name).as_deref())
 }
 
-/// [`on_by_default`] from a value already read.
-fn value_on_by_default(name: &str, value: Option<&OsStr>) -> bool {
+/// [`on_by_default`] from a value already read (`None`: unset).
+pub fn value_on_by_default(name: &str, value: Option<&OsStr>) -> bool {
     value.is_none() || value_on(name, value)
 }
 

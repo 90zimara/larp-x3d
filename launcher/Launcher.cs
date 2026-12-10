@@ -26,8 +26,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("larp-dilih")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("1.3.0.0")]
-[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.3.1.0")]
+[assembly: AssemblyFileVersion("1.3.1.0")]
 
 namespace Larp
 {
@@ -640,10 +640,12 @@ namespace Larp
             list.Add(new Opt(Group.Picture, "raytracing", "Ray tracing", "auto",
                 new string[] { "auto", "ultra", "high", "medium", "low", "custom" },
                 new string[] { "Auto", "Ultra", "High", "Medium", "Low", "Custom (set in F10)" },
-                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Auto is the game's own for the console chosen (Series S or Series X), with larp's Low structures, the default. The other presets set values neither console uses by default and ask first (F10 marks such values beside them); every preset keeps sun and lamp shadows at Low, the consoles' own (above Low: hair casts no shadow in the sun; black 16 x 16 blocks in lamp shadows, #244). A mix set in F10 shows as Custom and Play leaves it alone.")
+                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Auto is the game's own for the console chosen (Series S or Series X), with larp's Low structures, the default. Since 1.3.1 the structures and sun and lamp shadows are held at Low, as in 1.3 RC4: Ultra, High and Medium (higher structures, about 12% slower) are offered in Developer mode only, where they ask first (F10 marks such values beside them); every preset keeps sun and lamp shadows at Low, the consoles' own (above Low: hair casts no shadow in the sun; black 16 x 16 blocks in lamp shadows, #244). A mix set in F10 shows as Custom and Play leaves it alone.")
                 {
-                    // No preset is held (owner, console defaults): Auto writes `default` for each key, which runs the
-                    // title's own for the console chosen (larp-game settings.rs CONSOLE_DEFAULTS).
+                    // Auto writes `default` for each key, which runs the title's own for the console chosen (larp-game
+                    // settings.rs CONSOLE_DEFAULTS). 1.3.1: larp holds the structures and sun and lamp shadows at Low in a
+                    // player's run (settings.rs HELD_BACK), so a player's run offers the presets within that alone.
+                    PlayerValues = new string[] { "auto", "low", "custom" },
                     Inis = new string[] { "rt_directional_shadows", "rt_local_shadows", "bvh_quality", "rt_dynamic_shadows", "rt_lod_light_shadows" },
                     Presets = new string[][] {
                         new string[] { "default", "default", "default", "default", "default" },
@@ -1326,7 +1328,7 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp-dilih 1.3";
+            Text = "larp-dilih 1.3.1";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -1350,7 +1352,7 @@ namespace Larp
             logo.SetBounds(24, 24, 24, 24);
             Label name = Theme.Label("larp-dilih", Theme.Brand, Theme.Text);
             name.Location = new Point(56, 24 + (24 - Theme.Unscaled(name.PreferredHeight)) / 2);
-            Label version = Theme.Label("1.3", Theme.Figures, Theme.Faint);
+            Label version = Theme.Label("1.3.1", Theme.Figures, Theme.Faint);
             version.Location = new Point(56 + Theme.Unscaled(name.PreferredWidth) + 4, 24 + (24 - Theme.Unscaled(version.PreferredHeight)) / 2 + 1);
             Label section = Theme.Label("Settings", Theme.Figures, Theme.Faint);
             section.Location = new Point(24, 88);

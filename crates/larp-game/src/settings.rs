@@ -662,6 +662,13 @@ impl Setting {
     pub fn experimental(&self) -> bool {
         self.page == Page::Untested || UNVERIFIED.contains(&self.key)
     }
+
+    /// Every value of the option the title takes, the ones a player's run holds back included
+    /// ([`HELD_BACK`]): what F10 offers and settings.ini takes in a developer's run (`LARP_DEV=1`,
+    /// `larp_core::sense::locked`). Any other option's choices as they are.
+    pub fn all_choices(&self) -> &'static [Choice] {
+        HELD_BACK.iter().find(|&&(key, _)| key == self.key).map_or(self.choices, |&(_, all)| all)
+    }
 }
 
 /// The layer's own options not verified yet (their labels say "(untested)"): experimental like the
@@ -706,6 +713,13 @@ const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c(
 /// meshes, wider near and detail ranges, 16/16 dynamic slices; PR #248 by sov87). Not verified
 /// here yet; neither console's default, so F10 marks it ([`Mark`]).
 const QUALITY_BVH: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0), c("ultra+", 4.0)];
+/// Low only: a player's run of the ray-tracing structures and the ray-traced sun and lamp shadows, as in
+/// 1.3 RC4 (1.3.1). Settings files of older builds often hold Medium for them, which 1.3 took and which
+/// cost about 12% fps; a value above Low is refused ("makes no sense") and runs the default.
+const QUALITY_LOW_ONLY: &[Choice] = &[c("low", 0.0)];
+/// The options a player's run holds to fewer values than the title takes, with the title's whole list,
+/// which a developer's run (`LARP_DEV=1`) offers ([`Setting::all_choices`]).
+const HELD_BACK: &[(&str, &[Choice])] = &[("bvh_quality", QUALITY_BVH), ("rt_directional_shadows", QUALITY), ("rt_local_shadows", QUALITY)];
 
 /// A known issue of a setting's values from `from` up (in the title's order: low 0 to ultra 3).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -772,7 +786,8 @@ impl ConsoleDefault {
 }
 
 /// The settings whose default is the console's ([`ConsoleDefault`]): once held to fewer values by the
-/// safe settings (1.3 RC1 to RC4.1), now offering the title's whole list with these marks. One place for
+/// safe settings (1.3 RC1 to RC4.1), in 1.3 offering the title's whole list with these marks; since 1.3.1
+/// the ray-tracing structures and sun and lamp shadows are Low alone again in a player's run ([`HELD_BACK`]). One place for
 /// "S default / X default / marked / known issue"; a row's about text says the same (a test checks).
 pub const CONSOLE_DEFAULTS: &[ConsoleDefault] = &[
     // Ultra made the reflections full resolution: an 8 x 8 grid on cars and glass at 1440p and up, and
@@ -873,7 +888,8 @@ const fn field(at: usize, kind: Kind) -> Target {
 }
 
 /// A field of the title's whose default is the console's ([`CONSOLE_DEFAULTS`]): on the menu's own pages
-/// and the file's `[picture]`, every value of the title's offered.
+/// and the file's `[picture]`, with `choices` (the title's whole list, or a player's shorter one where
+/// [`HELD_BACK`] has the whole).
 const fn console_field(
     key: &'static str,
     label: &'static str,
@@ -1945,7 +1961,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    console_field("bvh_quality", "Ray-tracing structure quality", "Quality of the structures the rays are traced through. larp's default: Low (console Series X: High; Low is faster). The console's own (Series S: low, Series X: high). ultra+ is the title's tier 4, not yet tested here (PR #248). Picking a value the consoles don't use asks first.", 0x4f8, Kind::I32, QUALITY_BVH, When::Now),
+    console_field("bvh_quality", "Ray-tracing structure quality", "Quality of the structures the rays are traced through. larp's default: Low, held there as in 1.3 RC4. The console's own (Series S: low, Series X: high). Higher values cost about 12% fps and are refused (Developer mode allows them; ultra+ is the title's tier 4, not yet tested here, PR #248).", 0x4f8, Kind::I32, QUALITY_LOW_ONLY, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -1976,8 +1992,8 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    console_field("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun. Default: the console's own (Series S and X: low), where hair casts its shadow in the sun. Known issue above Low: hair casts no shadow in the sun (the ray-traced levels leave hair out). Picking a value the consoles don't use asks first.", 0x588, Kind::I32, QUALITY, When::Now),
-    console_field("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights (lamps). Default: the console's own (Series S and X: low; backlit hair is brighter there, without its own shadow). Known issue #244 above Low: black 16 x 16 blocks in lamp shadows. Picking a value the consoles don't use asks first.", 0x58c, Kind::I32, QUALITY, When::Now),
+    console_field("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun: held at default, the console's own (Series S and X: low), as in 1.3 RC4; there hair casts its shadow in the sun. Higher values cost about 12% fps and are refused (Developer mode allows them). Known issue above Low: hair casts no shadow in the sun (the ray-traced levels leave hair out).", 0x588, Kind::I32, QUALITY_LOW_ONLY, When::Now),
+    console_field("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights (lamps): held at default, the console's own (Series S and X: low; backlit hair is brighter there, without its own shadow), as in 1.3 RC4. Higher values cost about 12% fps and are refused (Developer mode allows them). Known issue #244 above Low: black 16 x 16 blocks in lamp shadows.", 0x58c, Kind::I32, QUALITY_LOW_ONLY, When::Now),
     console_field("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights. Default: the console's own (Series S and X: off). Picking a value the consoles don't use asks first.", 0x590, Kind::Bool, SWITCH, When::Now),
     console_field("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects. Default: the console's own (Series S and X: on). Picking a value the consoles don't use asks first.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
@@ -2108,8 +2124,10 @@ mod tests {
     }
 
     #[test]
-    fn the_console_default_settings_offer_the_titles_whole_list_in_every_run() {
-        let texts = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap().choices.iter().map(|c| c.text).collect::<Vec<_>>();
+    fn the_console_default_settings_offer_the_titles_whole_list_but_three_held_at_low_in_a_players_run() {
+        let row = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        let texts = |key: &str| row(key).all_choices().iter().map(|c| c.text).collect::<Vec<_>>();
+        let players = |key: &str| row(key).choices.iter().map(|c| c.text).collect::<Vec<_>>();
         let keys: Vec<&str> = CONSOLE_DEFAULTS.iter().map(|d| d.key).collect();
         assert_eq!(
             keys,
@@ -2129,14 +2147,27 @@ mod tests {
         assert_eq!(texts("bvh_quality"), ["low", "medium", "high", "ultra", "ultra+"]);
         assert_eq!(texts("rt_lod_light_shadows"), ["off", "on"]);
         assert_eq!(texts("rt_dynamic_shadows"), ["off", "on"]);
+        // 1.3.1, as in 1.3 RC4: a player's run has Low alone for the structures and the sun and lamp shadows.
+        let held: Vec<&str> = HELD_BACK.iter().map(|(k, _)| *k).collect();
+        assert_eq!(held, ["bvh_quality", "rt_directional_shadows", "rt_local_shadows"]);
+        for key in held {
+            assert_eq!(players(key), ["low"], "{key}");
+        }
+        for key in ["global_illumination_quality", "shadow_soft_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"] {
+            assert_eq!(players(key), texts(key), "{key}");
+        }
         // Each a player's row of F10 and the file's [picture], with both consoles' defaults and each known
         // issue's first value among its values.
         for d in CONSOLE_DEFAULTS {
             let s = SETTINGS.iter().find(|s| s.key == d.key).unwrap_or_else(|| panic!("{} is an option", d.key));
             assert_eq!(s.page, Page::Picture, "{}", d.key);
             assert!(!s.experimental() && !s.at_launch() && s.env.is_none(), "{}", d.key);
-            let has = |v: f64| s.choices.iter().any(|c| c.value == v);
+            let has = |v: f64| s.all_choices().iter().any(|c| c.value == v);
             assert!(has(d.series_s) && has(d.series_x), "{}", d.key);
+            // A player's list is a part of the whole one, with larp's default or both consoles' own in it.
+            assert!(s.choices.iter().all(|c| s.all_choices().contains(c)), "{}", d.key);
+            let players = |v: f64| s.choices.iter().any(|c| c.value == v);
+            assert!(d.larp.map_or(players(d.series_s) && players(d.series_x), players), "{}", d.key);
             assert!(d.known.is_none_or(|k| has(k.from)), "{}", d.key);
             assert!(d.larp.is_none_or(has), "{}", d.key);
         }
@@ -2215,7 +2246,7 @@ mod tests {
         assert_eq!(Mark::NonConsole.warning("Ray-tracing structure quality", "ultra+"), "Ray-tracing structure quality ultra+: not a console default. Apply anyway?");
         for d in CONSOLE_DEFAULTS {
             let s = SETTINGS.iter().find(|s| s.key == d.key).unwrap();
-            for c in s.choices {
+            for c in s.all_choices() {
                 if let Some(m) = d.mark(c.value) {
                     assert!(!m.short().contains("untested") && !m.long().contains("untested"), "{} {}", d.key, c.text);
                 }
@@ -2227,11 +2258,15 @@ mod tests {
     fn each_rows_about_text_says_its_consoles_defaults_and_known_issue() {
         for d in CONSOLE_DEFAULTS {
             let s = SETTINGS.iter().find(|s| s.key == d.key).unwrap();
-            let text = |v: f64| s.choices.iter().find(|c| c.value == v).unwrap().text;
+            let text = |v: f64| s.all_choices().iter().find(|c| c.value == v).unwrap().text;
             let (sv, xv) = (text(d.series_s), text(d.series_x));
             let says = if sv == xv { format!("(Series S and X: {sv}") } else { format!("(Series S: {sv}, Series X: {xv})") };
             assert!(s.about.contains(&says), "{}: {says}", d.key);
-            assert!(!s.about.contains("held") && !s.about.contains("DEV=1"), "{}", d.key);
+            assert!(!s.about.contains("DEV=1"), "{}", d.key);
+            // The three held at Low (1.3.1) say so, and what Developer mode does; the others are not held.
+            let held = HELD_BACK.iter().any(|(k, _)| *k == d.key);
+            assert_eq!(s.about.contains("held"), held, "{}", d.key);
+            assert_eq!(s.about.contains("are refused (Developer mode allows them"), held, "{}", d.key);
             if let Some(larp) = d.larp {
                 let says = format!("larp's default: {}", text(larp));
                 assert!(s.about.to_lowercase().contains(&says), "{}: {says}", d.key);

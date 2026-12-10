@@ -160,6 +160,9 @@ pub fn run(
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: keyboard key caps
     //   LARP_PROMPTS=xbox: the stock Xbox prompts
     // Unset: settings.ini's button_prompts (the F10 menu's Controller page).
+    // LARP_PROMPTS_LIVE (on by default since 1.3.1; larpcity/larp #3135, callmejaf): with `auto`,
+    //   prompts already on screen and the HUD's switch too, the moment the device changes (a hook on
+    //   the UI runtime's class lookup). =0: not placed, 1.3's prompts.
     {
         use larp_game::prompts::Style;
         let prompts_env = std::env::var("LARP_PROMPTS").ok().or_else(|| larp_hle::settings::chosen("button_prompts").map(str::to_owned));
@@ -176,8 +179,9 @@ pub fn run(
                         larp_game::prompts::use_bound_keys(keys);
                     }
                     let label = if pad.is_some() { "key caps or PlayStation symbols" } else { "key caps or the pad's pictures" };
+                    let live = prompts_live();
                     // SAFETY: the mapped image of this build, before the title runs.
-                    match unsafe { larp_game::prompts::hook::install_auto(&image, b.key_prompts, pad) } {
+                    match unsafe { larp_game::prompts::hook::install_auto(&image, b.key_prompts, pad, live) } {
                         Ok(()) => println!("prompts        {label}, by the device used last: hook placed"),
                         Err(refused) => println!("prompts        {label}: {refused}"),
                     }
@@ -611,6 +615,18 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     }
 }
 
+/// `LARP_PROMPTS_LIVE`: prompts on screen and the HUD's follow the device used last too
+/// (`larp_game::prompts::hook::install_auto`). On by default (owner, 1.3.1: 1.3 showed key caps
+/// while playing on a pad); `=0` places no class lookup hook, 1.3's prompts.
+fn prompts_live() -> bool {
+    prompts_live_from(std::env::var_os("LARP_PROMPTS_LIVE").as_deref())
+}
+
+/// [`prompts_live`] from the variable's value (`None`: unset).
+fn prompts_live_from(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on_by_default("LARP_PROMPTS_LIVE", value)
+}
+
 /// The prompts' pictures `button_prompts` / `LARP_PROMPTS` (lower case) asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Prompts {
@@ -638,6 +654,21 @@ fn prompt_choice(asked: Option<&str>, keyboard: bool, playstation: impl FnOnce()
 mod prompt_tests {
     use super::{Prompts, prompt_choice};
     use larp_game::prompts::Style;
+
+    #[test]
+    fn live_prompts_are_on_unless_turned_off() {
+        // On by default (1.3.1): unset, the class lookup hook is placed with `auto` (LARP_PROMPTS_LIVE).
+        use std::ffi::OsStr;
+        assert!(super::prompts_live_from(None));
+        assert!(super::prompts_live_from(Some(OsStr::new("1"))));
+        // =0 (or off): live is false, so install_auto places no class lookup hook (hook.rs class_lookup_wanted).
+        for off in ["0", "off", "false", "no"] {
+            assert!(!super::prompts_live_from(Some(OsStr::new(off))), "{off}");
+        }
+        if std::env::var_os("LARP_PROMPTS_LIVE").is_none() {
+            assert!(super::prompts_live());
+        }
+    }
 
     #[test]
     fn auto_follows_the_device_used_last() {

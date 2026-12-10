@@ -660,6 +660,11 @@ launcher now has rows for them).
   shows keyboard key caps of what `controls.ini` binds (mouse buttons as LMB, RMB, MMB, M4, M5). With Darner's
   `bindings.ini` (`LARP_MNK_BINDINGS`) the key caps name its keys instead (the first key bound to each control, the
   sprint key for running), not the stand-in pad's (larp-frontier b99a4868a).
+- `LARP_PROMPTS_LIVE` (on by default since 1.3.1; `=0` for 1.3's behaviour): with `LARP_PROMPTS=auto`, prompts already on screen and the HUD's
+  switch the moment the device changes, not only in parts loaded after it. The icon movie served carries every look
+  (Xbox, our key caps of the keys bound in the situation it loaded in, PlayStation symbols) and a hook on the UI
+  runtime's class lookup shows the look of the device used last (larpcity/larp #3135, callmejaf). `=0`: the hook is
+  not placed and the prompts are 1.3's.
 - `pad_hides_cursor` (settings.ini, F10 Controller page; `LARP_PAD_HIDES_CURSOR`), on by default: while a pad
   plays and the game's window has the focus (any window size), the mouse cursor hides; moving the mouse a few
   pixels, a mouse button or a key shows it again. `off` / `0` keeps the cursor. From CNF's larp 2026-12-06e by way

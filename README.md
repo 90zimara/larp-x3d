@@ -6,7 +6,7 @@ FSR upscaling, frame generation, HDR, keyboard and mouse, PlayStation controller
 fork in the larp family: CNF's larp with the DropItLikeItsHot (DILIH) work and fixes from other larp forks ported
 in.
 
-**Current version: 1.3.** Changes: [CHANGELOG.md](CHANGELOG.md). Known problems: [ISSUES.md](ISSUES.md).
+**Current version: 1.3.1.** Changes: [CHANGELOG.md](CHANGELOG.md). Known problems: [ISSUES.md](ISSUES.md).
 
 **This repository and the release contain no game files, code or assets.** You need your own copy of the game
 (the Xbox Series files). larp-dilih is not affiliated with or endorsed by the game's developer or publisher.
@@ -282,6 +282,13 @@ except two that larp runs at Low:
 
 Larp runs the structures at Low because Series X's High costs card time (every bench and the 1.3 numbers ran at
 Low), and soft shadows at Low because the consoles' High shows the #180 blocks.
+
+**Since 1.3.1** the ray-tracing structures and the ray-traced sun and lamp shadows are held at Low (their default)
+again, as in 1.3 RC4: settings files of older builds often held Medium for them, which cost about 12% fps. In a
+player's run `settings.ini` takes only `default` or `low` for these three (another value is refused with a line in
+the log and runs the default), F10 does not show their rows, and the launcher's Ray tracing row offers Auto, Low and
+Custom (an Ultra, High or Medium chosen before runs as Auto). Developer mode allows every value. What follows holds for the other settings, and for these three
+in Developer mode.
 
 Any value can be picked in the launcher, F10 or `settings.ini`. F10 marks a value that is neither larp's default
 nor a console's: `non-console`, or its known issue. Picking such a value asks first, in F10 (A applies, B keeps the

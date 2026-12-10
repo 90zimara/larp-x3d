@@ -91,8 +91,9 @@ enum Item {
 /// The line after a page's last row where a player's run hides some of its rows ([`hidden`]).
 const HIDDEN_HINT: &str = "Some settings are hidden: DEV=1 in the launcher's Further switches shows all.";
 
-/// Whether a player's run hides option `o`'s row from F10 as one the menu cannot change: its list
-/// has one value or none but default, a
+/// Whether a player's run hides option `o`'s row from F10 as one the menu cannot change: it offers one
+/// value or none but default on this card ([`offered`]; owner, 1.3.1: "don't even offer the option if
+/// there is only one option for a setting": default and Low, Low the default, are one), a
 /// variable of the environment fixes it for the run (the launcher's Further switches, a launch
 /// variable), or it is experimental ([`larp_game::settings::Setting::experimental`]: the untested
 /// group, the rows labelled "(untested)"). A developer's run (`LARP_DEV=1`) shows every row. Only the
@@ -100,7 +101,22 @@ const HIDDEN_HINT: &str = "Some settings are hidden: DEV=1 in the launcher's Fur
 /// A row greyed out by another ([`idle`]) stays: it can change once that one does.
 fn hidden(s: &State, o: usize) -> bool {
     let opt = &s.opts[o];
-    !larp_core::sense::dev() && (opt.def.choices.len() < 2 || opt.env.is_some() || opt.def.experimental())
+    !larp_core::sense::dev() && (offered(opt.def) < 2 || opt.env.is_some() || opt.def.experimental())
+}
+
+/// The values of `def` the menu offers on this card (`super::coherent::offered`), default aside.
+fn offered(def: &larp_game::settings::Setting) -> usize {
+    let card = card();
+    def.choices.iter().filter(|c| super::coherent::offered(def.key, c.value, card)).count()
+}
+
+/// The host card's features the menu's lists depend on.
+fn card() -> super::coherent::Card {
+    super::coherent::Card {
+        nvidia: larp_gpu::vendor::nvidia_features(),
+        dlss: larp_gpu::vendor::dlss_card(),
+        dlss_fg: larp_gpu::vendor::dlss_fg_card(),
+    }
 }
 
 /// The rows of page `page` as F10 shows them: [`every_item`] less the options a player's run hides
@@ -420,11 +436,7 @@ fn act_on(s: &mut State, act: u32) {
 fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
     let def = s.opts[o].def;
     let n = def.choices.len() + 1;
-    let card = super::coherent::Card {
-        nvidia: larp_gpu::vendor::nvidia_features(),
-        dlss: larp_gpu::vendor::dlss_card(),
-        dlss_fg: larp_gpu::vendor::dlss_fg_card(),
-    };
+    let card = card();
     let mut at = e;
     for _ in 0..n {
         at = (at + by) % n;
@@ -724,9 +736,10 @@ mod tests {
         assert_eq!(page_name(PAGES - 1), "About");
     }
 
-    /// The menu's state over the table's options, at their defaults but for `wanted`.
+    /// The menu's state over the table's options as this run offers them (`super::super::unlocked`, as
+    /// `load` makes them), at their defaults but for `wanted`.
     fn state_with(wanted: &[(&str, &str)]) -> State {
-        state_of(wanted, |def| def)
+        state_of(wanted, super::super::unlocked)
     }
 
     /// [`state_with`] over the table's options as `of` makes them.
@@ -895,22 +908,58 @@ mod tests {
     }
 
     #[test]
-    fn a_players_f10_offers_every_value_with_the_non_console_ones_marked() {
+    fn f10_offers_every_value_with_the_non_console_ones_marked() {
         for dev in [false, true] {
-            assert_eq!(steps(dev, "rt_local_shadows", "low"), ["medium (#244)", "high (#244)", "ultra (#244)", "title", "low"]);
             assert_eq!(steps(dev, "shadow_soft_shadows", "high"), ["ultra (#180)", "title", "low", "medium (#180)", "high"]);
-            assert_eq!(
-                steps(dev, "rt_directional_shadows", "low"),
-                ["medium (known issue)", "high (known issue)", "ultra (known issue)", "title", "low"]
-            );
             assert_eq!(
                 steps(dev, "global_illumination_quality", "medium"),
                 ["high (non-console)", "ultra (PR #248)", "title", "low (non-console)", "medium"]
             );
-            // The structures: Series S's (and larp's) Low and Series X's High unmarked.
-            assert_eq!(steps(dev, "bvh_quality", "low"), ["medium (non-console)", "high", "ultra (non-console)", "ultra+ (non-console)", "title", "low"]);
             assert_eq!(steps(dev, "rt_dynamic_shadows", "on"), ["title", "off (non-console)", "on"]);
             assert_eq!(steps(dev, "rt_lod_light_shadows", "off"), ["on (non-console)", "title", "off"]);
+        }
+        // A developer's run (Developer mode) has the whole list of the three a player's run holds at Low.
+        assert_eq!(steps(true, "rt_local_shadows", "low"), ["medium (#244)", "high (#244)", "ultra (#244)", "title", "low"]);
+        assert_eq!(steps(true, "rt_directional_shadows", "low"), ["medium (known issue)", "high (known issue)", "ultra (known issue)", "title", "low"]);
+        // The structures: Series S's (and larp's) Low and Series X's High unmarked.
+        assert_eq!(steps(true, "bvh_quality", "low"), ["medium (non-console)", "high", "ultra (non-console)", "ultra+ (non-console)", "title", "low"]);
+    }
+
+    #[test]
+    fn a_players_f10_holds_the_structures_and_sun_and_lamp_shadows_at_low() {
+        // 1.3.1, as in 1.3 RC4: default and low alone, so the row is one a player's F10 does not show; a
+        // developer's shows it with the whole list.
+        for dev in [false, true] {
+            larp_core::sense::dev_for_this_thread(Some(dev));
+            let s = state_with(&[]);
+            for key in ["bvh_quality", "rt_directional_shadows", "rt_local_shadows"] {
+                let o = s.opts.iter().position(|o| o.def.key == key).unwrap();
+                let texts: Vec<&str> = s.opts[o].def.choices.iter().map(|c| c.text).collect();
+                assert_eq!(texts == ["low"], !dev, "{key}: {texts:?}");
+                assert_eq!(hidden(&s, o), !dev, "{key}");
+            }
+            let soft = s.opts.iter().position(|o| o.def.key == "shadow_soft_shadows").unwrap();
+            assert!(!hidden(&s, soft), "soft shadows: the whole list in either run");
+            larp_core::sense::dev_for_this_thread(None);
+        }
+    }
+
+    #[test]
+    fn a_row_of_one_choice_is_hidden_from_a_player_and_shown_in_developer_mode() {
+        // Owner, 1.3.1: "don't even offer the option if there is only one option for a setting". Default and one
+        // value (Low the default) is one choice; so is a list the card cuts to one (Reflex off a card without it).
+        let s = state_with(&[]);
+        let row = |key: &str| s.opts.iter().position(|o| o.def.key == key).unwrap();
+        let reflex = row("reflex");
+        let one_here = offered(s.opts[reflex].def) < 2;
+        assert_eq!(one_here, !larp_gpu::vendor::nvidia_features(), "Reflex: off alone off NVIDIA");
+        for dev in [false, true] {
+            larp_core::sense::dev_for_this_thread(Some(dev));
+            for (o, opt) in s.opts.iter().enumerate().filter(|(_, o)| !o.def.at_launch() && o.env.is_none() && !o.def.experimental()) {
+                assert_eq!(hidden(&s, o), !dev && offered(opt.def) < 2, "{} (dev {dev})", opt.def.key);
+            }
+            assert_eq!(hidden(&s, reflex), !dev && one_here, "reflex (dev {dev})");
+            larp_core::sense::dev_for_this_thread(None);
         }
     }
 
@@ -930,7 +979,8 @@ mod tests {
 
     #[test]
     fn a_marked_value_asks_first_and_a_applies_it() {
-        larp_core::sense::dev_for_this_thread(Some(false));
+        // A developer's run: a player's holds the lamp shadows at Low (1.3.1).
+        larp_core::sense::dev_for_this_thread(Some(true));
         let mut s = state_writing(&[("rt_local_shadows", "low")], "asks");
         let o = on_row(&mut s, "rt_local_shadows");
         act_on(&mut s, RIGHT);
@@ -956,7 +1006,8 @@ mod tests {
 
     #[test]
     fn cancel_keeps_the_old_value_and_an_unmarked_value_asks_nothing() {
-        larp_core::sense::dev_for_this_thread(Some(false));
+        // A developer's run: a player's holds the lamp shadows and the structures at Low (1.3.1).
+        larp_core::sense::dev_for_this_thread(Some(true));
         let mut s = state_writing(&[("rt_local_shadows", "low")], "cancel");
         let o = on_row(&mut s, "rt_local_shadows");
         act_on(&mut s, RIGHT);
@@ -1049,18 +1100,20 @@ mod tests {
         for key in ["upscaler", "water_quality", "rt_clarity", "gi_high_plus"] {
             assert!(!shown.contains(&key), "{key} is hidden");
         }
-        // The settings with console defaults: a player's rows, every value offered.
+        // The settings with console defaults: a player's rows, every value offered; but the structures and
+        // sun and lamp shadows, held at Low (default and low alone, 1.3.1 as in 1.3 RC4): hidden.
+        let held = ["bvh_quality", "rt_directional_shadows", "rt_local_shadows"];
         for d in larp_game::settings::CONSOLE_DEFAULTS {
-            assert!(shown.contains(&d.key), "{} is shown", d.key);
+            assert_eq!(shown.contains(&d.key), !held.contains(&d.key), "{} is shown unless held", d.key);
         }
         // Greyed out by another row: shown, with why.
         for key in ["upscaler_mode", "frame_generator", "weather_hold", "hdr_vignette", "first_person_fov"] {
             assert!(shown.contains(&key), "{key} is shown");
             assert!(idle(&s, s.opts.iter().position(|o| o.def.key == key).unwrap()).is_some(), "{key} is greyed out");
         }
-        // Exactly the rows the rule leaves.
+        // Exactly the rows the rule leaves: one value offered on this card or none (but default) is no choice.
         for (o, opt) in s.opts.iter().enumerate().filter(|(_, o)| !o.def.at_launch()) {
-            let locked = opt.def.choices.len() < 2 || opt.env.is_some() || opt.def.experimental();
+            let locked = offered(opt.def) < 2 || opt.env.is_some() || opt.def.experimental();
             assert_eq!(shown.contains(&opt.def.key), !locked, "{}", opt.def.key);
             assert_eq!(hidden(&s, o), locked, "{}", opt.def.key);
         }

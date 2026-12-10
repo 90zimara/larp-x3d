@@ -899,3 +899,9 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
   `crates/larp-gpu/src/overlay/thread.rs`). Ours: the top panels too, a picture taken only for the panel shown now.
 - JiaTonyL33t, larpcity #4396 (head 8afbbacdd6): a remembered writable region kept until its slot is taken, and why
   that is safe (`LARP_REGION_KEEP`; `crates/larp-loader/src/console_insn.rs`).
+- callmejaf, larpcity #3135 (merged as 69cb4e3f3): live button prompts, the AVM2 bytecode writer
+  (`crates/larp-formats/src/abc.rs`), the sprite copier (`gfx.rs` `Movie::with_sprite_copies`), the served icon movie
+  carrying every look (`crates/larp-game/src/prompts.rs` `with_alternates`) and the hook on the UI runtime's class
+  lookup (`prompts/hook.rs` `class_lookup`), with their tests (`LARP_PROMPTS_LIVE`, on by default, 1.3.1). Ours: the
+  key-cap look is our drawing of the bound keys of the keyboard's situation, the device used last is our own
+  (`gameinput/lastused.rs`; its `LastInput` and mouse plumbing not ported).

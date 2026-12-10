@@ -124,9 +124,10 @@ impl Opt {
         larp_game::settings::mark(self.def.key, self.def.choices[pick?].value)
     }
 
-    /// A number as its choice's text if one has it.
+    /// A number as its choice's text if one has it (in the title's whole list: a held option's title
+    /// value, such as the structures' High on Series X, is named too).
     fn number(&self, v: f64) -> String {
-        if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
+        if let Some(c) = self.def.all_choices().iter().find(|c| (c.value - v).abs() < 1e-4) {
             return c.text.to_owned();
         }
         if let Target::OutputSize { .. } = self.def.target {
@@ -740,6 +741,7 @@ pub fn load(path: PathBuf) {
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| resolution::setting(def, file.entries().filter(|e| e.key == def.key).last().map(|e| e.value)))
+        .map(unlocked)
         .map(|def| Opt {
             def,
             wanted: None,
@@ -871,6 +873,24 @@ pub fn load(path: PathBuf) {
         hdr: coherent::Hdr::of_run(),
     });
     script::start();
+}
+
+/// `def` as this run offers it: in a developer's run (`LARP_DEV=1`, `larp_core::sense::locked`) with
+/// every value the title takes ([`whole`]), so settings.ini and F10 can ask for the values a player's
+/// run holds back (the ray-tracing structures and sun and lamp shadows above Low, 1.3.1 as in 1.3 RC4);
+/// else as it is, where settings.ini's other values make no sense and run the default.
+fn unlocked(def: &'static Setting) -> &'static Setting {
+    if larp_core::sense::locked(def.key) { def } else { whole(def) }
+}
+
+/// `def` with the title's whole list ([`Setting::all_choices`]).
+fn whole(def: &'static Setting) -> &'static Setting {
+    static TABLE: std::sync::OnceLock<Vec<Setting>> = std::sync::OnceLock::new();
+    if def.all_choices() == def.choices {
+        return def;
+    }
+    let table = TABLE.get_or_init(|| SETTINGS.iter().map(|s| Setting { choices: s.all_choices(), ..*s }).collect());
+    table.iter().find(|s| s.key == def.key).unwrap_or(def)
 }
 
 /// The session's line of the values no console runs by default (`larp_game::settings::mark`), for bug
@@ -1442,8 +1462,14 @@ mod floor_tests {
     use super::floor;
     use larp_game::settings::{CONSOLE_DEFAULTS, SETTINGS, Setting};
 
-    fn def(key: &str) -> &'static Setting {
+    /// `key`'s option as a player's run has it (the ray-tracing structures and sun and lamp shadows Low only).
+    fn player(key: &str) -> &'static Setting {
         SETTINGS.iter().find(|d| d.key == key).unwrap()
+    }
+
+    /// `key`'s option with the title's whole list, as a developer's run has it.
+    fn def(key: &str) -> &'static Setting {
+        super::whole(player(key))
     }
 
     /// An option as a run holds it: `wanted` from the file (a choice's text), the title's own `title`.
@@ -1504,19 +1530,65 @@ mod floor_tests {
     }
 
     #[test]
-    fn settings_ini_takes_the_titles_whole_list_in_a_players_run() {
+    fn settings_ini_takes_the_titles_whole_list_but_low_alone_for_three_in_a_players_run() {
         larp_core::sense::dev_for_this_thread(Some(false));
-        let value = |key: &str, text: &str| super::parse(def(key), text).map(|p| p.map(|i| def(key).choices[i].value));
-        assert_eq!(value("rt_directional_shadows", "high"), Some(Some(2.0)));
-        assert_eq!(value("rt_local_shadows", "ultra"), Some(Some(3.0)));
+        let value = |key: &str, text: &str| {
+            let d = super::unlocked(player(key));
+            super::parse(d, text).map(|p| p.map(|i| d.choices[i].value))
+        };
+        // 1.3.1, as in 1.3 RC4: the ray-tracing structures and sun and lamp shadows take default and low alone.
+        for key in ["bvh_quality", "rt_directional_shadows", "rt_local_shadows"] {
+            assert_eq!(value(key, "low"), Some(Some(0.0)), "{key}");
+            assert_eq!(value(key, "default"), Some(None), "{key}");
+            for text in ["medium", "high", "ultra", "1", "2"] {
+                assert_eq!(value(key, text), None, "{key} {text}");
+            }
+            assert_eq!(super::file::values(super::unlocked(player(key))), "default, low", "{key}");
+        }
+        assert_eq!(value("bvh_quality", "ultra+"), None);
+        // The others: the title's whole list.
         assert_eq!(value("shadow_soft_shadows", "medium"), Some(Some(1.0)));
         assert_eq!(value("global_illumination_quality", "ultra"), Some(Some(3.0)));
-        assert_eq!(value("bvh_quality", "ultra+"), Some(Some(4.0)));
         assert_eq!(value("rt_dynamic_shadows", "off"), Some(Some(0.0)));
         assert_eq!(value("rt_lod_light_shadows", "on"), Some(Some(1.0)));
         assert_eq!(value("rt_lod_light_shadows", "default"), Some(None));
         assert_eq!(value("rt_local_shadows", "extreme"), None);
         larp_core::sense::dev_for_this_thread(None);
+    }
+
+    /// What `load` makes of settings.ini's `text` for `key` in a player's run (`dev` false) or a
+    /// developer's: the value written (`None`: default, a value refused with a line too), and what runs
+    /// over the title's own `title`.
+    fn from_file(dev: bool, key: &str, text: &str, title: f64) -> (Option<f64>, Option<f64>) {
+        larp_core::sense::dev_for_this_thread(Some(dev));
+        let file = super::file::File::parse(&format!("[picture]\n{key} = {text}\n"));
+        let d = super::unlocked(player(key));
+        let e = file.entries().find(|e| e.key == key).unwrap();
+        // `load`: a value that is not a choice makes no sense and leaves the option at default.
+        let written = super::parse(d, e.value).flatten().map(|i| d.choices[i].value);
+        let runs = floor(key, written, title);
+        larp_core::sense::dev_for_this_thread(None);
+        (written, runs)
+    }
+
+    #[test]
+    fn an_older_files_medium_ray_tracing_is_refused_in_a_players_run_and_runs_the_default() {
+        // Files of older builds often hold medium for these (1.3 took it: about 12% fps on the bench).
+        // Series X's own values: structures High, sun and lamp shadows Low.
+        assert_eq!(from_file(false, "bvh_quality", "medium", 2.0), (None, Some(0.0)), "larp's Low");
+        assert_eq!(from_file(false, "rt_directional_shadows", "medium", 0.0), (None, None), "the console's own Low");
+        assert_eq!(from_file(false, "rt_local_shadows", "medium", 0.0), (None, None), "the console's own Low");
+        assert_eq!(from_file(false, "rt_local_shadows", "MEDIUM", 0.0), (None, None));
+        // Low as written stays.
+        assert_eq!(from_file(false, "rt_local_shadows", "low", 0.0), (Some(0.0), Some(0.0)));
+    }
+
+    #[test]
+    fn a_developers_run_takes_medium_ray_tracing_from_settings_ini() {
+        for (key, title) in [("bvh_quality", 2.0), ("rt_directional_shadows", 0.0), ("rt_local_shadows", 0.0)] {
+            assert_eq!(from_file(true, key, "medium", title), (Some(1.0), Some(1.0)), "{key}");
+        }
+        assert_eq!(from_file(true, "bvh_quality", "ultra+", 2.0), (Some(4.0), Some(4.0)));
     }
 
     #[test]
