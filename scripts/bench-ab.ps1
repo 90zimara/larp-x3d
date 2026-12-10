@@ -32,6 +32,10 @@ default), above or normal; the log's 5 s "record side ... process class base N" 
 Profile (optional, true): a CPU-sampling run (LARP_CPU_SAMPLE=250 for 60 s, crates/larp-gpu/src/cpusample.rs),
 its output in <play>\logs\perfil\<tag>\<run>-<arm>\cpu-sample.txt; the sampler starts when the bench makes
 start.flag there, at the start of the scored window. A sampling run's fps are not comparable with a plain run's.
+Settings (optional): settings.ini values for the arm, written in each run's data copy only. A
+picture setting (resolution, upscaler, upscaler_mode, texture_detail, frame_rate) is refused unless the arm is
+also "Diagnostic": true, which drops the DLSS render check for it and marks its runs (runs.json, the banco
+history) as a diagnosis, never a gain. An arms file may hold a single arm (an unscored look, e.g. LARP_CARD_TIMES).
 Without -ArmsFile, -Experiment names one of $Experiments below.
 
   { "A-base": { "Env": {} },
@@ -217,9 +221,15 @@ function Read-ArmsFile([string]$path) {
         if ($p.Value.Exe) { $arm.Exe = [string]$p.Value.Exe }
         if ($p.Value.Priority) { $arm.Priority = ([string]$p.Value.Priority).ToLowerInvariant() }
         if ($p.Value.Profile) { $arm.Profile = $true }
+        if ($p.Value.Diagnostic) { $arm.Diagnostic = $true }
+        if ($p.Value.Settings) {
+            $set = [ordered]@{}
+            foreach ($e in $p.Value.Settings.PSObject.Properties) { $set[$e.Name.Trim()] = [string]$e.Value }
+            $arm.Settings = $set
+        }
         $arms[$p.Name] = $arm
     }
-    if ($arms.Count -lt 2) { throw "arms file ${path}: at least two arms" }
+    if ($arms.Count -lt 1) { throw "arms file ${path}: no arms" }
     $arms
 }
 if ($ArmsFile) {
@@ -230,6 +240,11 @@ if ($ArmsFile) {
     $Arms = $Experiments[$Experiment]
 }
 foreach ($a in $Arms.Keys) {
+    if ($Arms[$a].Settings -and -not $Arms[$a].Diagnostic) {
+        foreach ($k in $Arms[$a].Settings.Keys) {
+            if (@('resolution', 'upscaler', 'upscaler_mode', 'texture_detail', 'frame_rate') -contains $k) { throw "arm ${a}: Settings changes $k, which only a Diagnostic arm may do" }
+        }
+    }
     $pr = if ($Arms[$a].Priority) { $Arms[$a].Priority } else { $Priority }
     if (-not $PrioBases.ContainsKey($pr)) { throw "arm ${a}: Priority '$pr' is not high, above or normal" }
 }
@@ -272,12 +287,12 @@ function Wait-Until([datetime]$when) {
 }
 
 # What the log says against what the run asked for: the reasons it does not count (none: valid).
-function Test-RunLog([string]$log, [int]$PrioBase) {
+function Test-RunLog([string]$log, [int]$PrioBase, [bool]$Diagnostic) {
     $why = @()
     if (-not (Test-Path $log)) { return @('no log') }
     $txt = [regex]::Replace([IO.File]::ReadAllText($log), '\x1b\[[0-9;]*m', '')
     if ($txt -notmatch "the window $Resolution\b") { $why += "no 'the window $Resolution'" }
-    if ($txt -notmatch "DLSS render $ExpectRender for $Resolution") { $why += "no 'DLSS render $ExpectRender for $Resolution'" }
+    if (-not $Diagnostic -and $txt -notmatch "DLSS render $ExpectRender for $Resolution") { $why += "no 'DLSS render $ExpectRender for $Resolution'" }
     if ($txt -notmatch "(?m)^settings\s+\S+settings\.ini: .*\bframe_rate=$FrameRate\b") { $why += "settings line without frame_rate=$FrameRate" }
     if ($txt -notmatch "process class base $PrioBase\b") { $why += "no 'process class base $PrioBase'" }
     $why
@@ -380,6 +395,17 @@ try {
         $log = Join-Path $Out ('{0:D2}-{1}.log' -f $n, $arm)
         if (Test-Path $RunData) { Remove-Item -Recurse -Force $RunData }
         Copy-Item -Recurse $BenchData $RunData
+        if ($cfg.Settings) {
+            # The arm's own settings.ini values, in this run's copy only.
+            $rini = Join-Path $RunData '7952987A\settings.ini'
+            $rl = @(Get-Content -Encoding utf8 $rini)
+            foreach ($k in $cfg.Settings.Keys) {
+                $hit = $false
+                $rl = @($rl | ForEach-Object { if ($_ -match "^\s*$([regex]::Escape($k))\s*=") { $hit = $true; "$k = $($cfg.Settings[$k])" } else { $_ } })
+                if (-not $hit) { $rl += "$k = $($cfg.Settings[$k])" }
+            }
+            [IO.File]::WriteAllLines($rini, [string[]]$rl, (New-Object System.Text.UTF8Encoding($false)))
+        }
         if ($cfg.Exe) { Copy-Item -Force (Resolve-Exe $cfg.Exe) $Larp } else { Copy-Item -Force $keep $Larp }
 
         $envAll = [ordered]@{}
@@ -497,7 +523,10 @@ try {
         $alive = [bool](Get-Game)
         Stop-Game
         Start-Sleep -Seconds 2   # the log's last lines
-        $why = @(Test-RunLog $log $PrioBases[$prio])
+        $why = @(Test-RunLog $log $PrioBases[$prio] ([bool]$cfg.Diagnostic))
+        $render = ''
+        $rm = Select-String -Path $log -Pattern 'DLSS render (\d+x\d+) for' | Select-Object -Last 1
+        if ($rm) { $render = $rm.Matches[0].Groups[1].Value }
         if (-not $alive) { $why += 'the game ended before the window closed' }
         if ($CaptureExe -and @($caps | Where-Object { $null -ne $_.luma -and $_.luma -ge 3 }).Count -lt $CaptureAt.Count) { Write-Warning "    run ${n}: some captures are missing or black" }
         if ($why.Count) { Write-Warning ("    run {0} INVALID: {1}" -f $n, ($why -join '; ')) }
@@ -505,7 +534,8 @@ try {
             run = $n; slot = $job.slot; round = [int][Math]::Floor(($job.slot - 1) / $names.Count); arms = $names.Count; arm = $arm
             boot_s = [int]($seen - $start).TotalSeconds; hold_s = [int]($warm - $start).TotalSeconds; log = $log
             from = $from.ToUniversalTime().ToString('o'); to = $to.ToUniversalTime().ToString('o')
-            scene = $Scene; cap = $FrameRate; priority = $prio; exe = $(if ($cfg.Exe) { Resolve-Exe $cfg.Exe } else { '' }); profile = $profDir; valid = ($why.Count -eq 0); invalid = ($why -join '; '); captures = @($caps)
+            scene = $Scene; cap = $FrameRate; priority = $prio; render = $render; diagnostic = [bool]$cfg.Diagnostic
+            settings = $(if ($cfg.Settings) { ($cfg.Settings.Keys | ForEach-Object { "$_=$($cfg.Settings[$_])" }) -join ' ' } else { '' }); exe = $(if ($cfg.Exe) { Resolve-Exe $cfg.Exe } else { '' }); profile = $profDir; valid = ($why.Count -eq 0); invalid = ($why -join '; '); captures = @($caps)
         }
         Start-Sleep -Seconds 5
     }
