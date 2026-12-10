@@ -4,9 +4,12 @@ Reads a bench-ab.ps1 result (runs.json): each run scored on its own fixed window
   powershell -NoProfile -ExecutionPolicy Bypass -File bench-read.ps1 <out>\runs.json
 
 Per run: the 5 s meter windows whose timestamp falls in [from, to], plus the per-second relay
-lines and the submit-path zones in the same window. Per arm: the mean of the run medians.
-Paired: each A/B pair in run order (A B, B A, A B ...), diff = B - A in ms/frame; a lever is
-credited only when every pair moves the same way AND a counter it targets moves.
+lines and the submit-path zones in the same window. A run bench-ab.ps1 marked invalid (wrong
+window, DLSS render, cap or priority) is listed but not scored. Per arm: the mean of the run
+medians. Paired: every arm against the first one, round by round (each round runs every arm
+once), diff = arm - first in ms/frame; a lever is credited only when every round moves the
+same way AND a counter it targets moves. The paired result is also written as paired.json
+beside runs.json.
 
 From uwutaube's bench-read.py (PR #272), as PowerShell (the repository holds no Python).
 #>
@@ -77,13 +80,20 @@ $all = @(Get-Content -Raw -Encoding utf8 $Runs | ConvertFrom-Json | ForEach-Obje
 $rows = @()
 '{0,3} {1,-14} {2,4} {3,7} {4,7} {5,7} {6,6} {7,5} {8,6} {9,5} {10,5} {11,3}' -f 'run', 'arm', 'wins', 'ms med', 'ms p90', 'fps med', 'draws', 'prep', 'card', 'land', 'settl', 'err'
 foreach ($r in $all) {
+    if ($null -ne $r.valid -and -not $r.valid) {
+        '{0,3} {1,-14} INVALID, not scored: {2}' -f [int]$r.run, $r.arm, $r.invalid
+        continue
+    }
     $s = Get-Score $r
     $ms = [double[]]@($s.meter | ForEach-Object { $_.ms })
     $p90 = if ($ms.Count) { ($ms | Sort-Object)[[int][Math]::Floor($ms.Count * 0.9)] } else { [double]::NaN }
     $zm = @{}; foreach ($k in $s.zones.Keys) { $zm[$k] = Get-Median ([double[]]$s.zones[$k]) }
     $slot = if ($null -ne $r.slot) { [int]$r.slot } else { [int]$r.run }
+    $narms = if ($null -ne $r.arms) { [int]$r.arms } else { 2 }
+    $round = if ($null -ne $r.round) { [int]$r.round } else { [int][Math]::Floor(($slot - 1) / $narms) }
+    $cap = if ($null -ne $r.cap) { [double]$r.cap } else { 60 }
     $row = [pscustomobject]@{
-        run = [int]$r.run; slot = $slot; arm = $r.arm; n = $s.meter.Count; ms = (Get-Median $ms); p90 = $p90
+        run = [int]$r.run; slot = $slot; round = $round; arm = $r.arm; n = $s.meter.Count; ms = (Get-Median $ms); p90 = $p90
         fps = (Get-Median ([double[]]@($s.meter | ForEach-Object { $_.fps }))); draws = (Get-Median ([double[]]@($s.meter | ForEach-Object { $_.draws })))
         prep = (Get-Median ([double[]]@($s.meter | ForEach-Object { $_.prep }))); card = (Get-Median ([double[]]@($s.relay | ForEach-Object { $_.card })))
         land = (Get-Median ([double[]]@($s.relay | ForEach-Object { $_.land }))); settles = (Get-Mean ([double[]]@($s.relay | ForEach-Object { $_.settles })))
@@ -91,10 +101,12 @@ foreach ($r in $all) {
     }
     $rows += $row
     '{0,3} {1,-14} {2,4} {3,7} {4,7} {5,7} {6,6} {7,5} {8,6} {9,5} {10,5} {11,3}' -f $row.run, $row.arm, $row.n, (F $row.ms), (F $row.p90), (F $row.fps), (F $row.draws 'F0'), (F $row.prep), (F $row.card), (F $row.land), (F $row.settles), $row.err
-    if ($row.fps -ge 58) { '    WARNING: at the 60 fps cap in this window; the spot is too light to price anything.' }
+    if ($row.fps -ge $cap * 0.97) { "    WARNING: at the $cap fps cap in this window; the spot is too light to price anything." }
 }
 
-$arms = @($rows | ForEach-Object { $_.arm } | Select-Object -Unique)
+# Arms in planned order (the base is the first slot's arm, even when one of its runs was left out).
+$scored = @($rows | ForEach-Object { $_.arm } | Select-Object -Unique)
+$arms = @($all | Sort-Object { [int]$_.slot } | ForEach-Object { $_.arm } | Select-Object -Unique | Where-Object { $scored -contains $_ })
 ''
 'per arm (mean of run medians):'
 foreach ($a in $arms) {
@@ -102,36 +114,45 @@ foreach ($a in $arms) {
     '  {0,-14} runs={1} ms={2,6}  fps={3,6}  draws={4,6}  card={5,6}' -f $a, $rs.Count, (F (Get-Mean ([double[]]@($rs.ms)))), (F (Get-Mean ([double[]]@($rs.fps)))), (F (Get-Mean ([double[]]@($rs.draws))) 'F0'), (F (Get-Mean ([double[]]@($rs.card))))
 }
 
-if ($arms.Count -eq 2) {
-    $A, $B = $arms
-    $groups = @{}
-    # Pairs are slots (1,2), (3,4), ... of the planned order; a retry keeps its slot.
-    foreach ($r in $rows) { $g = [int][Math]::Floor(($r.slot - 1) / 2); if (-not $groups.ContainsKey($g)) { $groups[$g] = @{} }; $groups[$g][$r.arm] = $r }
-    $diffs = @()
-    foreach ($k in ($groups.Keys | Sort-Object)) {
-        $pair = $groups[$k]
-        if ($pair.ContainsKey($A) -and $pair.ContainsKey($B) -and $pair[$A].n -and $pair[$B].n) { $diffs += $pair[$B].ms - $pair[$A].ms }
-    }
-    if ($diffs.Count) {
+$paired = @()
+if ($arms.Count -ge 2) {
+    $A = $arms[0]
+    $byRound = @{}
+    foreach ($r in $rows) { if (-not $byRound.ContainsKey($r.round)) { $byRound[$r.round] = @{} }; $byRound[$r.round][$r.arm] = $r }
+    $da = Get-Mean ([double[]]@($rows | Where-Object { $_.arm -eq $A -and $_.n } | ForEach-Object { $_.draws }))
+    ''
+    "paired, each arm against $A, round by round (ms/frame, - = the arm is faster):"
+    foreach ($B in ($arms | Select-Object -Skip 1)) {
+        $diffs = @()
+        foreach ($k in ($byRound.Keys | Sort-Object)) {
+            $g = $byRound[$k]
+            if ($g.ContainsKey($A) -and $g.ContainsKey($B) -and $g[$A].n -and $g[$B].n) { $diffs += $g[$B].ms - $g[$A].ms }
+        }
+        if (-not $diffs.Count) { "  $B - ${A}: no complete round"; continue }
         $same = (@($diffs | Where-Object { $_ -lt 0 }).Count -eq $diffs.Count) -or (@($diffs | Where-Object { $_ -gt 0 }).Count -eq $diffs.Count)
-        $verdict = if ($diffs.Count -lt 2) { '  [too few pairs: no verdict]' } elseif ($same) { '  [every pair agrees]' } else { '  [pairs disagree: no verdict]' }
-        ''
-        "paired $B - $A (ms/frame, - = $B faster): " + (($diffs | ForEach-Object { $_.ToString('+0.00;-0.00', $Inv) }) -join ', ') + '  mean ' + (Get-Mean ([double[]]$diffs)).ToString('+0.00;-0.00', $Inv) + $verdict
-        $da = Get-Mean ([double[]]@($rows | Where-Object { $_.arm -eq $A -and $_.n } | ForEach-Object { $_.draws }))
+        $verdict = if ($diffs.Count -lt 2) { 'too few pairs: no verdict' } elseif ($same) { 'every pair agrees' } else { 'pairs disagree: no verdict' }
+        $mean = Get-Mean ([double[]]$diffs)
+        $msA = Get-Mean ([double[]]@($rows | Where-Object { $_.arm -eq $A -and $_.n } | ForEach-Object { $_.ms }))
         $db = Get-Mean ([double[]]@($rows | Where-Object { $_.arm -eq $B -and $_.n } | ForEach-Object { $_.draws }))
-        if ([Math]::Abs($db - $da) / $da -gt 0.05) { "  WARNING: draws differ $(F $da 'F0') vs $(F $db 'F0') (>5%): the arms did not see the same scene." }
+        $drawsOff = $da -and ([Math]::Abs($db - $da) / $da -gt 0.05)
+        "  $B - ${A}: " + (($diffs | ForEach-Object { $_.ToString('+0.00;-0.00', $Inv) }) -join ', ') + '  mean ' + $mean.ToString('+0.00;-0.00', $Inv) + ' ms (' + (100 * $mean / $msA).ToString('+0.0;-0.0', $Inv) + " %)  [$verdict]"
+        if ($drawsOff) { "    WARNING: draws differ $(F $da 'F0') vs $(F $db 'F0') (>5%): the arms did not see the same scene." }
+        $paired += [pscustomobject]@{ arm = $B; base = $A; diffs_ms = @($diffs); mean_ms = $mean; mean_pct = 100 * $mean / $msA; verdict = $verdict; draws_base = $da; draws_arm = $db; draws_differ = [bool]$drawsOff }
     }
     $most = @{}
     foreach ($r in $rows) { foreach ($k in $r.zones.Keys) { if (-not $most.ContainsKey($k) -or $r.zones[$k] -gt $most[$k]) { $most[$k] = $r.zones[$k] } } }
     $keys = @($most.Keys | Sort-Object { - $most[$_] } | Select-Object -First 12)
-    ''
-    'submit zones, mean of run medians (ms/frame, threads added up):'
-    '  ' + (' ' * 14) + (($keys | ForEach-Object { '{0,11}' -f $_.Substring(0, [Math]::Min(10, $_.Length)) }) -join '')
-    foreach ($a in $arms) {
-        $rs = @($rows | Where-Object { $_.arm -eq $a })
-        '  {0,-14}' -f $a + (($keys | ForEach-Object { $k = $_; '{0,11}' -f (F (Get-Mean ([double[]]@($rs | ForEach-Object { if ($_.zones.ContainsKey($k)) { $_.zones[$k] } else { 0 } })))) }) -join '')
+    if ($keys.Count) {
+        ''
+        'submit zones, mean of run medians (ms/frame, threads added up):'
+        '  ' + (' ' * 14) + (($keys | ForEach-Object { '{0,11}' -f $_.Substring(0, [Math]::Min(10, $_.Length)) }) -join '')
+        foreach ($a in $arms) {
+            $rs = @($rows | Where-Object { $_.arm -eq $a })
+            '  {0,-14}' -f $a + (($keys | ForEach-Object { $k = $_; '{0,11}' -f (F (Get-Mean ([double[]]@($rs | ForEach-Object { if ($_.zones.ContainsKey($k)) { $_.zones[$k] } else { 0 } })))) }) -join '')
+        }
     }
 }
+ConvertTo-Json -Depth 4 -InputObject @($paired) | Set-Content -Encoding utf8 (Join-Path (Split-Path -Parent $Runs) 'paired.json')
 
 foreach ($r in $rows) {
     if ($r.sendprep) {
