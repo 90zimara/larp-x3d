@@ -112,6 +112,7 @@ mod draw;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
+pub mod fencewait;
 mod fedlead;
 pub mod frame;
 mod finals;

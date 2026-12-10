@@ -262,6 +262,9 @@ pub fn run(
     // `LARP_JOIN_WAKE` (off): the main thread's task-graph joins wake the job workers for queued work.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::joinwake::install(&hash, image.base()) };
+    // `LARP_RENDER_FENCE_WAIT` (on unless `0`): the render thread's fence poll parks instead of spinning on Sleep(0).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::modules::waits::install_render_fence_wait(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());

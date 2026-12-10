@@ -1272,6 +1272,9 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        // It may be memory a title thread polls (a fence's, written by a
+        // list): one parked there looks again.
+        crate::fencewait::moved();
         // Into a live piece's system copy: the piece does not see it
         // (counted).
         #[cfg(feature = "diagnostics")]
