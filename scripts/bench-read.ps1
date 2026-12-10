@@ -40,6 +40,21 @@ function Get-Median([double[]]$v) {
 }
 function Get-Mean([double[]]$v) { if (-not $v -or $v.Count -eq 0) { [double]::NaN } else { ($v | Measure-Object -Average).Average } }
 function F([double]$x, [string]$fmt = 'F2') { $x.ToString($fmt, $Inv) }
+# Least squares by the normal equations (small systems only): rows of X, y -> coefficients (null if singular).
+function Get-Ols($X, [double[]]$y) {
+    $p = $X[0].Count
+    $M = @(); for ($u = 0; $u -lt $p; $u++) { $M += , (New-Object 'double[]' ($p + 1)) }
+    for ($i = 0; $i -lt $X.Count; $i++) { for ($u = 0; $u -lt $p; $u++) { for ($v = 0; $v -lt $p; $v++) { $M[$u][$v] += $X[$i][$u] * $X[$i][$v] }; $M[$u][$p] += $X[$i][$u] * $y[$i] } }
+    for ($c = 0; $c -lt $p; $c++) {
+        $piv = $c
+        for ($r = $c + 1; $r -lt $p; $r++) { $vr = [Math]::Abs($M[$r][$c]); $vp = [Math]::Abs($M[$piv][$c]); if ($vr -gt $vp) { $piv = $r } }
+        $vp = [Math]::Abs($M[$piv][$c]); if ($vp -lt 1e-9) { return $null }
+        $t = $M[$c]; $M[$c] = $M[$piv]; $M[$piv] = $t
+        for ($r = 0; $r -lt $p; $r++) { if ($r -ne $c) { $f = $M[$r][$c] / $M[$c][$c]; for ($k = $c; $k -le $p; $k++) { $M[$r][$k] -= $f * $M[$c][$k] } } }
+    }
+    $bb = New-Object 'double[]' $p; for ($c = 0; $c -lt $p; $c++) { $bb[$c] = $M[$c][$p] / $M[$c][$c] }
+    , $bb
+}
 
 function Get-Score($run) {
     $lo = Read-Time $run.from; $hi = Read-Time $run.to
@@ -138,6 +153,29 @@ if ($arms.Count -ge 2) {
         "  $B - ${A}: " + (($diffs | ForEach-Object { $_.ToString('+0.00;-0.00', $Inv) }) -join ', ') + '  mean ' + $mean.ToString('+0.00;-0.00', $Inv) + ' ms (' + (100 * $mean / $msA).ToString('+0.0;-0.0', $Inv) + " %)  [$verdict]"
         if ($drawsOff) { "    WARNING: draws differ $(F $da 'F0') vs $(F $db 'F0') (>5%): the arms did not see the same scene." }
         $paired += [pscustomobject]@{ arm = $B; base = $A; diffs_ms = @($diffs); mean_ms = $mean; mean_pct = 100 * $mean / $msA; verdict = $verdict; draws_base = $da; draws_arm = $db; draws_differ = [bool]$drawsOff }
+    }
+    # Drift-corrected: ms ~ base + slope * run slot + one offset per arm (a straight drift through the series
+    # comes out of the slope instead of the pairs; the A/A of 2026-12-10 drifted -0.5 ms a run).
+    $ok = @($rows | Where-Object { $_.n })
+    $nar = $arms.Count
+    if ($ok.Count -ge $nar + 2) {
+        $X = @(); $y = @()
+        foreach ($r in $ok) { $row = @(1.0, [double]$r.slot); for ($j = 1; $j -lt $nar; $j++) { $row += $(if ($r.arm -eq $arms[$j]) { 1.0 } else { 0.0 }) }; $X += , $row; $y += $r.ms }
+        $c = Get-Ols $X ([double[]]$y)
+        if ($c) {
+            $res = @(); for ($i = 0; $i -lt $X.Count; $i++) { $f = 0; for ($j = 0; $j -lt $c.Count; $j++) { $f += $X[$i][$j] * $c[$j] }; $res += $y[$i] - $f }
+            $dof = $X.Count - $c.Count
+            $sd = if ($dof -gt 0) { [Math]::Sqrt((($res | ForEach-Object { $_ * $_ }) | Measure-Object -Sum).Sum / $dof) } else { [double]::NaN }
+            $msA = Get-Mean ([double[]]@($ok | Where-Object { $_.arm -eq $A } | ForEach-Object { $_.ms }))
+            ''
+            "drift-corrected (ms ~ arm + run slot): drift $(F $c[1] '+0.00;-0.00') ms a run; residual sd $(F $sd) ms ($(F (100 * $sd / $msA) 'F1') %), $dof degrees of freedom"
+            for ($j = 1; $j -lt $nar; $j++) {
+                $eff = $c[$j + 1]
+                "  $($arms[$j]) - ${A}: $(F $eff '+0.00;-0.00') ms ($(F (100 * $eff / $msA) '+0.0;-0.0') %)"
+                $pp = $paired | Where-Object { $_.arm -eq $arms[$j] } | Select-Object -First 1
+                if ($pp) { $pp | Add-Member -NotePropertyName drift_corrected_ms -NotePropertyValue $eff; $pp | Add-Member -NotePropertyName drift_corrected_pct -NotePropertyValue (100 * $eff / $msA); $pp | Add-Member -NotePropertyName residual_sd_ms -NotePropertyValue $sd; $pp | Add-Member -NotePropertyName drift_ms_per_run -NotePropertyValue $c[1] }
+            }
+        }
     }
     $most = @{}
     foreach ($r in $rows) { foreach ($k in $r.zones.Keys) { if (-not $most.ContainsKey($k) -or $r.zones[$k] -gt $most[$k]) { $most[$k] = $r.zones[$k] } } }
