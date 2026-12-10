@@ -54,8 +54,11 @@
 //! and source; its copy of the item's level is recorded in the title's
 //! list at the title's `gctx_copy_from_texture_memory_q` ([`item_copy`],
 //! `crate::list::copy_into_block`), the texture's content at that place in
-//! the list, where the console's read in place found its content at the
-//! read.
+//! the list. That place can come before the draw of the picture the item
+//! is for (a phone photo's target), where the console's read in place found
+//! the drawn picture: so while the item lives its block is copied again
+//! behind each submission whose lists wrote its texture ([`items_written`];
+//! `LARP_PHOTO_COPY_BEHIND=0` leaves only the title's copy).
 //!
 //! **Released** with its texture (the title's release of the resource
 //! object, [`forget`]) or with its item (the title's
@@ -176,7 +179,7 @@ impl Block {
 fn release(block: Block) {
     add(RELEASED, 1);
     add(RELEASED_BYTES, block.size);
-    crate::host::retire(block.buffer);
+    crate::host::retire_one(block.size as usize, block.buffer);
 }
 
 /// A texture's buffer.
@@ -195,6 +198,9 @@ pub(crate) struct Kept {
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
+    /// An exposure value target's copies, followed with
+    /// `LARP_EXPOSURE_READ_SYNC` or `LARP_EXPOSURE_READ_LOG` (`super::exposure`).
+    expo: Option<super::exposure::Expo>,
 }
 
 /// An item's block.
@@ -205,6 +211,10 @@ struct ItemBlock {
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The footprint's rows (of blocks, for a block format).
     rows: u32,
+    /// The texture's host copy (its address): the item follows its writes.
+    copy: usize,
+    /// Copies of the texture into the block behind submissions.
+    behind: AtomicU64,
 }
 
 #[derive(Default)]
@@ -223,6 +233,10 @@ struct Kepts {
 }
 
 static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);
+
+/// The exposure value targets' buffers (`Kept::expo`): told the fence of
+/// each submission sent ([`signalled`]).
+static EXPOS: Mutex<Vec<Arc<Kept>>> = Mutex::new(Vec::new());
 
 fn kept() -> std::sync::RwLockReadGuard<'static, Kepts> {
     KEPT.read().unwrap_or_else(|e| e.into_inner())
@@ -379,7 +393,33 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
              (console: plain, row pitch): its readers find texels elsewhere than the console's"
         );
     }
-    let block = Block::make(total).ok_or("no read-back buffer")?;
+    // An exposure value target, followed (`super::exposure`): with the
+    // switch its buffer holds a slot per copy, 512 bytes apart (a placed
+    // footprint's alignment).
+    let expo = (case == Case::ReadMap
+        && super::exposure::tracked()
+        && super::exposure::is_target(d.Format.0, d.Width, d.Height, d.DepthOrArraySize))
+    .then(|| {
+        let ring = super::exposure::mode() != super::exposure::Mode::Off;
+        let stride = total.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+        tracing::info!(
+            resource,
+            format = d.Format.0,
+            width = d.Width,
+            height = d.Height,
+            slots = if ring { super::exposure::RING } else { 1 },
+            "exposure reads: a read-Mapped texture taken as an exposure value target"
+        );
+        super::exposure::Expo::new(ring, stride, total as usize)
+    });
+    let bytes = match &expo {
+        Some(_) if super::exposure::mode() != super::exposure::Mode::Off => {
+            total.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) * super::exposure::RING
+        }
+        _ => total,
+    };
+    let block = Block::make(bytes).ok_or("no read-back buffer")?;
+    let followed = expo.is_some();
     let k = Arc::new(Kept {
         case,
         buffer: block.buffer,
@@ -390,6 +430,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
+        expo,
     });
     let data = k.data;
     {
@@ -407,6 +448,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         if before.is_some() {
             kepts.first.push((k.clone(), copy));
         }
+    }
+    if followed {
+        EXPOS.lock().unwrap_or_else(|e| e.into_inner()).push(k.clone());
     }
     add(MADE_BY + case as usize, 1);
     add(MADE_BYTES_BY + case as usize, total);
@@ -436,6 +480,9 @@ pub(crate) fn forget(resource: usize) {
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
     };
+    if k.expo.is_some() {
+        EXPOS.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| !Arc::ptr_eq(e, &k));
+    }
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
@@ -469,11 +516,22 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
     work
 }
 
-/// Records the copies of `work` ([`written`]) into `list`: each host
-/// texture's subresource 0 into its buffer. The textures are in the copy
-/// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+/// Records the copies of `work` ([`written`]) into `list`, behind
+/// submission `number`: each host texture's subresource 0 into its buffer
+/// (an exposure value target's into its next slot). The textures are in the
+/// copy source state (`super::behind`'s barriers). Each copy's write number
+/// goes into `seqs`, in order (0: not followed).
+pub(super) fn record(
+    list: &ID3D12GraphicsCommandList,
+    work: &[(Arc<Kept>, Arc<HostTexture>)],
+    number: u64,
+    seqs: &mut Vec<u64>,
+) {
     for (k, copy) in work {
+        let mut footprint = k.footprint;
+        let (seq, offset) = k.expo.as_ref().map_or((0, 0), |e| e.recorded(number));
+        footprint.Offset += offset;
+        seqs.push(seq);
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
@@ -481,7 +539,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
             let dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&k.buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&copy.texture),
@@ -515,14 +573,47 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
 }
 
 /// A copy sent in `frame` has run (its submission's lists have): counted,
-/// nothing else to do.
-pub(super) fn ran(k: &Kept, frame: u64) {
+/// and an exposure value target's write `seq` noted as run.
+pub(super) fn ran(k: &Kept, frame: u64, seq: u64) {
+    if let Some(e) = &k.expo {
+        e.ran(seq);
+    }
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     k.ran_sent.store(frame + 1, Relaxed);
     let waited = crate::frame::current().saturating_sub(frame);
     add(RAN, 1);
     add(LATENCY_FRAMES, waited);
     EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
+}
+
+/// Submission `number` was sent to host queue `queue` with its fence's
+/// value `fence` behind it: the exposure value targets' copies recorded
+/// behind it can be waited for (`super::exposure`).
+pub(super) fn signalled(number: u64, queue: usize, fence: u64) {
+    if !super::exposure::tracked() {
+        return;
+    }
+    for k in EXPOS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if let Some(e) = &k.expo {
+            e.signalled(number, queue, fence);
+        }
+    }
+}
+
+/// A read Map of texture `resource` (`super::mapped`): its buffer's
+/// address ([`texture_buffer`]), and the address to answer with: the
+/// buffer's, or for an exposure value target the copy its read gets
+/// (`super::exposure`).
+pub(super) fn read_map(resource: usize) -> Result<(usize, usize), &'static str> {
+    let data = texture_buffer(resource, Case::ReadMap)?;
+    if !super::exposure::tracked() {
+        return Ok((data, data));
+    }
+    let k = kept().by_resource.get(&resource).cloned();
+    match k.as_ref().and_then(|k| k.expo.as_ref().map(|e| (k, e))) {
+        Some((k, e)) => Ok((k.data, e.read(k.data))),
+        None => Ok((data, data)),
+    }
 }
 
 // ----- An item's block -----
@@ -585,7 +676,8 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     add(MADE_BY + Case::Item as usize, 1);
     add(MADE_BYTES_BY + Case::Item as usize, block.size);
     add(ITEMS, 1);
-    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
+    let copy = Arc::as_ptr(&copy) as usize;
+    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows, copy, behind: AtomicU64::new(0) });
     Ok(data)
 }
 
@@ -616,9 +708,117 @@ pub fn item_free(block: usize) -> bool {
     let Some(b) = kept_mut().items.remove(&block) else {
         return false;
     };
+    said_freed(&b);
     add(ITEMS_FREED, 1);
     release(b.block);
     true
+}
+
+/// Whether an item's block follows its texture's writes behind each
+/// submission while the item lives (`LARP_PHOTO_COPY_BEHIND=0`: only the
+/// copy at the title's point in its list, as before).
+fn follow() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = !std::env::var("LARP_PHOTO_COPY_BEHIND").is_ok_and(|v| v.trim() == "0");
+        if !on {
+            tracing::info!("copies back: readback items are copied at the title's point only (LARP_PHOTO_COPY_BEHIND=0)");
+        }
+        on
+    });
+    *ON
+}
+
+/// Of `items` (block address, host copy address), those whose host copy is
+/// one of `wrote`'s, in address order.
+fn items_of(items: impl Iterator<Item = (usize, usize)>, wrote: &[usize]) -> Vec<usize> {
+    let mut found: Vec<usize> = items.filter(|(_, copy)| wrote.contains(copy)).map(|(block, _)| block).collect();
+    found.sort_unstable();
+    found
+}
+
+/// An item's block copied again behind a submission ([`items_written`]).
+pub(super) struct ItemBack {
+    buffer: ID3D12Resource,
+    subresource: u32,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(super) copy: Arc<HostTexture>,
+}
+
+/// The blocks of live items whose texture `runs`' lists wrote: copied
+/// again behind the submission. The console's reader reads the texture in
+/// place two or three frames after its request; the title's copy point
+/// (`item_copy`) can come before the draw of the picture it wants (a phone
+/// photo's target), which left the block with the target's old content.
+pub(super) fn items_written(runs: &[&HostList]) -> Vec<ItemBack> {
+    let kepts = kept();
+    if kepts.items.is_empty() || !follow() {
+        return Vec::new();
+    }
+    let wrote: Vec<(usize, Arc<HostTexture>)> = runs.iter().flat_map(|r| r.wrote()).collect();
+    let ptrs: Vec<usize> = wrote.iter().map(|(_, c)| Arc::as_ptr(c) as usize).collect();
+    items_of(kepts.items.iter().map(|(&at, b)| (at, b.copy)), &ptrs)
+        .into_iter()
+        .filter_map(|at| {
+            let b = kepts.items.get(&at)?;
+            let (_, copy) = wrote.iter().find(|(_, c)| Arc::as_ptr(c) as usize == b.copy)?;
+            b.behind.fetch_add(1, Relaxed);
+            Some(ItemBack { buffer: b.block.buffer.clone(), subresource: b.subresource, footprint: b.footprint, copy: copy.clone() })
+        })
+        .collect()
+}
+
+/// Records the copies of `items` ([`items_written`]) into `list`, the
+/// textures in a copy source layout (`super::behind`'s barriers).
+pub(super) fn record_items(list: &ID3D12GraphicsCommandList, items: &[ItemBack]) {
+    for item in items {
+        // SAFETY: an open list; the block's buffer and the texture are live
+        // (the work holds both, and the submission's last list keeps the
+        // buffer until it has run).
+        unsafe {
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&item.buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: item.footprint },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&item.copy.texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: item.subresource },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        }
+    }
+}
+
+/// The submission's last list keeps the blocks it copies into until it has run.
+pub(super) fn keep_items(last: &HostList, items: &[ItemBack]) {
+    for item in items {
+        last.keep(&item.buffer);
+    }
+}
+
+/// A line for a freed item (the first 8, then each power of two): its
+/// level's size and format, whether the block the title read was all zeros
+/// (a black photo: WARN), the copies behind, HDR and frame generation.
+fn said_freed(b: &ItemBlock) {
+    static FREED: AtomicU64 = AtomicU64::new(0);
+    let n = FREED.fetch_add(1, Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() {
+        return;
+    }
+    // SAFETY: the block is mapped for its life and holds `size` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(b.block.data as *const u8, b.block.size as usize) };
+    let zeros = bytes.iter().all(|&x| x == 0);
+    let f = b.footprint.Footprint;
+    let (format, hdr, fg, behind) =
+        (f.Format.0, crate::hdr::hdr_active(), crate::dlssfg::running().is_some(), b.behind.load(Relaxed));
+    if zeros {
+        tracing::warn!(n, width = f.Width, height = f.Height, format, hdr, fg, behind,
+            "copies back: a readback item (a phone photo) was all zeros when the title freed it: what it read was black");
+    } else {
+        tracing::info!(n, width = f.Width, height = f.Height, format, hdr, fg, behind,
+            "copies back: a readback item (a phone photo) held a picture when the title freed it");
+    }
 }
 
 // ----- The check (diagnostics) -----
@@ -767,4 +967,15 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn items_follow_only_the_textures_written() {
+        let items = [(0x100, 7), (0x200, 8), (0x300, 7)];
+        assert_eq!(super::items_of(items.into_iter(), &[7, 9]), vec![0x100, 0x300]);
+        assert_eq!(super::items_of(items.into_iter(), &[8, 8]), vec![0x200]);
+        assert!(super::items_of(items.into_iter(), &[]).is_empty());
+    }
 }

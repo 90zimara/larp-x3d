@@ -68,6 +68,13 @@ pub(crate) struct Shader {
     pub(crate) cull: bool,
     /// One of the title's final composite programs (`crate::postfx`).
     pub(crate) composite: bool,
+    /// Its part in the bounce light band, by its program's name (`crate::ambient`; `None`
+    /// unless `LARP_AMBIENT_BAND` or `LARP_AMBIENT_BAND_LOG` is set).
+    pub(crate) ambient: Option<crate::ambient::Role>,
+    /// The title's temporal pass, `CS_TAA2_Resolve` (`crate::gametaa`).
+    pub(crate) taa2: bool,
+    /// Its passes are skipped ([`skip_listed`]).
+    skipped: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -111,14 +118,18 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let hash = full.to_hex()[..16].to_owned();
+            crate::nancount::seen(&hash, stage, bytes);
             Arc::new(Shader {
                 stage,
                 composite: crate::postfx::is_composite(stage, &hash),
+                skipped: skip_listed(&hash),
                 hash,
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
+                ambient: crate::ambient::role_of(bytes),
+                taa2: crate::gametaa::is_resolve(bytes),
             })
         })
         .clone()
@@ -393,6 +404,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         quad: OnceLock::new(),
         cull: first.cull,
         composite: first.composite,
+        ambient: None,
+        taa2: false,
+        skipped: false,
     }))
 }
 
@@ -421,12 +435,18 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         None => Vec::new(),
     };
     let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+        crate::shader_cache::host_shader_quad_masked(container)
     } else {
-        crate::shader_cache::host_shader(container)?
-    };
+        crate::shader_cache::host_shader(container)
+    }
+    .inspect_err(|_| {
+        TRANSLATE_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    })?;
     Ok(native_half(host, programs))
 }
+
+/// Translations that failed so far (the heartbeat's shader cache line).
+pub(crate) static TRANSLATE_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
@@ -644,23 +664,39 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+/// `CS_TemporalResolve2_Water`, the water reflections' temporal resolve, skipped
+/// unless `LARP_SKIP_WATER_RESOLVE=0`: its translation drew bright blue streaks
+/// along the shore lines; without it the water shows its reflections without
+/// them (NoneNameDev/SomeRandomGame 82d9a95).
+const WATER_RESOLVE: &str = "9a33a94e28209a2f";
+
+/// Whether the shader `hash` is one whose passes are skipped
+/// (`LARP_SKIP_PIPELINES`, `LARP_SKIP_WATER_RESOLVE`); asked once a shader.
+fn skip_listed(hash: &str) -> bool {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let mut hashes = parse_skip_hashes(&value);
+        // Off by default since the 1.3 playtest (water reports); `=1` skips the resolve again.
+        if std::env::var("LARP_SKIP_WATER_RESOLVE").is_ok_and(|v| v.trim() == "1") {
+            hashes.push(WATER_RESOLVE.to_owned());
+        }
+        tracing::info!(
+            hashes = hashes.join(","),
+            "pipelines: these shaders' passes are skipped (LARP_SKIP_PIPELINES, LARP_SKIP_WATER_RESOLVE)"
+        );
+        hashes
     });
-    if hashes.is_empty() {
-        return None;
-    }
+    hashes.iter().any(|h| h == hash)
+}
+
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    let skipped = shaders.iter().find(|shader| shader.skipped)?;
     // (`LARP_CULL_FIRST`) The culling chain is never skipped: draws would read another frame's counts.
     if crate::cullfirst::on() && shaders.iter().any(|shader| shader.cull) {
         return None;
     }
-    shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    Some(skipped.hash.as_str())
 }
 
 /// When the host refused the title's pipeline `this` for good (no host pipeline will be made):
@@ -939,11 +975,15 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
-pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+mod chunks;
+#[cfg(test)]
+mod keydump;
+pub(crate) use blobs::{WindowsIdentity, say_compiler_guard, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
 pub(crate) use make::created_total;
+pub(crate) use chunks::release_note;
 pub mod precompile;
 pub(crate) mod samplers;
 
@@ -973,8 +1013,33 @@ pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
     blobs::dir()
 }
 
+/// Whether the running exe is the one the built-in Atlas tables were made for
+/// (known once the chunks are installed; `crate::texatlas`).
+pub(crate) fn atlas_title_fits() -> bool {
+    chunks::atlas_title_fits()
+}
+
+/// The two texts of a blob `build.rs` packed as it packs the Atlas tables (`crate::texatlas`).
+pub(crate) fn atlas_unpack(blob: &[u8]) -> Option<(String, String)> {
+    chunks::atlas_unpack(blob)
+}
+
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
+}
+
+/// `LARP_CHUNKS` (on unless `0`): pipelines made ahead by where the player
+/// stands (`chunks`); `title` the BLAKE3 of the exe (hex), `at` the offsets in
+/// the image mapped at `base` of its player globals (ped, position in the ped,
+/// vehicle, camera), if known.
+pub fn chunks_install(base: usize, title: &str, at: Option<(usize, usize, usize, usize)>) {
+    chunks::install(base, title, at);
+}
+
+/// The player's position and whether in a vehicle (`crate::place`, given by
+/// the chunks' thread while the Atlas mid-layer wants it).
+pub(crate) fn player_position() -> Option<([f32; 3], bool)> {
+    crate::place::player()
 }
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):

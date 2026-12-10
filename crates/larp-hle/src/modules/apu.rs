@@ -140,6 +140,15 @@ pub struct Connection {
     process: u32,
     chunk: usize,
     state: Mutex<State>,
+    /// `LARP_APU_WORKERS=1`: the commands run on threads of ours ([`workers`]); `state` is then unused.
+    pool: Option<workers::Pool>,
+}
+
+mod workers;
+
+/// The decoder workers' line for the audio minute line (`LARP_APU_WORKERS`).
+pub(crate) fn workers_line() -> Option<String> {
+    workers::take_line()
 }
 
 struct State {
@@ -168,6 +177,16 @@ pub extern "system" fn XApuConnect(
     input: *const ConnectInput,
     output: *mut ConnectOutput,
     handle: *mut *mut Connection,
+) -> HRESULT {
+    connect(input, output, handle, workers::on())
+}
+
+/// [`XApuConnect`], with the commands run on threads of ours if `workers` (`LARP_APU_WORKERS`).
+fn connect(
+    input: *const ConnectInput,
+    output: *mut ConnectOutput,
+    handle: *mut *mut Connection,
+    workers: bool,
 ) -> HRESULT {
     if input.is_null() || output.is_null() || handle.is_null() {
         return E_INVALIDARG;
@@ -236,14 +255,19 @@ pub extern "system" fn XApuConnect(
             scratch: Vec::new(),
             spare: Vec::new(),
         }),
+        pool: workers.then(|| workers::Pool::new(streams, input.commands_per_stream as usize)),
     });
+    let raw = Box::into_raw(connection);
+    if workers {
+        workers::Pool::start(raw);
+    }
     // SAFETY: checked non-null.
     unsafe {
         output.write(ConnectOutput {
             memory: memory.cast(),
             result_event: event,
         });
-        handle.write(Box::into_raw(connection));
+        handle.write(raw);
     }
     S_OK
 }
@@ -251,6 +275,11 @@ pub extern "system" fn XApuConnect(
 pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     if handle.is_null() {
         return E_INVALIDARG;
+    }
+    // (`LARP_APU_WORKERS`) Its workers end first.
+    // SAFETY: a connection from `XApuConnect`.
+    if let Some(pool) = &unsafe { &*handle }.pool {
+        pool.stop();
     }
     // SAFETY: made by `XApuConnect`; disconnected once.
     let connection = unsafe { Box::from_raw(handle) };
@@ -273,6 +302,9 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
+    if let Some(pool) = &connection.pool {
+        return pool.enqueue(connection.per_stream, command, id, total);
+    }
     let mut state = lock(connection);
     let stream = id.stream as usize;
     if stream >= state.streams.len() {
@@ -339,6 +371,7 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         NOTIFY => {}
         PROCESS => {
+            super::audio::title_audio_work();
             let at = std::time::Instant::now();
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
@@ -686,7 +719,11 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
         return E_INVALIDARG;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let mut state = lock(unsafe { &*handle });
+    let connection = unsafe { &*handle };
+    if let Some(pool) = &connection.pool {
+        return pool.dequeue(connection, out);
+    }
+    let mut state = lock(connection);
     let Some(result) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
@@ -703,7 +740,11 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         return 0;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let state = lock(unsafe { &*handle });
+    let connection = unsafe { &*handle };
+    if let Some(pool) = &connection.pool {
+        return pool.result_count(total);
+    }
+    let state = lock(connection);
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };
@@ -730,7 +771,7 @@ mod tests {
     use super::*;
     use opus_pure::{Application, OpusEncoder};
 
-    fn id(kind: u32, stream: u32) -> CommandId {
+    pub(super) fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {
             kind,
             stream,
@@ -778,6 +819,15 @@ mod tests {
         (handle, output.memory.cast())
     }
 
+    /// [`connect`], with the commands on workers or not whatever `LARP_APU_WORKERS` says.
+    pub(super) fn connect_workers(process: u32, chunk: u32, options: u32, workers: bool) -> (*mut Connection, *mut u8) {
+        let input = ConnectInput { process, streams: 2, commands_per_stream: 4, memory: 0x4_0000, frames_per_output: chunk, options };
+        let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(super::connect(&input, &mut output, &mut handle, workers), S_OK);
+        (handle, output.memory.cast())
+    }
+
     fn run(handle: *mut Connection, command: *const CommandId) -> ApuResult {
         assert_eq!(XApuEnqueueCommand(handle, command, std::ptr::null_mut()), S_OK);
         let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
@@ -786,7 +836,7 @@ mod tests {
         unsafe { result.assume_init() }
     }
 
-    fn activate(stream: u32, channels: u32, pitch: f32) -> Activate {
+    pub(super) fn activate(stream: u32, channels: u32, pitch: f32) -> Activate {
         Activate {
             id: id(ACTIVATE, stream),
             channels,

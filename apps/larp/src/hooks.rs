@@ -103,7 +103,25 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+/// Detours the title's spatial audio endpoint initializer
+/// (`larp_game::hooks::SpatialAudioInit`) to say which COM call failed on
+/// the default endpoint and fall back to stereo or another working render
+/// endpoint (a virtual audio router as the default device left the title
+/// silent). Call before the title runs.
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
+    // thread runs yet; the detour checks the prologue bytes.
+    match unsafe { larp_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::debug!("hook: spatial audio initializer at title+{:#x} (endpoint fallback)", spec.init.rva),
+        Err(e) => tracing::warn!("hook: spatial audio initializer at title+{:#x} not hooked: {e}", spec.init.rva),
+    }
+}
+
+pub(crate) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -163,7 +181,7 @@ fn settings_copy_bytes() -> anyhow::Result<[u8; SETTINGS_COPY_LEN]> {
 pub unsafe fn ultrawide_output(hash: &str, base: usize, output: (u32, u32), scale_to: f32) -> anyhow::Result<()> {
     anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
     let mode = base + 0x0615_c100;
-    let scale = base + 0x028f_1e7e;
+    let scale = base + crate::temporal_scale::TEMPORAL_SCALE;
     // SAFETY: the caller holds the mapped retail image, identified above.
     unsafe {
         let stock_mode = (mode as *const [u8; 16]).read_unaligned();
@@ -731,7 +749,6 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
                  streamed chunk is final (streamed chunks)",
                 f.rva
             );
-            return;
         }
     }
 }
@@ -1173,6 +1190,117 @@ thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// With [`global_table_striped`]: a bit per stripe lock this thread holds.
+    static GLOBAL_TABLE_HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `LARP_GLOBAL_TABLE_LOCKS=64` (off by default; GIMZZY's guide fixes): a lock
+/// per stripe of blocks (`block % 64`) in place of the one lock, so a first
+/// bind of one block no longer waits behind another block's. Off: the one lock.
+fn global_table_striped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_GLOBAL_TABLE_LOCKS").is_ok_and(|v| v.trim() == "64");
+        if on {
+            tracing::info!("LARP_GLOBAL_TABLE_LOCKS=64: global tables' first binds under 64 locks by block");
+        }
+        on
+    })
+}
+const GLOBAL_TABLE_STRIPES: usize = 64;
+static GLOBAL_TABLE_STRIPE: [std::sync::Mutex<()>; GLOBAL_TABLE_STRIPES] =
+    [const { std::sync::Mutex::new(()) }; GLOBAL_TABLE_STRIPES];
+/// Nested binds that found their stripe held by another thread past the
+/// wait and bound without it (said once, counted).
+static GLOBAL_TABLE_UNLOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How a striped bind takes stripe `slot` with the stripes `held` held.
+#[derive(Debug, PartialEq, Eq)]
+enum StripeTake {
+    /// Already held by this thread (a nested bind in the same stripe).
+    Have,
+    /// Wait for it: nothing held, or the stripe is above every held one
+    /// (stripes taken in rising order cannot wait in a circle).
+    Wait,
+    /// Below a held stripe: waiting could close a circle; tried for a while.
+    Try,
+}
+
+fn stripe_take(held: u64, slot: usize) -> StripeTake {
+    let bit = 1u64 << slot;
+    if held & bit != 0 {
+        StripeTake::Have
+    } else if held == 0 || bit > held {
+        StripeTake::Wait
+    } else {
+        StripeTake::Try
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stripes_wait_only_in_rising_order() {
+    assert_eq!(stripe_take(0, 5), StripeTake::Wait);
+    assert_eq!(stripe_take(1 << 5, 5), StripeTake::Have);
+    assert_eq!(stripe_take(1 << 5, 6), StripeTake::Wait);
+    assert_eq!(stripe_take(1 << 5 | 1 << 9, 63), StripeTake::Wait);
+    assert_eq!(stripe_take(1 << 5, 4), StripeTake::Try);
+    assert_eq!(stripe_take(1 << 5 | 1 << 2, 3), StripeTake::Try);
+}
+
+/// The title's byte for `index`'s block says its table is written this frame.
+fn global_table_written(index: usize) -> bool {
+    index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+}
+
+/// [`global_table_bound`] with [`global_table_striped`] on.
+fn global_table_bound_striped(original: extern "system" fn(u64, u64) -> u64, context: u64, block: u64) -> u64 {
+    let index = block as u32 as usize;
+    let slot = index % GLOBAL_TABLE_STRIPES;
+    let held = GLOBAL_TABLE_HELD.get();
+    let lock = &GLOBAL_TABLE_STRIPE[slot];
+    let guard = match stripe_take(held, slot) {
+        StripeTake::Have => return original(context, block),
+        StripeTake::Wait => Some(match lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                lock.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }),
+        StripeTake::Try => {
+            let mut guard = None;
+            for attempt in 0..4000 {
+                if global_table_written(index) {
+                    return original(context, block);
+                }
+                match lock.try_lock() {
+                    Ok(g) => guard = Some(g),
+                    Err(std::sync::TryLockError::Poisoned(e)) => guard = Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) if attempt < 64 => std::hint::spin_loop(),
+                    Err(std::sync::TryLockError::WouldBlock) => std::thread::yield_now(),
+                }
+                if guard.is_some() {
+                    break;
+                }
+            }
+            // shortcut: a nested bind still short of its stripe binds without it (the one lock never
+            // needs this; LARP_GLOBAL_TABLE_LOCKS off is the correct fallback).
+            if guard.is_none() && GLOBAL_TABLE_UNLOCKED.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!("LARP_GLOBAL_TABLE_LOCKS: a nested bind could not take its block's lock; bound without it (said once)");
+            }
+            guard
+        }
+    };
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    GLOBAL_TABLE_HELD.set(held | 1u64 << slot);
+    let result = original(context, block);
+    GLOBAL_TABLE_HELD.set(held);
+    drop(guard);
+    result
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
@@ -1196,11 +1324,11 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if global_table_written(index) || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
+    }
+    if global_table_striped() {
+        return global_table_bound_striped(original, context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
@@ -1733,11 +1861,13 @@ static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_reset_cb_output_render_size()`: what the settings ask
-/// of the upscaler is taken (`larp_gpu::dlss` `resetting`), then the function
-/// itself, which asks the upscaler's pick and render size, as does every
-/// callback of the reset after it.
+/// of the upscaler is taken (`larp_gpu::dlss` `resetting`) and, with the
+/// title's own upscaler, its scene scale written (`crate::temporal_scale`),
+/// then the function itself, which asks the upscaler's pick and render size,
+/// as does every callback of the reset after it.
 extern "system" fn reset_sizes() {
     larp_hle::dlss::resetting();
+    crate::temporal_scale::apply();
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
@@ -2164,24 +2294,34 @@ pub fn settings(blake3_hex: &str, base: usize) {
 static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// At the entry of the title's camera selector, on its camera thread: the
 /// view mode is held at first person or given back
-/// (`larp_hle::firstperson`).
-extern "C" fn first_person_selecting() {
+/// (`larp_hle::firstperson`). `caller` is the selector's return address
+/// (`LARP_FIRST_PERSON_LOG=1` logs it).
+extern "C" fn first_person_selecting(caller: usize) {
     // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
     // as the title calls it.
     let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
     if state != 0 {
-        // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { larp_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
+        let mode_at = FIRST_PERSON_MODE_AT.load(Ordering::Acquire);
+        let mode = (state + mode_at) as *mut u32;
+        let caller_rva = caller.wrapping_sub(FIRST_PERSON_BASE.load(Ordering::Acquire));
+        // SAFETY: the live object whose view mode the title's own test reads; its fields around the
+        // mode are the view mode manager's (`graphics_menu.rs` reads up to +0xe7).
+        unsafe {
+            larp_hle::firstperson::look(mode, mode_at, "the camera selector", caller_rva);
+            larp_hle::firstperson::selecting(mode);
+        }
     }
 }
 
 /// In place of the camera selector, whose arguments are not known: the
 /// flags and every register a caller may pass something in are kept over
 /// [`first_person_selecting`] (called with its shadow space, the stack on
-/// 16 bytes), then the selector as it was runs with them.
+/// 16 bytes, and the selector's return address, at `rsp + 0xc8` after the
+/// pushes, in `rcx`), then the selector as it was runs with them.
 #[unsafe(naked)]
 extern "C" fn first_person_select() {
     core::arch::naked_asm!(
@@ -2200,6 +2340,7 @@ extern "C" fn first_person_select() {
         "movups [rsp + 0x50], xmm3",
         "movups [rsp + 0x60], xmm4",
         "movups [rsp + 0x70], xmm5",
+        "mov rcx, [rsp + 0xc8]",
         "call {selecting}",
         "movups xmm0, [rsp + 0x20]",
         "movups xmm1, [rsp + 0x30]",
@@ -2222,6 +2363,59 @@ extern "C" fn first_person_select() {
     )
 }
 
+/// Holds the title's world LOD scale at the value the layer's `lod_scale` option asked for, in
+/// the image at `base`, if it is a build we have them for (`larp_game::hooks::LodScale`). The
+/// title's LOD start-up stores 1.0 into it (+0x1df504d) and a subsystem init stores 0.0
+/// (+0x5c7c855), and its per-frame consumer divides by it, so either would leave the setting
+/// ignored for the rest of the session. The check runs inside the settings manager update's
+/// condition, which the title asks every frame in the world; when that is not hooked, a thread
+/// every half second instead. `LARP_LOD_HOLD=0` leaves the title's value. Call before the title
+/// runs, after `settings`. larpcity/larp #1937 (deebsy).
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
+        return;
+    };
+    if std::env::var_os("LARP_LOD_HOLD").is_some_and(|v| v == "0") {
+        tracing::info!("settings: object detail distance not held (LARP_LOD_HOLD=0): {WITHOUT}");
+        return;
+    }
+    larp_hle::settings::lod_scale_at(base + r.scale);
+    if larp_hle::settings::live() {
+        return;
+    }
+    tracing::info!("settings: the update's condition is not watched: object detail distance held by a thread");
+    let started = std::thread::Builder::new().name("larp-lod".to_owned()).spawn(|| loop {
+        larp_hle::settings::lod_scale_once();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        tracing::warn!("settings: object detail distance is not held, its thread did not start: {error}");
+    }
+}
+
+/// Takes out the title's limit on the camera's turn between two frames, which made the
+/// motion vectors of fast turns far too short (`larp_game::hooks::Hooks::turn_limit`;
+/// `LARP_TURN_LIMIT=1` leaves it). larpcity/larp PR #3362 (moistman7), from SAS CNF LARP
+/// LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03). Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "1") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
+    }
+}
+
 /// Detours the title's camera selector in the image at `base`, if it is a
 /// build we have it for: the `first_person` option (the settings file, the
 /// menu's row, F7) then switches the title's first-person view. Call
@@ -2231,6 +2425,7 @@ pub fn first_person(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
         return;
     };
+    FIRST_PERSON_BASE.store(base, Ordering::Release);
     FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
     FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
     let f = &p.select;
@@ -2628,5 +2823,149 @@ pub fn speech(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
         }
+    }
+}
+
+/// `sr_init_reset`, `sr_frame_update`, and `sr_destroy` as they were.
+static SR_INIT_RESET: AtomicUsize = AtomicUsize::new(0);
+static SR_FRAME_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static SR_DESTROY: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `sr_init_reset(arg)` (Ultra RT 2.0): the Ultra row's guard, decoupled Q3 probes,
+/// and GI High+ before the title reads its RT quality table, the clarity mode and full-res direct
+/// SR switch again after it wrote its own values.
+extern "system" fn sr_init_reset_hook(arg: usize) {
+    larp_hle::rt_clarity::before_sr_reset();
+    // SAFETY: stored before the detour is enabled; the original's signature.
+    let original: extern "system" fn(usize) = unsafe { std::mem::transmute(SR_INIT_RESET.load(Ordering::Acquire)) };
+    original(arg);
+    larp_hle::rt_clarity::after_sr_reset();
+}
+
+/// A pre-hook in place of a title function whose arguments and result are not known (PR #282's
+/// `sr_frame_update` and `sr_destroy`): the flags and every register a caller may pass something
+/// in (rcx, rdx, r8, r9 and xmm0-xmm3, with rax, r10, r11 and xmm4-xmm5) are kept over `$pre`
+/// (called with its shadow space, the stack on 16 bytes), then the function as it was runs with
+/// them and returns straight to its caller (its result in rax or xmm0 untouched). The PR's
+/// `fn(usize, usize, usize, usize) -> usize` forwarders would have dropped float arguments and a
+/// float result.
+macro_rules! pre_hook {
+    ($name:ident, $pre:path, $original:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "push rax",
+                "push rcx",
+                "push rdx",
+                "push r8",
+                "push r9",
+                "push r10",
+                "push r11",
+                "sub rsp, 0x88",
+                "movups [rsp + 0x20], xmm0",
+                "movups [rsp + 0x30], xmm1",
+                "movups [rsp + 0x40], xmm2",
+                "movups [rsp + 0x50], xmm3",
+                "movups [rsp + 0x60], xmm4",
+                "movups [rsp + 0x70], xmm5",
+                "call {pre}",
+                "movups xmm0, [rsp + 0x20]",
+                "movups xmm1, [rsp + 0x30]",
+                "movups xmm2, [rsp + 0x40]",
+                "movups xmm3, [rsp + 0x50]",
+                "movups xmm4, [rsp + 0x60]",
+                "movups xmm5, [rsp + 0x70]",
+                "add rsp, 0x88",
+                "pop r11",
+                "pop r10",
+                "pop r9",
+                "pop r8",
+                "pop rdx",
+                "pop rcx",
+                "pop rax",
+                "popfq",
+                "jmp qword ptr [rip + {original}]",
+                pre = sym $pre,
+                original = sym $original,
+            )
+        }
+    };
+}
+
+/// At the entry of `sr_frame_update` (PR #282), once a frame on the render thread: the clarity
+/// values and the Q3 upscale switch put back where the title's timecycle tick put its own back
+/// (`larp_hle::rt_clarity::on_sr_frame_update`; skipped for a frame while larp's own writer runs).
+extern "C" fn sr_frame_updating() {
+    larp_hle::rt_clarity::on_sr_frame_update();
+}
+
+/// At the entry of `sr_destroy` (PR #282): the Ultra row's aliased tile pointers cleared before
+/// the title frees both arrays (`larp_hle::rt_clarity::before_sr_destroy`).
+extern "C" fn sr_destroying() {
+    larp_hle::rt_clarity::before_sr_destroy();
+}
+
+pre_hook!(sr_frame_update_hook, sr_frame_updating, SR_FRAME_UPDATE);
+pre_hook!(sr_destroy_hook, sr_destroying, SR_DESTROY);
+
+/// Ultra RT 2.0 ray-tracing tuning (sov87): detours `sr_init_reset`, `sr_frame_update`, and (when
+/// the Q3 guard is asked) `sr_destroy` in the image at `base` only when a part of it is asked at
+/// the start (`rt_clarity`, `gi_high_plus`, `LARP_RT_Q3_NAN_GUARD=1`, `LARP_GI_ULTRA_PROBES`);
+/// else nothing is placed. Call before the title runs, after the settings are loaded.
+pub fn rt_clarity(blake3_hex: &str, base: usize) {
+    larp_hle::rt_clarity::read_env();
+    if !larp_hle::rt_clarity::asked() {
+        tracing::debug!("rt tuning: nothing asked (rt_clarity, gi_high_plus, LARP_RT_Q3_NAN_GUARD, LARP_GI_ULTRA_PROBES); no hooks placed");
+        return;
+    }
+    let Some(table) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_clarity.as_ref()) else {
+        tracing::warn!("rt tuning: no table for this build; rt_clarity, gi_high_plus and the Q3 guard do nothing");
+        return;
+    };
+    let f = &table.sr_init_reset;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code
+    // runs yet; `detour` checks the entry's bytes first.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, sr_init_reset_hook as *const () as usize, &SR_INIT_RESET) } {
+        Ok(()) => {
+            // SAFETY: the image `table` is for.
+            unsafe { larp_hle::rt_clarity::hooked(base, table) };
+            let fu = &table.sr_frame_update;
+            // SAFETY: as above; `detour` checks the entry's bytes and that they are whole
+            // instructions, and the thunk keeps every argument register.
+            match unsafe {
+                larp_loader::detour(base + fu.rva, fu.entry, fu.rip_relative, sr_frame_update_hook as *const () as usize, &SR_FRAME_UPDATE)
+            } {
+                Ok(()) => tracing::debug!("rt tuning: sr_frame_update at title+{:#x} hooked", fu.rva),
+                Err(e) => tracing::warn!(
+                    "rt tuning: sr_frame_update at title+{:#x} not placed: {e}; timecycle ticks may revert SR tuning",
+                    fu.rva
+                ),
+            }
+            if larp_hle::rt_clarity::q3_guard_asked() {
+                let fd = &table.sr_destroy;
+                // SAFETY: as above.
+                match unsafe {
+                    larp_loader::detour(base + fd.rva, fd.entry, fd.rip_relative, sr_destroy_hook as *const () as usize, &SR_DESTROY)
+                } {
+                    Ok(()) => tracing::debug!("rt tuning: sr_destroy at title+{:#x} hooked (Q3 double-free guard)", fd.rva),
+                    Err(e) => {
+                        larp_hle::rt_clarity::disable_q3_guard();
+                        tracing::warn!(
+                            "rt tuning: sr_destroy at title+{:#x} not placed: {e}; Q3 guard disabled to avoid double-free",
+                            fd.rva
+                        );
+                    }
+                }
+            }
+            tracing::info!(
+                clarity = larp_hle::rt_clarity::mode().label(),
+                q3_guard = larp_hle::rt_clarity::q3_guard_asked(),
+                q3_probes = larp_hle::rt_clarity::q3_probes().label(),
+                "rt tuning: sr_init_reset at title+{:#x} hooked (Ultra RT 2.0; each value checked at the first reflection reset)",
+                f.rva
+            );
+        }
+        Err(e) => tracing::warn!("rt tuning: sr_init_reset at title+{:#x} not placed: {e}; nothing of Ultra RT 2.0 is applied", f.rva),
     }
 }

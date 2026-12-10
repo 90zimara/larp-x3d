@@ -33,9 +33,10 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
+# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`); zlib-rs packs the Atlas tables.
 [build-dependencies]
 cc = "1"
+zlib-rs.workspace = true
 
 [dev-dependencies]
 larp-shader = { workspace = true, features = ["host"] }

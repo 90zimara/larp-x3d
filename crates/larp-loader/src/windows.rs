@@ -186,10 +186,65 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
         return Ok(());
     }
+    if per_writer_staging() {
+        return write_staged_per_writer(path, bytes);
+    }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
     Ok(())
+}
+
+/// `LARP_STAGE_PER_WRITER=1` (off by default; read once): a prepared image
+/// is staged in a file of this process and call (`.<name>.<pid>.<n>.tmp`),
+/// not the shared `<name>.tmp`, so two starts preparing the same title at
+/// once (a second click, a precompile beside the game) cannot cut each
+/// other's bytes short or rename a file the other already published; a
+/// staging file whose rename fails is removed (a process killed between the
+/// write and the rename leaves its own, which nothing sweeps). From the
+/// earlier DILIH runtime (7a4f0018b).
+fn per_writer_staging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_STAGE_PER_WRITER").is_some_and(|v| v == "1"))
+}
+
+fn write_staged_per_writer(path: &Path, bytes: &[u8]) -> Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("image");
+    let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging = path.with_file_name(format!(".{name}.{}.{sequence}.tmp", std::process::id()));
+    std::fs::write(&staging, bytes).with_context(|| format!("writing {}", staging.display()))?;
+    if let Err(error) = std::fs::rename(&staging, path) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error).with_context(|| format!("renaming to {}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod staging_tests {
+    /// Two writers staging the same destination at once both succeed, and
+    /// neither leaves a staging file behind.
+    #[test]
+    fn concurrent_writers_do_not_share_a_staging_file() {
+        let dir = std::env::temp_dir().join(format!("larp-stage-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("image.bin");
+        let bytes = b"a prepared image".to_vec();
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, bytes) = (path.clone(), bytes.clone());
+                std::thread::spawn(move || super::write_staged_per_writer(&path, &bytes))
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.path() != path).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(left.is_empty(), "{left:?}");
+    }
 }
 
 impl LoadedImage {

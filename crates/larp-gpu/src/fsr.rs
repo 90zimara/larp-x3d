@@ -107,9 +107,19 @@ const AUTO_EXPOSURE: u32 = 1 << 5;
 /// `LARP_FSR_AUTO_EXPOSURE=0`: the upscaler made without the title's auto
 /// exposure (FSR 4's dark, half-bright shadows on RDNA 3 and 4; lobomfz's xmem fork
 /// PR #442, homie amd-test e576f3f25). Off unless asked.
+/// Since 1.3 also off unless `LARP_UPSCALER_AUTO_EXPOSURE=1` or settings.ini's
+/// `upscaler_auto_exposure = on` (`crate::dlss::upscaler_auto_exposure`), or
+/// `LARP_FSR_AUTO_EXPOSURE=1`, asks for it (night exposure hunting).
 fn without_auto_exposure() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| std::env::var("LARP_FSR_AUTO_EXPOSURE").is_ok_and(|v| v.trim() == "0"))
+    *OFF.get_or_init(|| {
+        let fsr = std::env::var("LARP_FSR_AUTO_EXPOSURE").ok();
+        match fsr.as_deref().map(str::trim) {
+            Some("0") => true,
+            Some("1") => false,
+            _ => !crate::dlss::upscaler_auto_exposure(),
+        }
+    })
 }
 
 /// `LARP_FSR_PRE_EXPOSURE=<number above 0>`: the pre-exposure each dispatch
@@ -360,7 +370,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
@@ -392,10 +402,14 @@ fn once_failed(what: &str, result: u32) {
 /// host list and host resources in place of the title's (each described as
 /// the host texture is, the runtime's views being made of it), and the
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
+/// `reset`: the title's reset, or larp's forced one (`LARP_UPSCALER_RESET_MS`, see `crate::dlss`).
+pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This, reset: bool) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
-    let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    let mut title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    if reset {
+        title.reset = 1;
+    }
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
@@ -404,6 +418,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
+        // (the upscaler's work in the title's list: Loom's buffer first, its chain ends)
+        crate::barriers::loom_work(list);
         ran = true;
         // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
         crate::cardzones::own(list, "layer: upscaler (FSR)");

@@ -92,6 +92,14 @@ pub(crate) enum Place {
     SmallScatter,
     /// `small_and_heap_send`: retiring, the readback objects' list.
     SmallRest,
+    /// `small_and_heap_send`: taking the owned sends (`crate::shadow::owned_sends`, its lock).
+    TakeOwned,
+    /// `small_and_heap_send`: taking the fed heap's copies (`crate::heapfeed::take_for_send`, its lock).
+    TakeHeap,
+    /// `mips_send`: the kept store's look (`crate::mips::submission`, the handles' lock) and the ops' taking.
+    MipsTrim,
+    /// `mips_send`: the slots showing the handles made again.
+    MipsRemake,
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -114,7 +122,7 @@ thread_local! {
 }
 
 /// How many [`Place`]s there are.
-const PLACES: usize = Place::SmallRest as usize + 1;
+const PLACES: usize = Place::MipsRemake as usize + 1;
 
 /// Since the last [`times_line`]: microseconds in each place or stage,
 /// threads added up, the time in a place inside another going to the inner.
@@ -226,6 +234,10 @@ const ALL: [Place; PLACES] = [
     Place::SmallPaint,
     Place::SmallScatter,
     Place::SmallRest,
+    Place::TakeOwned,
+    Place::TakeHeap,
+    Place::MipsTrim,
+    Place::MipsRemake,
 ];
 
 fn of(place: Place) -> Zone {
@@ -270,6 +282,10 @@ fn of(place: Place) -> Zone {
         Place::SmallPaint => at!("small_and_heap_send: paint"),
         Place::SmallScatter => at!("small_and_heap_send: scatter"),
         Place::SmallRest => at!("small_and_heap_send: rest"),
+        Place::TakeOwned => at!("small_and_heap_send: take owned sends"),
+        Place::TakeHeap => at!("small_and_heap_send: take heap copies"),
+        Place::MipsTrim => at!("mips_send: trim and take"),
+        Place::MipsRemake => at!("mips_send: slots made again"),
     })
 }
 
@@ -313,6 +329,7 @@ pub(crate) fn submission() -> Opened {
 }
 
 impl Drop for Opened {
+    #[allow(clippy::drop_non_drop)] // zones need drop with feature `tracy`; the drops end them in order
     fn drop(&mut self) {
         if let Some(was) = self.was {
             mark(was);
@@ -330,10 +347,14 @@ impl Drop for Opened {
 }
 
 /// The next stage of a submission (or the next part of a place).
+#[allow(clippy::drop_non_drop)] // zones need drop with feature `tracy`; the drops end them in order
 pub(crate) fn to(place: Place) {
     if timed() {
         mark(Some(place));
     }
+    // Diagnostics: the memory-map calls' phases split at the same stages.
+    #[cfg(feature = "diagnostics")]
+    crate::vmcalls::stage(place);
     if !larp_tracy::ON {
         return;
     }

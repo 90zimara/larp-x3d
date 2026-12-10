@@ -115,7 +115,7 @@ pub fn toggle() {
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
+    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1).is_multiple_of(2) {
         super::hide_corner();
     }
 }
@@ -249,12 +249,12 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if toggles().is_multiple_of(2) {
             return;
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        if t.is_multiple_of(2) {
             return;
         }
         let now = Instant::now();

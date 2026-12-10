@@ -42,6 +42,16 @@
 //! where left in the working set the system trims the layer's and the
 //! title's own pages beside them and reads them back from the page file.
 //!
+//! `LARP_DRIVER_CACHE_QUIET` (on by default since 1.3 RC4, `=0` turns it off; the Atlas package's C07,
+//! CREDITS.md): a view found new is taken out only at a quiet time
+//! ([`quiet_now`]): at the menu once the warm-up has let the title go
+//! (`crate::pipeline::holding_input` was on and is off, the world not entered
+//! yet), or from [`QUIET_AFTER_WORLD`] after the world was entered; never
+//! during the warm-up or the world's first minutes, where the driver reads its
+//! blobs back while the trim holds the working set's lock (the package's
+//! runs: 344 first uses late with the trim 9 s into the world entry, none with
+//! it at the menu). The re-trim under memory pressure is not held.
+//!
 //! The thread also writes the `memory, last minute` line (`crate::memline`).
 
 use std::time::Duration;
@@ -54,6 +64,49 @@ const LOOKS: u32 = 5;
 // made the driver page its cache back in, hanging the game for seconds.
 const DEFAULT_LOW_MB: u64 = 0;
 const PIECE: usize = 64 << 20;
+
+/// [`quiet_now`]: time after the world was first seen.
+const QUIET_AFTER_WORLD: Duration = Duration::from_secs(120);
+
+/// `LARP_DRIVER_CACHE_QUIET` (on unless `=0`): views taken out at quiet times only ([`quiet_now`]).
+fn quiet_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch_on("LARP_DRIVER_CACHE_QUIET");
+        if on {
+            tracing::info!(
+                "driver shader cache: views taken out at quiet times only, at the menu after the warm-up or 120 s into the world (LARP_DRIVER_CACHE_QUIET on by default (=0 turns it off))"
+            );
+        }
+        on
+    })
+}
+
+/// Whether now is a quiet time for a trim: `held` the warm-up held the title
+/// at some point and `holding` it holds it now, `world` the time since the
+/// world was first seen (none: not yet).
+fn quiet(held: bool, holding: bool, world: Option<Duration>) -> bool {
+    if holding {
+        return false;
+    }
+    match world {
+        Some(t) => t >= QUIET_AFTER_WORLD,
+        None => held,
+    }
+}
+
+/// [`quiet`] now (the world's first sight noted here: polled every second
+/// while a trim waits, so up to a second late).
+fn quiet_now() -> bool {
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static WORLD_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let holding = crate::pipeline::holding_input();
+    if holding {
+        HELD.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let world = crate::capture::in_world().then(|| WORLD_AT.get_or_init(std::time::Instant::now).elapsed());
+    quiet(HELD.load(std::sync::atomic::Ordering::Relaxed), holding, world)
+}
 
 /// Seconds between looks, 0 for none.
 fn every() -> u64 {
@@ -120,6 +173,15 @@ fn run(every: u64) {
             (found, true)
         } else {
             (views, false)
+        };
+        // (`LARP_DRIVER_CACHE_QUIET=1`: held until a quiet time, then looked for again)
+        let views = if !again && !views.is_empty() && quiet_on() && !quiet_now() {
+            while !quiet_now() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            fresh(find(), &done)
+        } else {
+            views
         };
         if !views.is_empty() {
             let before = working_set();
@@ -257,6 +319,19 @@ fn working_set() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn views_wait_for_a_quiet_time() {
+        // During the warm-up: never.
+        assert!(!quiet(true, true, None));
+        assert!(!quiet(true, true, Some(Duration::from_secs(600))));
+        // At the menu after the warm-up: yes; no warm-up seen: wait for the world.
+        assert!(quiet(true, false, None));
+        assert!(!quiet(false, false, None));
+        // The world's first two minutes: no; after: yes.
+        assert!(!quiet(true, false, Some(Duration::from_secs(9))));
+        assert!(quiet(false, false, Some(QUIET_AFTER_WORLD)));
+    }
 
     #[test]
     fn a_view_is_taken_out_once() {

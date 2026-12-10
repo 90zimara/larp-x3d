@@ -3,8 +3,19 @@
 # A line: action = inputs | how. Inputs are comma-separated: a key (A-Z, 0-9, Space, Shift,
 # Ctrl, Alt, Tab, Enter, Esc, Backspace, Up/Down/Left/Right, F1-F24, Num0-9, ; = , - . / ` [ \ ] '),
 # a combination (Shift+E, Ctrl+Mouse4), Mouse1-Mouse5, WheelUp, WheelDown, or nothing.
+# larp takes F1 and F9 (performance panel), F2 and F10 (mouse let go; F10 its menu) and F7 (first person) first:
+# bound here they press nothing.
 # How: tap (a short press), long (held for long_press_ms), held (while the key is), toggle.
 # Letters and digits count by their place on a US keyboard (the same keys on every layout).
+# 1.3: for the game's default control scheme (Settings > Controls > Control scheme left at its default):
+# the keys mean the same actions as before (Shift runs, Space jumps, Ctrl crouches, R reload); melee is X everywhere (RC4)
+# and larp presses that scheme's buttons for them. Classic players: control_scheme = classic under [mouse].
+# 1.3: the simple controller layout's keys of then (bin\bindings.ini) merged in where they pressed the same
+# pad input and take no situation's own key: F (Y), Q (RB), Ctrl (L3), V (View) and the arrow keys (D-pad)
+# in [general]. Look keys: I K J L (the right stick; owner, 1.3 RC4).
+# 1.3 RC5 (owner): Shift and Ctrl lean forward and back on bikes (the handbrake is Space, duck Z, a bicycle's
+# sprint V); `none = keys` makes keys press nothing in a section (Q fires no gun on a bicycle or a plane, Ctrl
+# is no L3 there).
 
 preset = 6
 
@@ -24,13 +35,13 @@ aircraft = camera
 bicycle = camera
 swim = camera
 parachute = camera
-minigame = hold
+minigame = camera
 
 [general]
-pause = Esc | held
+pause = Esc, P | held
 map = M | held
-holster = X | tap
-weapon_menu = Tab | held
+holster =  | tap
+weapon_menu = Tab, Mouse4 | held
 phone = Y | tap
 waink = Y | held
 objective = G | tap
@@ -40,14 +51,21 @@ radio_menu = R | held
 detonate = J | tap
 partner_menu = B | held
 look_behind = Mouse3 | held
-focus = T | tap
-look_up =  | held
-look_down =  | held
+focus = T, CapsLock | tap
+look_up = I | held
+look_down = K | held
 look_left =  | held
 look_right =  | held
 mini_game = U | toggle
 pad_a = Enter | held
 pad_b = Backspace | held
+pad_y = F | held
+pad_rb = Q | held
+pad_ls = Ctrl | held
+dpad_up = Up | held
+dpad_down = Down | held
+dpad_left = Left | held
+dpad_right = Right | held
 
 [foot]
 move_forward = W | held
@@ -59,11 +77,11 @@ jump = Space | held
 crouch = Ctrl, C | tap
 rest = Ctrl, Z | long
 interact = E, F | held
-melee = Mouse1, V | held
+melee = X | held
 reload = R | held
 aim = Mouse2 | held
 shoot = Mouse1 | held
-cover = Q | held
+cover = Q, Mouse5 | held
 
 [aim]
 scope_in = Shift+WheelUp | tap
@@ -77,33 +95,33 @@ accelerate = W | held
 brake = S | held
 steer_left = A | held
 steer_right = D | held
-lean_forward =  | held
-lean_back =  | held
+lean_forward = Shift | held
+lean_back = Ctrl | held
 handbrake = Space | held
 horn = H | held
 enter_exit = E, F | held
 shoot = Mouse1 | held
-melee = V | held
+melee = X | held
 look_behind = C, Mouse3 | held
 headlights = L | tap
-duck = Ctrl | held
+duck = Z | held
 refuel = Q | held
 
 [phone]
 close = Y | tap
 back = Backspace, Esc, Mouse2, Ctrl | held
 select = Enter, Mouse1 | held
-up = Up, WheelUp, Shift+W | held
-down = Down, WheelDown, Shift+S | held
-left = Left, Shift+A | held
-right = Right, Shift+D | held
+dpad_up = Up | held
+dpad_down = Down | held
+dpad_left = Left | held
+dpad_right = Right | held
 x = Space | held
 y = F | held
 lb = Q | held
 rb = E | held
 
 [tab_menu]
-keep_open = Tab | held
+keep_open = Tab, Mouse4 | held
 select = Mouse1, Enter | held
 use_first = X | held
 use_second = F | held
@@ -116,7 +134,7 @@ info_page = Mouse3 | held
 category_prev = WheelDown | tap
 category_next = WheelUp | tap
 back = Backspace, Ctrl | held
-switch_tab = Q | held
+switch_tab = E | held
 
 [aircraft]
 throttle_up = W | held
@@ -131,21 +149,23 @@ undercarriage = G | held
 exit = E, F | held
 shoot = Mouse1 | held
 look_behind = C, Mouse3 | held
+none = Q, Ctrl | held
 
 [bicycle]
 pedal = W | held
 brake = S | held
 turn_left = A | held
 turn_right = D | held
-lean_forward =  | held
-lean_back =  | held
-sprint = Shift | held
+lean_forward = Shift | held
+lean_back = Ctrl | held
+sprint = V | held
 bunnyhop = Space | held
 bell = H | held
 dismount = E, F | held
 shoot = Mouse1 | held
-melee = V | held
+melee = X | held
 look_behind = C, Mouse3 | held
+none = Q | held
 
 [swim]
 move_forward = W | held
@@ -157,7 +177,7 @@ surface = Space | held
 dive = Ctrl | held
 aim = Mouse2 | held
 shoot = Mouse1 | held
-melee = V | held
+melee = X | held
 look_behind = C, Mouse3 | held
 
 [parachute]

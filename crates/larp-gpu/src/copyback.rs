@@ -4,7 +4,8 @@
 //! the title's CPU reads, a readback buffer of the layer's that the title's
 //! readers read directly, filled by a copy behind each submission that
 //! wrote the texture ([`behind`]; an item's block, by its copy in the
-//! title's list). The host keeps what it writes into a texture on the
+//! title's list and behind each submission that wrote its texture while it
+//! lives). The host keeps what it writes into a texture on the
 //! host, so the texture's title memory holds what it held before; nothing
 //! is landed there. The title reaches a buffer two ways:
 //! - by address: the water's targets and the readback items over a texture
@@ -20,7 +21,11 @@
 //! and the byte grids alternate between two targets, so what it reads on
 //! the console is the previous write of the same target), and a wait at
 //! the Map would hold the recording thread until the card finished the
-//! frame before.
+//! frame before. So a read gets whichever copy has run: the newest write's,
+//! or an older one while the card is behind. For the exposure value targets
+//! `LARP_EXPOSURE_READ_SYNC` (off by default) gives the newest write's copy
+//! instead, waited for a short while or the last value held
+//! ([`exposure`]).
 //!
 //! In diagnostics builds the title's read points
 //! judge the buffer they read: a read Map, the water's samplers and the
@@ -52,6 +57,7 @@ use crate::host::{Host, HostList};
 use crate::resource::HostTexture;
 
 pub mod buffers;
+pub(crate) mod exposure;
 pub(crate) mod readbacks;
 
 macro_rules! once {
@@ -69,8 +75,9 @@ pub(crate) fn writes(state: u32) -> bool {
 }
 
 /// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// sent in that frame, and its write number for an exposure value target
+/// (0 otherwise): counted once the submission has run ([`ran`]).
+pub(crate) struct Back(Arc<buffers::Kept>, u64, u64);
 
 // ----- Counts -----
 
@@ -188,12 +195,14 @@ pub(crate) fn mapped(
         );
         return None;
     }
-    match buffers::texture_buffer(resource as usize, buffers::Case::ReadMap) {
-        Ok(address) => {
+    match buffers::read_map(resource as usize) {
+        Ok((buffer, answer)) => {
             add(MAP_BUFFER, 1);
             #[cfg(feature = "diagnostics")]
-            buffers::judge_read(address);
-            Some(address as *mut u8)
+            buffers::judge_read(buffer);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = buffer;
+            Some(answer as *mut u8)
         }
         Err(why) => {
             add(MAP_REFUSED, 1);
@@ -228,15 +237,17 @@ pub(crate) fn behind(
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
+    // The live readback items whose texture the runs' lists wrote.
+    let items = buffers::items_written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
-    if kept.is_empty() && buffer_copies.is_empty() {
+    if kept.is_empty() && items.is_empty() && buffer_copies.is_empty() {
         return None;
     }
     let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
+    for copy in kept.iter().map(|(_, c)| c).chain(items.iter().map(|i| &i.copy)) {
         if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
             sources.push(copy);
         }
@@ -254,10 +265,12 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
+    let mut seqs = Vec::with_capacity(kept.len());
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
+        buffers::record(list, &kept, number, &mut seqs);
+        buffers::record_items(list, &items);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
     });
@@ -267,19 +280,28 @@ pub(crate) fn behind(
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
+    buffers::keep_items(last, &items);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        seqs.resize(kept.len(), 0);
+        last.defer_texture_backs(kept.into_iter().zip(seqs).map(|((k, _), seq)| Back(k, frame, seq)).collect());
     }
     Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted (`buffers::ran`), an exposure value target's noted as run.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
-        buffers::ran(&k, sent);
+    for Back(k, sent, seq) in backs {
+        buffers::ran(&k, sent, seq);
     }
+}
+
+/// Submission `number` went to host queue `queue` with the queue's fence
+/// value `fence` signalled behind it (`crate::host`, a submission sent
+/// ahead): the exposure value targets' copies behind it can be waited for.
+pub(crate) fn signalled(number: u64, queue: usize, fence: u64) {
+    buffers::signalled(number, queue, fence);
 }
 
 // ----- The check -----

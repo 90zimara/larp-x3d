@@ -55,7 +55,7 @@
 //! difference is a write with no event.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, RwLock};
 
 /// Every creation seen in the two heaps and the misses named by them.
@@ -64,6 +64,15 @@ pub(crate) mod seen;
 /// The open-lock diagnostic of the two rings locked across the render frame.
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rings;
+
+/// `LARP_OBJECT_DIRECT` (on by default since 1.3 RC4, `=0` turns it off; Nipeno, PR #289): an object's
+/// copy in card memory the CPU maps (GPU_UPLOAD), and its bytes written there
+/// in place at a write lock's close where that is as safe as the queued upload
+/// it replaces (`crate::shadow`'s `objdirect`). Read once.
+pub(crate) fn direct_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on_by_default("LARP_OBJECT_DIRECT"))
+}
 
 /// The heap an object of the class lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -146,6 +155,9 @@ pub(crate) struct Object {
     left: AtomicU8,
     /// Write locks open on it now.
     open: AtomicU32,
+    /// Closes of a write lock on it under way: from before `open` goes down
+    /// to after the close's upload is queued ([`close_begins`]).
+    closing: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
     /// Registered by the API's creation inside the title's call.
@@ -188,6 +200,7 @@ impl Object {
             heap,
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
+            closing: AtomicU32::new(0),
             events: AtomicU64::new(0),
             by_api,
             borrowed,
@@ -207,6 +220,14 @@ impl Object {
     /// Whether a write lock on it is open now.
     pub(crate) fn lock_open(&self) -> bool {
         self.open.load(Relaxed) > 0
+    }
+
+    /// Whether no write lock on it is open and no close is under way: every
+    /// close so far has queued its upload (`crate::host`'s open-lock sends).
+    /// `open` is read first: a close that ends it was counted in `closing`
+    /// before.
+    pub(crate) fn close_queued(&self) -> bool {
+        self.open.load(SeqCst) == 0 && self.closing.load(SeqCst) == 0
     }
 
     /// It leaves the class for `why` (the first reason only): counted, said
@@ -520,12 +541,23 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    let seen = object.open.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
     }
     seen
+}
+
+/// A close of a write lock on `object` begins, before [`lock_closing`];
+/// [`close_ends`] once its upload is queued.
+pub(crate) fn close_begins(object: &Object) {
+    object.closing.fetch_add(1, SeqCst);
+}
+
+/// The close [`close_begins`] told of queued its upload (or had none).
+pub(crate) fn close_ends(object: &Object) {
+    object.closing.fetch_sub(1, SeqCst);
 }
 
 /// What a close of a write lock did with the object's bytes.
@@ -593,6 +625,12 @@ pub(crate) fn lock_event(object: &Object) {
 pub(crate) fn sent_at_submission(bytes: u64) {
     add(AT_SUBMIT, 1);
     add(AT_SUBMIT_BYTES, bytes);
+}
+
+/// Uploads since the start (every build): at closes, at submissions
+/// (counted in the closes too), each count and bytes.
+pub(crate) fn whole_uploads() -> [u64; 4] {
+    [CLOSES, CLOSE_BYTES, AT_SUBMIT, AT_SUBMIT_BYTES].map(|i| EVER[i].load(Relaxed))
 }
 
 /// An upload of an object's bytes found no upload memory (counted).

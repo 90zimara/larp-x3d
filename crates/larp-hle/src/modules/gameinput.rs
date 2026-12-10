@@ -32,10 +32,14 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod binds;
+pub(crate) use binds::rebind;
+mod kbmwatch;
+pub(crate) use kbmwatch::raw_registered;
 pub(crate) mod menumouse;
 pub(crate) mod mnk;
 mod mouse;
 mod padcursor;
+pub(crate) mod rawthread;
 pub(crate) use mnk::aim_settings;
 pub(crate) use mouse::{direct_aim, look_scale, mouse_captured, native_bindings_text, set_mouse_sens, setting};
 
@@ -43,19 +47,25 @@ pub(crate) use mouse::{direct_aim, look_scale, mouse_captured, native_bindings_t
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
+mod bt_haptics;
 mod haptics;
+mod hidwatch;
+mod lastused;
 mod playstation;
 mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
 mod taps;
+mod viewhold;
+pub(crate) use viewhold::set as set_view_hold;
 
 /// The keys the key-cap prompts show for each pad control, a list a situation:
-/// Darner's `bindings.ini`'s where it has the keyboard (`LARP_MNK_BINDINGS`; one
-/// list, the first key bound to each control, the sprint key for running;
-/// larp-frontier), else `controls.ini`'s (or its defaults) for each of its
-/// situations; `None` with pads only (`LARP_CONTROLS=pad`).
+/// Darner's `bindings.ini`'s where it has the keyboard (`LARP_MNK_BINDINGS`, as the
+/// launcher's simple controller layout: the package's `bin\bindings.ini`; one list, the
+/// first key bound to each control, the sprint key for running; larp-frontier),
+/// else `controls.ini`'s (or its defaults) for each of its situations; `None`
+/// with pads only (`LARP_CONTROLS=pad`).
 pub fn prompt_keys() -> Option<Vec<Vec<(larp_core::pad::PadControl, Vec<u8>)>>> {
     if mnk::enabled() {
         return mnk::prompt_keys().map(|keys| vec![keys]);
@@ -68,14 +78,49 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// Whether a pad is connected now: a PlayStation pad over HID, or one XInput lists (slow on empty
+/// XInput slots: for the start, where the button prompts begin with the pad's pictures if so).
+pub fn pad_connected() -> bool {
+    playstation_pad_present() || !host::xinput_slots().is_empty()
+}
+
 /// Installs the DualSense hooks: the adaptive triggers, light bar, R2 notch and PS5 rumble curve
-/// (`ds_triggers`, on by default while a DualSense is connected) and the haptics (`ds_haptics`, off
-/// by default), and a console handler so Ctrl+C or closing the console releases the triggers
+/// (`ds_triggers`, on by default while a DualSense is connected) and the haptics (`ds_haptics`, on
+/// by default since 1.3), and a console handler so Ctrl+C or closing the console releases the triggers
 /// (larp 1.2.0, by way of larp-frontier).
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
     haptics::install();
     console_release();
+}
+
+/// Gives a knob of the F10 DualSense page its value (StrangerIX's rows; `None`: the default), live.
+/// Percent rows carry percents, the strength 0 to 10, the haptics' volume dB, the trigger rows steps.
+pub fn ds_knob(knob: larp_game::settings::DsKnob, value: Option<f64>) {
+    use larp_game::settings::DsKnob;
+    let on = |default: bool| value.map_or(default, |v| v >= 0.5);
+    let share = |default: f64| (value.unwrap_or(default) / 100.0) as f32;
+    let steps = || value.unwrap_or(0.0).round() as i8;
+    match knob {
+        DsKnob::MenuQuiet => playstation::set_menu_quiet(on(true)),
+        DsKnob::Strength => playstation::set_vibration_strength((value.unwrap_or(10.0) / 10.0) as f32),
+        DsKnob::Comfort => ps5_trigger::set_comfort(share(100.0)),
+        DsKnob::HapticsVolume => haptics::set_gain_db(value.map(|v| v as f32)),
+        DsKnob::HapticsBoost => haptics::set_lift(share(0.0)),
+        DsKnob::HapticsSoftening => haptics::set_tame(on(false)),
+        DsKnob::BtHaptics => bt_haptics::set_enabled(on(true)),
+        DsKnob::Turbulence => haptics::set_turbulence(share(0.0)),
+        DsKnob::MotorRumble => playstation::set_motor_share(share(100.0)),
+        DsKnob::RumbleBoost => playstation::set_rumble_boost(share(100.0)),
+        DsKnob::TriggerResistance => ps5_trigger::set_switches(Some(on(true)), None),
+        DsKnob::TriggerBuzz => ps5_trigger::set_switches(None, Some(on(true))),
+        DsKnob::ClassForce(class) => ps5_trigger::set_class_force(class, steps()),
+        DsKnob::FootForce => ps5_trigger::set_foot_force(steps()),
+        DsKnob::SpeedLimiter => larp_loader::vehicle_notch::set_speed_limiter(on(true)),
+        DsKnob::BrakeClick => ps5_trigger::set_brake_click(on(false)),
+        DsKnob::DebugLog => playstation::set_diag(on(false)),
+        DsKnob::DebugPictures => larp_gpu::capture::set_snapshots(on(false)),
+    }
 }
 
 /// Lets go of the pads before the process ends: DualSense triggers released (`0x05`), every
@@ -155,6 +200,14 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
+/// Windows' gamepad virtual keys (`VK_GAMEPAD_A` 0xC3 to `VK_GAMEPAD_RIGHT_THUMBSTICK_LEFT` 0xDA),
+/// which an Xbox pad can send the window in front as key presses: they are the pad's, not the
+/// keyboard's. They are kept from the title's keyboard, do not hand control back to the keyboard
+/// and mouse, and do not turn the button prompts to key caps.
+pub(crate) fn pad_key(vk: u8) -> bool {
+    (0xC3..=0xDA).contains(&vk)
+}
+
 /// Host pad slots: what the host's source lists, joined into [`PAD`].
 const PADS: usize = 4;
 /// The title's devices: the gamepad, the keyboard.
@@ -164,6 +217,31 @@ const DEVICES: usize = 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
+
+/// `LARP_INPUT_HISTORY=<n>` (8 to 4096; unset: [`HISTORY`], 32): readings
+/// kept per device. A reading is kept per change, polled every 8 ms, so with
+/// sticks moving 32 last about 256 ms: a title frame longer than that asks
+/// for readings already let go (`REFERENCE_TOO_OLD`, counted in the input
+/// stats) and loses those presses. The earlier DILIH runtime kept 256
+/// (04512df48). Read once.
+fn history_len() -> usize {
+    static LEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LEN.get_or_init(|| {
+        let Some(raw) = std::env::var_os("LARP_INPUT_HISTORY") else {
+            return HISTORY;
+        };
+        match raw.to_str().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(n @ 8..=4096) => {
+                tracing::info!(target: "larp_hle::gameinput", "gameinput: LARP_INPUT_HISTORY={n} readings kept per device (default {HISTORY})");
+                n
+            }
+            _ => {
+                tracing::warn!(target: "larp_hle::gameinput", "gameinput: LARP_INPUT_HISTORY={raw:?} is not 8 to 4096: {HISTORY} kept");
+                HISTORY
+            }
+        }
+    })
+}
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
@@ -206,27 +284,6 @@ impl PadState {
                 .iter()
                 .any(|v| v.abs() > 0.25)
     }
-}
-
-/// Whether a stick of `pad` was pushed past half way since the last poll
-/// (`held`: it was at the last poll; updated). From larp-frontier, after
-/// DelusionFix 1.6.0.
-fn stick_pushed(held: &mut bool, pad: &PadState) -> bool {
-    let now = [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > 0.5);
-    let pushed = now && !*held;
-    *held = now;
-    pushed
-}
-
-#[cfg(test)]
-#[test]
-fn a_held_stick_counts_once() {
-    let mut held = false;
-    let pad = PadState { left_x: 0.8, ..Default::default() };
-    assert!(stick_pushed(&mut held, &pad));
-    assert!(!stick_pushed(&mut held, &pad), "held: not again");
-    assert!(!stick_pushed(&mut held, &PadState::default()));
-    assert!(stick_pushed(&mut held, &pad), "pushed anew");
 }
 
 /// A pad of the host's (not the script, not the keyboard) is the device in use: set when one
@@ -297,7 +354,7 @@ impl Packets {
         }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && taken_by_pad(before, down) {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
+            tracing::info!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
         }
     }
 
@@ -334,7 +391,10 @@ trait Source: Send {
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    if mouse::controls_mode() == mouse::ControlsMode::Mnk || mouse::mouse_captured() {
+    // `LARP_KBM_STAYS`: controls.ini's keys whether the mouse is captured or not (a focus loss or a
+    // pad let it go, and the keys fell back to the table below: WASD moved, nothing else did).
+    let auto_keys = mouse::controls_mode() == mouse::ControlsMode::Auto && kbmwatch::stays();
+    if mouse::controls_mode() == mouse::ControlsMode::Mnk || mouse::mouse_captured() || auto_keys {
         return mouse::mnk_pad(keys);
     }
     let on = |vk: u8| {
@@ -379,18 +439,85 @@ fn merged(pads: &[Option<PadState>; PADS]) -> PadState {
     all
 }
 
-/// A pad with the keyboard's stand-in state on top: its buttons added, and
-/// a trigger or stick the keys drive taking the keys' value while held.
+/// A pad with the keyboard's and mouse's stand-in state on top: its buttons added, each trigger
+/// the further pressed, and each stick axis the two added up (clamped to -1..1), so the mouse as
+/// the right stick (menus, the weapon wheel, Alt held, `mouse_mode = stick`), look keys or WASD
+/// add to what a pad's sticks do. Up to 1.3 RC3 a stand-in axis that was not exactly 0 took the
+/// pad's place outright: a mouse at rest gave 0 and the pad got through, but any count of mouse
+/// travel (a nudge, a sensor's jitter, the 40 ms tail of bindings.ini's mouse filter) or a held
+/// look key replaced a pad's full push with its own small value (RC4 player report: the right
+/// stick did not turn the camera while the mouse did).
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
-    let or = |pad: f32, key: f32| if key != 0.0 { key } else { pad };
+    let add = |pad: f32, key: f32| (pad + key).clamp(-1.0, 1.0);
     PadState {
         buttons: pad.buttons | keys.buttons,
-        left_trigger: or(pad.left_trigger, keys.left_trigger),
-        right_trigger: or(pad.right_trigger, keys.right_trigger),
-        left_x: or(pad.left_x, keys.left_x),
-        left_y: or(pad.left_y, keys.left_y),
-        right_x: or(pad.right_x, keys.right_x),
-        right_y: or(pad.right_y, keys.right_y),
+        left_trigger: pad.left_trigger.max(keys.left_trigger),
+        right_trigger: pad.right_trigger.max(keys.right_trigger),
+        left_x: add(pad.left_x, keys.left_x),
+        left_y: add(pad.left_y, keys.left_y),
+        right_x: add(pad.right_x, keys.right_x),
+        right_y: add(pad.right_y, keys.right_y),
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::{PadState, with_keys};
+
+    fn right(pad: &PadState) -> (f32, f32) {
+        (pad.right_x, pad.right_y)
+    }
+
+    #[test]
+    fn the_pad_alone_reaches_the_title() {
+        let pad = PadState { right_x: 1.0, right_y: -0.6, left_y: 0.8, ..Default::default() };
+        assert_eq!(with_keys(pad, &PadState::default()), pad);
+    }
+
+    #[test]
+    fn the_mouse_alone_reaches_the_title() {
+        let mouse = PadState { right_x: 0.4, right_y: -0.2, ..Default::default() };
+        assert_eq!(right(&with_keys(PadState::default(), &mouse)), (0.4, -0.2));
+    }
+
+    #[test]
+    fn a_pad_and_the_mouse_together_add_up_and_neither_is_lost() {
+        let pad = PadState { right_x: 0.7, ..Default::default() };
+        // The mouse turning the same way: more, never past a full push.
+        let same = PadState { right_x: 0.6, right_y: 0.3, ..Default::default() };
+        assert_eq!(right(&with_keys(pad, &same)), (1.0, 0.3));
+        // A small mouse nudge the other way no longer takes the pad's place (RC3 gave -0.05).
+        let full = PadState { right_x: 1.0, ..Default::default() };
+        let nudge = PadState { right_x: -0.05, ..Default::default() };
+        let given = with_keys(full, &nudge);
+        assert!((given.right_x - 0.95).abs() < 1e-6, "{given:?}");
+    }
+
+    #[test]
+    fn a_pad_with_the_mouse_at_rest_is_untouched() {
+        let pad = PadState { right_x: -0.9, right_y: 0.9, left_x: 0.3, right_trigger: 0.5, ..Default::default() };
+        let idle = PadState::default();
+        assert_eq!(with_keys(pad, &idle), pad);
+        // Keys add to the left stick and press the triggers as before.
+        let keys = PadState { buttons: super::A, left_x: 1.0, right_trigger: 1.0, ..Default::default() };
+        let given = with_keys(pad, &keys);
+        assert_eq!((given.buttons, given.left_x, given.right_trigger, right(&given)), (super::A, 1.0, 1.0, (-0.9, 0.9)));
+    }
+
+    /// 1.3 RC4 owner report (DualShock 4, R2 did not shoot): the pad's trigger reaches the title's
+    /// pad while the mouse and keyboard are idle, and Mouse1 (the stand-in's right trigger) still
+    /// shoots; the further pressed wins.
+    #[test]
+    fn the_pads_trigger_and_mouse1_both_shoot() {
+        let r2 = PadState { right_trigger: 0.8, left_trigger: 0.3, ..Default::default() };
+        let idle = PadState::default();
+        let given = with_keys(r2, &idle);
+        assert_eq!((given.left_trigger, given.right_trigger), (0.3, 0.8), "the pad alone");
+        let mouse1 = PadState { right_trigger: 1.0, ..Default::default() };
+        assert_eq!(with_keys(idle, &mouse1).right_trigger, 1.0, "Mouse1 alone");
+        assert_eq!(with_keys(r2, &mouse1).right_trigger, 1.0, "both");
+        // A stand-in at rest never pulls a pressed trigger back.
+        assert_eq!(with_keys(PadState { right_trigger: 0.2, ..Default::default() }, &idle).right_trigger, 0.2);
     }
 }
 
@@ -441,7 +568,9 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads (joined) and keyboard. While the menu takes the
 /// input the title gets a pad at rest and no keys.
-fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+/// `view_hold`: the pad's View button was held to switch first person this poll (`viewhold`), as
+/// F7 does.
+fn menu_input(pad: PadState, keys: Vec<KeyState>, view_hold: bool) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down, Delete, Backspace.
     const KEYS: [(u8, u32); 12] = [
@@ -474,7 +603,10 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
-    if first_person_key().is_some_and(|vk| keys.iter().any(|k| k.virtual_key == vk)) {
+    if pad.buttons & (MENU | LEFT_STICK) == (MENU | LEFT_STICK) {
+        held |= menu::TOGGLE;
+    }
+    if view_hold || first_person_key().is_some_and(|vk| keys.iter().any(|k| k.virtual_key == vk)) {
         held |= menu::FIRST_PERSON;
     }
     // The left stick as a d-pad.
@@ -484,7 +616,8 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
         }
     }
     let anything = !keys.is_empty() || pad.pressed();
-    let taken = menu::input(held, anything);
+    let down: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let taken = menu::input(held, anything, &down);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
     if taken { (PadState::default(), Vec::new()) } else { (pad, keys) }
 }
@@ -721,8 +854,124 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// Key and mouse-button taps kept until the title reads the pad ([`taps`]).
     taps: taps::Taps,
-    /// A host pad's stick was past half way at the last poll ([`stick_pushed`]).
-    stick_held: bool,
+    /// The input device used last, for the button prompts ([`lastused`]).
+    last_used: lastused::LastUsed,
+    /// The sticks' way to the title, logged every 10 s ([`StickLog`]).
+    stick_log: StickLog,
+    /// The triggers' way to the title, logged each second with `LARP_INPUT_LOG=1` ([`TriggerLog`]).
+    trigger_log: TriggerLog,
+}
+
+/// `LARP_INPUT_LOG=1` (1.3 RC4 report: R2 did not shoot on a DualShock 4): each second, the peak
+/// of the triggers (left, right) of the host pads joined, of the keyboard/mouse stand-in, of the pad
+/// given to the title, and what native input fed the game's trigger entries.
+#[derive(Default)]
+struct TriggerLog {
+    at: u64,
+    pad: [f32; 2],
+    keys: [f32; 2],
+    given: [f32; 2],
+}
+
+impl TriggerLog {
+    fn on() -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_INPUT_LOG").is_some_and(|v| v == "1"));
+        *ON
+    }
+
+    fn poll(&mut self, pad: &PadState, keys: &PadState, given: &PadState, now: u64) {
+        if !Self::on() {
+            return;
+        }
+        let peak = |a: &mut [f32; 2], p: &PadState| *a = [a[0].max(p.left_trigger), a[1].max(p.right_trigger)];
+        peak(&mut self.pad, pad);
+        peak(&mut self.keys, keys);
+        peak(&mut self.given, given);
+        if now.saturating_sub(self.at) < 1_000_000 {
+            return;
+        }
+        let fed = crate::native::take_pad_trigger_fed_peak();
+        tracing::info!(
+            "input triggers (1 s peak, left/right): host pads {:.2}/{:.2}, keyboard/mouse stand-in {:.2}/{:.2}, given to the title's pad {:.2}/{:.2}; native input {}, pad triggers fed to its trigger entries {:.2}",
+            self.pad[0], self.pad[1], self.keys[0], self.keys[1], self.given[0], self.given[1],
+            if crate::native::enabled() { "on" } else { "off" },
+            fed,
+        );
+        *self = TriggerLog { at: now, ..Default::default() };
+    }
+}
+
+/// Where the host's pads come from ([`host`]), for [`StickLog`]'s line.
+static HOST_SOURCE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Issue 240 (sticks ignored, buttons fine): every 10 s while a host pad is connected, one line
+/// with how far the sticks went at each step on the way to the title, so a player's log shows
+/// where they stop. At warn for the first minute and whenever a pushed stick was lost, so a
+/// `LARP_LOG=warn` log has it too.
+#[derive(Default)]
+struct StickLog {
+    since: Option<Instant>,
+    lines: u32,
+    /// Peak |axis| of the host pads as read, of the pads joined (after the F10 menu and the
+    /// pipeline hold), and of the pad given to the title (keyboard and mouse stand-in on top).
+    read: f32,
+    joined: f32,
+    given: f32,
+    /// Polls in which the stand-in moved a stick axis of the joined pads (added to it, since 1.3
+    /// RC4; before, it replaced it), and the keys held at the last of them.
+    replaced: u32,
+    keys: Vec<u8>,
+}
+
+/// The largest |axis| of `pad`'s sticks.
+fn stick_peak(pad: &PadState) -> f32 {
+    [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().fold(0.0, |m, v| m.max(v.abs()))
+}
+
+impl StickLog {
+    fn poll(&mut self, pads: usize, read: f32, joined: &PadState, given: &PadState, keys: &[KeyState]) {
+        if pads == 0 {
+            self.since = None;
+            return;
+        }
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        self.read = self.read.max(read);
+        self.joined = self.joined.max(stick_peak(joined));
+        self.given = self.given.max(stick_peak(given));
+        let sticks = |p: &PadState| [p.left_x, p.left_y, p.right_x, p.right_y];
+        if sticks(joined) != sticks(given) {
+            self.replaced += 1;
+            self.keys = keys.iter().map(|k| k.virtual_key).collect();
+        }
+        if now.duration_since(since) < Duration::from_secs(10) {
+            return;
+        }
+        self.lines += 1;
+        let native = crate::native::enabled();
+        let fed = crate::native::take_pad_fed_peak();
+        // With native input the game's stick mappings read its sources, not the pad (`native_input`).
+        let reached = if native { fed } else { self.given };
+        let lost = self.joined > 0.5 && reached < 0.25;
+        let line = format!(
+            "input sticks (10 s): {pads} host pad(s) from {}; peak |axis| read {:.2}, joined {:.2}, given to the title's pad {:.2};              the keyboard/mouse stand-in added to a stick in {} polls (keys held then: {:02x?}); native input {}, pad sticks fed to its sources {:.2}{}",
+            HOST_SOURCE.get().copied().unwrap_or("a script"),
+            self.read,
+            self.joined,
+            self.given,
+            self.replaced,
+            self.keys,
+            if native { "on" } else { "off" },
+            fed,
+            if lost { "; A PUSHED STICK DID NOT REACH THE GAME" } else { "" },
+        );
+        if self.lines <= 6 || lost {
+            tracing::warn!("{line}");
+        } else {
+            tracing::info!("{line}");
+        }
+        *self = StickLog { lines: self.lines, since: Some(now), ..Default::default() };
+    }
 }
 
 pub struct Hub {
@@ -775,7 +1024,9 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 taps: Default::default(),
-                stick_held: false,
+                last_used: lastused::LastUsed::default(),
+                stick_log: StickLog::default(),
+                trigger_log: TriggerLog::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -869,8 +1120,12 @@ impl Hub {
         for pad in pads.iter().flatten() {
             padcursor::poll(pad);
         }
-        let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
-        let events = self.state().poll(&self.devices, pad, keys);
+        // The pad's View button held for first person (`pad_first_person_hold`), before the keys' stand-in presses.
+        let (pad, view_hold) = viewhold::poll(merged(&pads));
+        let (pad, keys) = held_at_menu(menu_input(pad, perf_key(keys), view_hold));
+        let read = pads.iter().flatten().fold(0.0, |m: f32, p| m.max(stick_peak(p)));
+        let host = (pads.iter().flatten().count(), read, lastused::playstation_used(&pads));
+        let events = self.state().poll(&self.devices, pad, keys, host);
         stats::polled();
         self.deliver(events);
     }
@@ -913,9 +1168,14 @@ impl Hub {
 impl State {
     /// A poll's state for the two devices: `pad` the host's pads joined,
     /// `keys` the keyboard's.
-    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
+    /// `host`: the host pads connected and their sticks' peak |axis| as read ([`StickLog`]), and
+    /// whether the one pressing something is a PlayStation pad ([`lastused`]).
+    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>, host: (usize, f32, bool)) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // The title's menus and weapon wheel, read once a poll: the raw mouse packets (1000-8000 a
+        // second) and this poll's own situation take them from here (`mouselook::menu_now`).
+        crate::mouselook::refresh_ui_state();
         // The keyboard's and mouse's presses on the pad: from bindings.ini
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
@@ -927,18 +1187,44 @@ impl State {
         };
         // A tap shorter than a title frame stays pressed until the title reads it (`taps`).
         let typed = self.taps.poll(typed, taps::on() && mnk::enabled(), now);
-        // The input used last, for the button prompts (`button_prompts = last`): a host pad pressing
-        // something, or the keys and mouse buttons (and the mouse moving). A stick counts when it is
-        // pushed, not while it stays held or drifts (DelusionFix 1.6.0's rising-edge rule).
-        let pad_used = stick_pushed(&mut self.stick_held, &pad)
-            || pad.buttons != 0
-            || pad.left_trigger > 0.25
-            || pad.right_trigger > 0.25;
-        let keys_used = typed.pressed() || crate::mouselook::moved_lately();
-        if (pad_used || keys_used) && larp_core::pad::note_input(keys_used && !pad_used) {
-            tracing::debug!(keyboard = keys_used && !pad_used, "input: the input used last changed (button prompts)");
+        // The input device used last, for the button prompts (`button_prompts = auto`): a new
+        // press or a deliberate move of a host pad, or of the keyboard and mouse (`lastused`).
+        let held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+        // bindings.ini's mouse moves the cursor, not raw input: its look past a quarter is travel too.
+        let mnk_look = mnk::enabled() && typed.right_x.hypot(typed.right_y) > 0.25;
+        let travel = crate::mouselook::take_travel().saturating_add(if mnk_look { lastused::MOUSE_COUNTS } else { 0 });
+        match self.last_used.step(&pad, &held, lastused::mouse_buttons(), travel, now) {
+            Some(lastused::Used::Keyboard) => {
+                if larp_core::pad::note_input(true) {
+                    tracing::debug!("input: the keyboard and mouse are the input used last (button prompts)");
+                }
+            }
+            Some(lastused::Used::Pad) => {
+                let changed = larp_core::pad::note_input(false);
+                if larp_core::pad::note_pad(host.2) || changed {
+                    tracing::debug!(playstation = host.2, "input: a pad is the input used last (button prompts)");
+                }
+            }
+            None => {}
         }
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        let given = with_keys(pad, &typed);
+        if kbmwatch::stays() {
+            kbmwatch::poll(&keys, &typed, now);
+        }
+        // Native input's sources stand in for the sticks in the game's mappings (`crate::native`):
+        // with `LARP_KBM_STAYS` the sticks as given, so the mouse as the right stick (`mouse_mode =
+        // stick`, Alt held, where the look hook does not run) and look keys reach them too.
+        let sticks = if kbmwatch::stays() { &given } else { &pad };
+        crate::native::set_pad_sticks([sticks.left_x, sticks.left_y, sticks.right_x, sticks.right_y]);
+        // And the host pads' triggers, for the trigger entries whose second source the mouse
+        // buttons took (`native_input::trigger_combo_source`; 1.3 RC4: R2 did not shoot).
+        crate::native::set_pad_triggers([pad.left_trigger, pad.right_trigger]);
+        // And the title's pad buttons (the stand-in's too: [tab_menu]'s keep_open holds the weapon wheel on LB), for
+        // the button entries whose second source an action's keys took (`native_input::button_combo_source`).
+        crate::native::set_pad_buttons(given.buttons);
+        self.stick_log.poll(host.0, host.1, &pad, &given, &keys);
+        self.trigger_log.poll(&pad, &typed, &given, now);
+        self.update(devices, PAD, Some(Value::Pad(given)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -963,7 +1249,7 @@ impl State {
             if matches!(value, Value::Pad(_)) {
                 stats::changed(index, slot.sequence, now);
             }
-            if slot.history.len() == HISTORY {
+            if slot.history.len() >= history_len() {
                 slot.history.pop_front();
             }
             slot.history.push_back(Ref::new(Reading {
@@ -996,8 +1282,12 @@ impl State {
 /// keyboard either way.
 fn host() -> Box<dyn Source> {
     match sdl::start() {
-        Ok(sdl) => sdl,
+        Ok(sdl) => {
+            let _ = HOST_SOURCE.set("SDL3");
+            sdl
+        }
         Err(why) => {
+            let _ = HOST_SOURCE.set("XInput (PlayStation pads: larp's own reader)");
             tracing::warn!(
                 "host pads: from XInput, and PlayStation pads from larp's own reader while XInput lists none (SDL3.dll beside larp.exe reads both together, with the DualSense's triggers): {why}"
             );
@@ -1441,6 +1731,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     };
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
+        playstation::diag_rumble([low, high, left_trigger, right_trigger]);
     }
     sdl::trigger_levels(left_trigger, right_trigger);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
@@ -1738,9 +2029,11 @@ mod host {
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
                     let pad = convert(&state.Gamepad);
                     self.packets.read(slot, state.dwPacketNumber, down, &pad);
+                    super::lastused::note_slot(slot, false);
                     return Some(pad);
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
+                tracing::info!(slot, kind = "xinput", "host pads: disconnected (XInput): XInput controller {}", slot + 1);
                 self.packets.gone(slot);
             }
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
@@ -1749,6 +2042,7 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 PS_SLOT_IDS[slot].store(ps_id, Ordering::Relaxed);
+                super::lastused::note_slot(slot, true);
                 return Some(ps_pad);
             }
             PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
@@ -1787,9 +2081,9 @@ mod host {
         let mut down = Vec::new();
         if focused() {
             // Left/right modifier keys only, as devices report them; no
-            // mouse buttons (below 0x08).
+            // mouse buttons (below 0x08), no pad keys ([`super::pad_key`]).
             let held: Vec<u8> = (0x08..=0xFE_u8)
-                .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                .filter(|&vk| !(0x10..=0x12).contains(&vk) && !super::pad_key(vk) && !down.contains(&vk))
                 // SAFETY: plain queries.
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect();
@@ -1924,7 +2218,10 @@ mod menu_share {
     }
 
     static PAGE: LazyLock<Option<&'static Page>> = LazyLock::new(|| {
-        let on = ["LARP_TRAINER", "DARNER_TRAINER"].iter().any(|v| std::env::var_os(v).is_some_and(|v| v == "1"));
+        // trimmed: cmd keeps the space in `set LARP_TRAINER=1 && larp ...`
+        let on = ["LARP_TRAINER", "DARNER_TRAINER"]
+            .iter()
+            .any(|v| std::env::var(v).is_ok_and(|v| v.trim() == "1"));
         if on { map() } else { None }
     });
     static BEAT: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));

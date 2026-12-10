@@ -33,7 +33,7 @@ pub(crate) fn hooked() -> bool {
 /// Reads a `T` of title memory at `at` (any title address); None if it is
 /// not readable.
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
+    if at == 0 || (at < 0x1_0000 && crate::rt::null_guard()) {
         return None;
     }
     let mut v = T::default();
@@ -49,31 +49,54 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
-/// header cannot be read. The bytes are read from the system copy of a
+/// The end is taken from the block records (at most 4096 read, every one with
+/// [`all_blocks`]); 0 if the header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    // The 8-byte header in one read (two separate reads used to fault twice
+    // on a piece's system copy).
+    let Some(header) = read::<[u8; 8]>(ib) else {
         return 0;
     };
+    let d0 = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let d1 = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        for r in records.chunks_exact(16) {
-            let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-            let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-            furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+    RECORDS.with(|cell| {
+        let mut records = cell.borrow_mut();
+        records.clear();
+        records.resize((if all_blocks() { blocks } else { blocks.min(4096) } * 16) as usize, 0);
+        if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
+            for r in records.chunks_exact(16) {
+                let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+                let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+                furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+            }
+        } else {
+            furthest = 0x1FFFF;
         }
-    } else {
-        furthest = 0x1FFFF;
-    }
+    });
     indices + 2 * furthest + 256 + 4
+}
+
+/// `LARP_RT_INDEX_ALL_BLOCKS=1` (off unless set; read once): [`packed_indices`] reads every block
+/// record (up to 0x1FFFF, 2 MB), not the first 4096. A buffer of more blocks could place its
+/// furthest indices past the window read, so the host copy was sized short and the decode read
+/// past it (meshes of more than 4096 blocks; their structures' cache keys change with it).
+/// larpcity/larp #2282 (GPL-3.0-or-later).
+fn all_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_RT_INDEX_ALL_BLOCKS").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// The block records of [`packed_indices`], reused between calls.
+    static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The address a view of a ray-tracing structure names, for a shader that takes it as

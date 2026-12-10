@@ -87,6 +87,13 @@ struct Tally {
     /// With `--list`: one line per program and outcome.
     list: bool,
     lines: Vec<String>,
+    /// `LARP_PSO_CSV=<file>` with `--pipelines`: per program its stage, label, DXIL bytes,
+    /// translation ms and host pipeline creation ms, a CSV row each.
+    times: Vec<String>,
+    /// The translation time of the program being checked, ms.
+    emit_ms: f64,
+    /// Host pipeline creation ms summed by stage: vertex/pixel, compute, mesh.
+    create_ms: [f64; 3],
 }
 
 impl Tally {
@@ -155,6 +162,10 @@ impl Tally {
             *self.exports.entry(k).or_default() += n;
         }
         self.lines.extend(other.lines);
+        self.times.extend(other.times);
+        for (a, b) in self.create_ms.iter_mut().zip(other.create_ms) {
+            *a += b;
+        }
         for (reason, (n, example)) in other.failed {
             self.failed.entry(reason).or_insert((0, example)).0 += n;
         }
@@ -315,6 +326,22 @@ pub fn run(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
         t.replaced
     );
+    if pipelines {
+        println!(
+            "creation     host pipeline ms summed: vertex/pixel {:.0}, compute {:.0}, mesh {:.0}",
+            t.create_ms[0], t.create_ms[1], t.create_ms[2]
+        );
+        let (user, kernel) = process_seconds();
+        println!("processor    this process: user {user:.1} s, kernel {kernel:.1} s (the driver's own threads included)");
+    }
+    if let Some(csv) = std::env::var_os("LARP_PSO_CSV") {
+        let mut text = String::from("stage,label,dxil_bytes,translate_ms,create_ms,ok\n");
+        for row in &t.times {
+            text.push_str(row);
+            text.push('\n');
+        }
+        std::fs::write(&csv, text)?;
+    }
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -422,6 +449,7 @@ fn translate_program(
     let _zone = larp_tracy::zone!("translate program", "{:?}", p.stage);
     t.programs += 1;
     let mut emitted = false;
+    let began = std::time::Instant::now();
     match larp_shader::spill::build(p) {
         Ok(program) => {
             // Listed structure walks as host ray queries, as the layer translates them.
@@ -521,6 +549,7 @@ fn translate_program(
                                 t.lines.push(format!("{}  replaced by {}", label(), file.display()));
                             }
                         }
+                        t.emit_ms = began.elapsed().as_secs_f64() * 1e3;
                         check(shader, t, checks, label);
                     }
                     Err(ShaderError::Unsupported { offset, what }) => t
@@ -598,12 +627,31 @@ fn check(
         );
     }
     if let Some((h, stub_ps)) = &checks.host {
+        let began = std::time::Instant::now();
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
+        let ms = began.elapsed().as_secs_f64() * 1e3;
+        let k = match shader.stage {
+            HwStage::Cs => 1,
+            HwStage::Ms => 2,
+            _ => 0,
+        };
+        t.create_ms[k] += ms;
+        if std::env::var_os("LARP_PSO_CSV").is_some() {
+            t.times.push(format!(
+                "{:?},{},{},{:.2},{:.2},{}",
+                shader.stage,
+                label().replace(',', ";"),
+                shader.dxil.len(),
+                t.emit_ms,
+                ms,
+                made.is_ok()
+            ));
+        }
         match made {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;
@@ -829,4 +877,16 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The process's processor time so far (user, kernel), in seconds.
+fn process_seconds() -> (f64, f64) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: our own process and four valid out pointers.
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let s = |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 1e7;
+    (s(user), s(kernel))
 }

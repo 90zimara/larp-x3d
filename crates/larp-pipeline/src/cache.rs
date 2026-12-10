@@ -68,6 +68,12 @@ impl Cache {
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
+            // Another process (the precompile, a second run) may have published the same key
+            // while this one converted, and still hold it open, so the rename fails though the
+            // file is there and whole: a hit (LarpCity #2219, via larp-frontier).
+            if path.is_file() {
+                return Ok(path);
+            }
         }
         published?;
         Ok(path)
@@ -111,6 +117,40 @@ mod tmp_tests {
         let (tmp, file) = create_tmp(&dir).expect("a stale .tmp file must not fail the write");
         drop(file);
         assert!(std::fs::read(&tmp).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The key's file published by another process while this one converted, and held open
+    /// there (so the rename onto it fails): a hit, not an error.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_published_meanwhile_is_a_hit() {
+        use std::os::windows::fs::OpenOptionsExt;
+        struct Racing(std::sync::Mutex<Option<std::fs::File>>, PathBuf);
+        impl Converter for Racing {
+            fn id(&self) -> &'static str {
+                "test.racing"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+                std::fs::create_dir_all(self.1.parent().unwrap())?;
+                std::fs::write(&self.1, b"theirs")?;
+                // Held open with reads shared only: no rename onto it.
+                let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&self.1)?;
+                *self.0.lock().unwrap() = Some(held);
+                Ok(b"ours".to_vec())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("larp-cache-race-test-{}", std::process::id()));
+        let cache = Cache::open(&dir).unwrap();
+        let probe = Racing(Default::default(), PathBuf::new());
+        let path = cache.path_for(&CacheKey::new(&probe, b"in"));
+        let racing = Racing(Default::default(), path.clone());
+        assert_eq!(cache.get_or_convert(&racing, b"in").unwrap(), path);
+        drop(racing);
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

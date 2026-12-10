@@ -70,6 +70,18 @@ pub fn counted() -> bool {
     cfg!(feature = "diagnostics")
 }
 
+/// Whether listed walks become host ray queries ([`substituted`]): unless `LARP_SOFTWARE_RT=1`,
+/// which keeps the console's own structure walks, run in software through the emulated node test
+/// (`emit::intersect`), on any card. Off by default: on a card without inline ray queries (no
+/// DXR 1.1: GTX 10/16, RX 5000, Vega) the host refuses the programs with queries, as in 1.2.4.2,
+/// and software walks there are untested. After gleb4456's LARP-no-rtx-fix, via larp-frontier
+/// v2026.12.08-exp2. Part of each listed program's cache key ([`feed`]), so only those translate
+/// again when it changes.
+pub fn host_ray_queries() -> bool {
+    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*SOFTWARE.get_or_init(|| std::env::var("LARP_SOFTWARE_RT").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+}
+
 /// D3D12 ray flags.
 const FORCE_OPAQUE: u32 = 0x1;
 const FORCE_NON_OPAQUE: u32 = 0x2;
@@ -430,6 +442,10 @@ fn first_ordinal(hash: u64) -> u32 {
 /// entries before it (a release build reads an ordinal only to find the site again). Whether the
 /// program is listed.
 pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
+    // Walks kept (no host ray queries): translated as a program not listed.
+    if !host_ray_queries() {
+        return false;
+    }
     let Some(Entry { hash: _, sites }) = TABLE.iter().find(|e| e.hash == hash) else {
         return false;
     };
@@ -1042,7 +1058,7 @@ fn check_body(site: &Site, body: &Body, p: &Program, w: &[bool]) -> Result<Range
             return Err("body: J before C in one block".into());
         }
     } else {
-        let mut work: Vec<usize> = p.blocks[c.0].exit.successors();
+        let mut work: Vec<usize> = p.blocks[c.0].exit.successors().to_vec();
         while let Some(b) = work.pop() {
             if b == c.0 {
                 return Err("body: a way back to C inside the body".into());
@@ -3056,6 +3072,9 @@ fn drop_unreachable(blocks: &mut Vec<Block>) {
 /// passes; the outcome is logged by program.
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
     let _zone = larp_tracy::zone!("shader: ray-query sites");
+    if !host_ray_queries() {
+        return None;
+    }
     let hash = super::by_hash::hash(c);
     match plan(hash, native, p)? {
         Err(why) => {

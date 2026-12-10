@@ -42,13 +42,13 @@ namespace Larp
         // MFGUnlocker-v1.7.3.zip -> v1.7.3
         public static string Version(string zip) { return zip.Substring(ZipStart.Length, zip.Length - ZipStart.Length - 4); }
 
-        static bool Hex(string s)
+        internal static bool Hex(string s)
         {
             foreach (char c in s) if (!Uri.IsHexDigit(c)) return false;
             return true;
         }
 
-        static bool Plain(string s)
+        internal static bool Plain(string s)
         {
             foreach (char c in s) if (!(char.IsLetterOrDigit(c) && c < 128) && c != '.' && c != '-' && c != '_') return false;
             return true;

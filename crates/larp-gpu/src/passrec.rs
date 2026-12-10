@@ -33,6 +33,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::descriptor::View;
+// (In `crate::descriptor` since `crate::rrspec` reads them in every build.)
+pub(crate) use crate::descriptor::{TableView as Named, texture_of};
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
@@ -562,34 +564,12 @@ fn drop_frame(a: &mut Alloc, record_frame: u64) {
 // ----------------------------------------------------------------------------
 // Recording, on the title's recording threads
 
-/// A view a table of the bound pipeline names: the stage, root parameter,
-/// entry and the title's record.
-pub(crate) struct Named {
-    pub(crate) stage: &'static str,
-    pub(crate) slot: u8,
-    pub(crate) entry: u32,
-    pub(crate) view: View,
-}
-
 /// What [`after`] copies of an execution [`before`] took.
 pub(crate) struct Token {
     list: u64,
     id: u64,
     record_frame: u64,
     outputs: Vec<(Arc<crate::resource::HostTexture>, String, usize)>,
-}
-
-/// The texture a view shows: the title's resource and whether it is
-/// unordered access.
-fn texture_of(view: &View) -> Option<(usize, bool)> {
-    let placed = crate::descriptor::host::placed_texture(view);
-    let view = placed.as_ref().unwrap_or(view);
-    let texture = |r: &usize| crate::resource::buffer_bytes(*r as This).is_none();
-    match view {
-        View::Shader(r, _) if texture(r) => Some((*r, false)),
-        View::Unordered(r, _, _) if texture(r) => Some((*r, true)),
-        _ => None,
-    }
 }
 
 /// The host texture a use of title texture `resource` reaches: the colour

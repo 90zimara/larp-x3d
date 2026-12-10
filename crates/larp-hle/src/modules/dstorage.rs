@@ -36,6 +36,8 @@ use larp_gpu::mips::Destination;
 
 mod destinations;
 mod inflate; // LARP_INFLATE=fast: zlib streams by libdeflate
+mod readers; // LARP_DSTORAGE_READERS: a read handle per worker
+mod reads; // LARP_DSTORAGE_FILE_READS: archive reads at once
 mod same; // LARP_DSTORAGE_SAME: a repeat into a destination that holds it completes at once
 mod stats;
 mod store;
@@ -136,8 +138,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
+    // Goes through `files`, so paths on our virtual drives work too; flags as given
+    // (`LARP_FILES_BUFFERED` is for the title's opens, not these random-read handles).
+    let handle = super::files::open_w_as_given(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
@@ -160,7 +163,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let readers = readers::Readers::of(&file);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, readers, id });
     put(out, file)
 }
 
@@ -286,6 +290,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Handles of its own for each worker's read (`LARP_DSTORAGE_READERS`; none unless set).
+    readers: readers::Readers,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -466,8 +472,8 @@ fn total_ram_gib() -> Option<u64> {
 /// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
-/// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
+/// on high-core-count, 16–32 GiB PCs (workers at
+/// `THREAD_PRIORITY_BELOW_NORMAL` with `LARP_DSTORAGE_PRIORITY=below`). Explicit `LARP_DSTORAGE_WORKERS` /
 /// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
@@ -534,7 +540,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             workers = started,
             order = if order_oldest() { "oldest" } else { "fair" },
             wake = if wake_one() { "one" } else { "all" },
-            "dstorage: workers (LARP_DSTORAGE_ORDER, LARP_DSTORAGE_WAKE)"
+            priority = if normal_priority() { "normal" } else { "below normal" },
+            "dstorage: workers (LARP_DSTORAGE_ORDER, LARP_DSTORAGE_WAKE, LARP_DSTORAGE_PRIORITY)"
         );
         larp_gpu::cpus::bulk_pool("dstorage", started); // `LARP_BULK_CORES`
         #[cfg(feature = "diagnostics")]
@@ -610,7 +617,8 @@ fn order_oldest() -> bool {
 /// runs): a lost wake is suspected until shown otherwise.
 fn wake_one() -> bool {
     static ONE: OnceLock<bool> = OnceLock::new();
-    *ONE.get_or_init(|| !switch_is("LARP_DSTORAGE_WAKE", "all", "one"))
+    // Tests run the one-per-read wake: the riskier of the two.
+    *ONE.get_or_init(|| cfg!(test) || !switch_is("LARP_DSTORAGE_WAKE", "all", "one"))
 }
 
 /// Workers waiting in `work` for something to start (changed under the
@@ -665,15 +673,23 @@ fn cost(request: &Request) -> u64 {
     read + u64::from(request.destination_size) * per_byte / 1000
 }
 
+/// The workers run below the title's threads (against stutter) unless `LARP_DSTORAGE_PRIORITY=normal`,
+/// an A/B (NoneNameDev/SomeRandomGame c7b0920: below normal, distant textures came in late).
+fn normal_priority() -> bool {
+    std::env::var("LARP_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("normal"))
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    if !normal_priority() {
+        // SAFETY: pseudo-handle is valid for the current thread.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
     }
     // `LARP_BULK_CORES`: off a hybrid PC's fast cores (`after_warm`: at the first job after the warm).
     larp_gpu::cpus::bulk_thread("dstorage");
@@ -1475,6 +1491,9 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 /// (`LARP_BCPACK_SCALAR=1` forces the scalar ones).
 fn load_bcpack_tables() -> Result<Tables, String> {
     tracing::info!("dstorage: BCPack lanes {}", bcpack::lanes_in_use());
+    if bcpack::bc7_fast() {
+        tracing::info!("dstorage: BCPack BC7 blocks made with BMI2 (LARP_BCPACK_BC7=fast)");
+    }
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
@@ -1505,12 +1524,14 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    let _turn = reads::permit();
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    // (`LARP_DSTORAGE_READERS`) A handle of its own, else the file's.
+    let reader = state.readers.take(&state.file);
+    let file = reader.as_ref().unwrap_or(&state.file);
     let mut done = 0;
-    loop {
+    let read = loop {
         if done == out.len() {
             break Ok(());
         }
@@ -1519,7 +1540,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
+    };
+    if let Some(reader) = reader {
+        state.readers.give(reader);
     }
+    read
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -2099,5 +2124,71 @@ mod queue_tests {
                 });
             }
         });
+    }
+
+    /// File reads from many threads through the real workers, woken one per
+    /// read, with a staging buffer that holds two of them: most starts are
+    /// refused for staging (and pass the head-of-line bypass), and every
+    /// worker refused must be woken again when staging is freed. Every read
+    /// runs and every status entry is written.
+    #[test]
+    fn file_reads_under_a_tight_staging_buffer_all_complete() {
+        const THREADS: usize = 6;
+        const BATCHES: usize = 25;
+        const LEN: usize = 48 << 10;
+        let _alone = GLOBAL_SCHEDULER.lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::env::temp_dir().join(format!("larp-dstorage-{}.bin", std::process::id()));
+        let bytes: Vec<u8> = (0..LEN * 8).map(|i| (i * 7 + i / 4096) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let readers = readers::Readers::of(&file);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, readers, id: None });
+        let file = file as usize; // shared by the threads; released at the end
+        let scheduler = scheduler().unwrap();
+        let staging = std::mem::replace(&mut scheduler.lock().staging, 2 * LEN as u64 + 1);
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let bytes = &bytes;
+                s.spawn(move || {
+                    let (queue, array) = (queue_for_test(), new_array(1));
+                    for b in 0..BATCHES {
+                        let n = 1 + (b * 5 + t) % 6;
+                        let mut out = vec![0u8; LEN * n];
+                        for i in 0..n {
+                            let offset = (((b + i + t) % 8) * LEN) as u64;
+                            let r = Request {
+                                destination: out[i * LEN..].as_mut_ptr().cast(),
+                                source: file as *const c_void,
+                                offset,
+                                ..test_req(LEN as u32, 0)
+                            };
+                            enqueue_request(queue, &r);
+                        }
+                        enqueue_status(queue, array, 0);
+                        submit(queue);
+                        let since = std::time::Instant::now();
+                        while !is_complete(array, 0) {
+                            let secs = since.elapsed().as_secs();
+                            assert!(secs < 30, "thread {t} batch {b}: a read never ran");
+                            std::thread::yield_now();
+                        }
+                        assert_eq!(status_result(array, 0), S_OK, "thread {t} batch {b}");
+                        for i in 0..n {
+                            let at = ((b + i + t) % 8) * LEN;
+                            assert!(out[i * LEN..][..LEN] == bytes[at..at + LEN]);
+                        }
+                    }
+                    close(queue);
+                    release(queue);
+                    release(array);
+                });
+            }
+        });
+        let mut lanes = scheduler.lock();
+        assert_eq!(lanes.staged, 0);
+        lanes.staging = staging;
+        drop(lanes);
+        release(file as *mut Instance<File>);
+        let _ = std::fs::remove_file(&path);
     }
 }

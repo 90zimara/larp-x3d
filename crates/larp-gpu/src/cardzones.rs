@@ -109,22 +109,37 @@ pub fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// The GPU profiler (`LARP_GPU_PROF` set and not 0, `crate::gpuprof`): the
+/// sums, with draws marked by pipeline and targets, title copies and
+/// clears marked, calls and dispatch groups counted, and a ranked table
+/// every ten seconds. Without `LARP_CARD_TIMES`' other reports.
+pub(crate) fn prof() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_GPU_PROF").is_ok_and(|value| !value.is_empty() && value != "0"))
+}
+
+/// Whether the card's time is summed: by `LARP_CARD_TIMES` or the profiler.
+#[inline(always)]
+fn summed() -> bool {
+    times() || prof()
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || summed()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    summed()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if summed() { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -138,7 +153,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if times() {
+    if summed() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -173,6 +188,12 @@ struct Stamps {
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    /// With the profiler: the marked calls in its stretch (draws, dispatches,
+    /// copies), the thread groups its direct dispatches ran and the first
+    /// one's dimensions.
+    calls: u32,
+    groups: u64,
+    dims: [u32; 3],
 }
 
 #[derive(Default)]
@@ -199,6 +220,8 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// With the profiler: calls marked since the last mark was taken.
+    calls: std::sync::atomic::AtomicU32,
     marks: Mutex<Marks>,
 }
 
@@ -213,10 +236,17 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.calls.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
+}
+
+/// The marks of a list left out of its submission (`LARP_OPT_SKIP_UNTOUCHED_LISTS`): forgotten,
+/// so nothing reads timestamps the card never wrote for it.
+pub(crate) fn discard(list: &HostList) {
+    list.zones.reset();
 }
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one
@@ -267,6 +297,24 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         marked(&list.list, &list.zones, key, scope, name());
+    } else if prof() {
+        list.zones.calls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// With the profiler, after a direct dispatch of `dims` groups was marked
+/// on `list`: its groups to the last mark, and its dimensions if the
+/// first.
+pub(crate) fn dispatched(list: &HostList, dims: [u32; 3]) {
+    if !prof() {
+        return;
+    }
+    let mut m = list.zones.marks();
+    if let Some(last) = m.marks.last_mut() {
+        last.groups += dims.iter().map(|&n| u64::from(n)).product::<u64>();
+        if last.dims == [0; 3] {
+            last.dims = dims;
+        }
     }
 }
 
@@ -274,6 +322,61 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+}
+
+/// With the sums on ([`times`]): a mark of the title's own non-draw work
+/// (copies, barriers, clears, resolves; `crate::list`), whose time otherwise
+/// lies in the stretch of the draw or dispatch before it (Nipeno, PR #289:
+/// it found a 3 ms stretch to be the title's own barriers, not a draw).
+#[inline(always)]
+pub(crate) fn title(list: &HostList, name: &'static str) {
+    if times() {
+        own(list, name);
+    }
+}
+
+/// `LARP_CARD_SPLIT=<hash>,<hash>` (read once).
+fn split_hashes() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        std::env::var("LARP_CARD_SPLIT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    })
+}
+
+/// `LARP_CARD_SPLIT=<hash>,<hash>` with the sums on ([`times`]; Nipeno, PR
+/// #289): the draws of pipelines with one of these programs take a mark just
+/// before the draw call and one just after, so the draw's own time ("...: the
+/// draw") stands apart from what its pipeline's stretch otherwise holds: the
+/// bind's preparation after its mark, the targets made ready, and what the
+/// title records after the draw up to the next pipeline ("...: after the
+/// draw"). Only the named pipelines: a mark around every draw would fill the
+/// lists' marks ([`limit`]). Callers ask [`times`] first.
+pub(crate) fn split(p: &crate::pipeline::host::HostPipeline) -> bool {
+    let hashes = split_hashes();
+    times() && !hashes.is_empty() && p.stages.iter().any(|s| hashes.iter().any(|h| s.shader.hash.eq_ignore_ascii_case(h)))
+}
+
+/// The marks of [`split`]: `after` false just before the draw call, true
+/// just after it.
+pub(crate) fn around_draw(list: &HostList, p: &crate::pipeline::host::HostPipeline, after: bool) {
+    static NAMES: Mutex<Vec<(u64, bool, &'static str)>> = Mutex::new(Vec::new());
+    let raw = p.pso.as_raw() as u64;
+    let key = raw ^ if after { 0x5a5a_0000_0000_0000 } else { 0xa5a5_0000_0000_0000 };
+    mark(list, key, || {
+        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, _, n)) = names.iter().find(|(k, a, _)| *k == raw && *a == after) {
+            return Cow::Borrowed(n);
+        }
+        let n: &'static str =
+            Box::leak(format!("{}: {}", pipeline(p), if after { "after the draw" } else { "the draw" }).into_boxed_str());
+        names.push((raw, after, n));
+        Cow::Borrowed(n)
+    });
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -287,7 +390,7 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = summed() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -295,6 +398,11 @@ fn marked(
     }
     if !m.on {
         return;
+    }
+    // The calls since the last mark are its; past a full list, all its last's.
+    let calls = zones.calls.swap(1, Ordering::Relaxed);
+    if let Some(last) = m.marks.last_mut() {
+        last.calls += calls;
     }
     if m.marks.len() == limit() {
         FULL.fetch_add(1, Ordering::Relaxed);
@@ -305,7 +413,7 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    m.marks.push(Mark { scope, name, calls: 0, groups: 0, dims: [0; 3] });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -324,13 +432,17 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     if !m.on || count == 0 {
         return;
     }
+    let calls = zones.calls.swap(0, Ordering::Relaxed);
+    if let Some(last) = m.marks.last_mut() {
+        last.calls += calls;
+    }
     let Some(stamps) = &m.stamps else {
         return;
     };
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
-    let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed).is_multiple_of(PROBE_EVERY);
+    let probed = summed() && PROBES.fetch_add(1, Ordering::Relaxed).is_multiple_of(PROBE_EVERY);
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -353,7 +465,7 @@ const PROBE_EVERY: u64 = 8;
 static PROBES: AtomicU64 = AtomicU64::new(0);
 
 /// What the measured read-backs took since the last report, per host queue.
-static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0 }) }; 2];
+static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0, calls: 0, groups: 0, dims: [0; 3] }) }; 2];
 
 /// A list of the layer's own ([`layer`]), one recording of it: its one
 /// mark, the host queue that runs it, and where among its submission's
@@ -392,7 +504,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(summed() || larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -427,7 +539,7 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             close_on(list, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
-                && times()
+                && summed()
                 && let Some(host) = crate::host::host()
             {
                 layer.sent = Sending::now(host, crate::queues::GRAPHICS);
@@ -451,7 +563,7 @@ static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
-    if times() {
+    if summed() {
         WAITS[queue].fetch_or(what, Ordering::Relaxed);
     }
 }
@@ -528,6 +640,17 @@ pub(crate) fn title_called() {
     }
 }
 
+/// This thread's last [`title_called`] (0: none), for `LARP_SUBMIT_AHEAD`'s thread, which
+/// sends the call's lists and is told it with [`set_called`].
+pub(crate) fn called_at() -> u64 {
+    CALLED.get()
+}
+
+/// The title's call that the lists this thread sends next came from ([`called_at`]).
+pub(crate) fn set_called(at: u64) {
+    CALLED.set(at);
+}
+
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
@@ -538,7 +661,7 @@ thread_local! {
 /// `queue`: noted at the first of them, for the time between lists
 /// ([`between`]). With the sums on only.
 pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
-    if !times() {
+    if !summed() {
         return;
     }
     if SENT.get().submission == 0 {
@@ -666,7 +789,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
-    if times() {
+    if summed() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
@@ -711,10 +834,15 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
 /// What the card's time by what ran holds of one kind of work on one queue
 /// since the last report: its stretches, their ticks, the longest one's.
 #[derive(Default, Clone, Copy)]
-struct Sum {
-    stretches: u64,
-    ticks: u64,
-    longest: u64,
+pub(crate) struct Sum {
+    pub(crate) stretches: u64,
+    pub(crate) ticks: u64,
+    pub(crate) longest: u64,
+    /// With the profiler ([`Mark`]): calls, dispatch groups, the dimensions
+    /// of the first dispatch seen.
+    pub(crate) calls: u64,
+    pub(crate) groups: u64,
+    pub(crate) dims: [u32; 3],
 }
 
 /// [`Sum`]s by mark name, per host queue.
@@ -723,7 +851,37 @@ static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
+    add_marks(sums.get_or_insert_with(Default::default), marks, t);
+    drop(sums);
+    if !split_hashes().is_empty() {
+        split_ends(queue, marks, t);
+    }
+}
+
+/// `LARP_CARD_SPLIT`: what ends a split draw's "after" stretch, for the
+/// first twelve (the stretch holds what no mark names).
+fn split_ends(queue: usize, marks: &[Mark], t: &[u64]) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    for (k, mark) in marks.iter().enumerate().filter(|(_, m)| m.name.ends_with(": after the draw")) {
+        if SAID.fetch_add(1, Ordering::Relaxed) >= 12 {
+            return;
+        }
+        let ticks = t[k + 1].saturating_sub(t[k]);
+        let next = marks.get(k + 1).map_or("the list's close", |m| m.name.as_ref());
+        tracing::info!(
+            mark = %mark.name,
+            ms = crate::host::host().and_then(|h| h.queue_clock(queue)).map_or(0.0, |(_, hz)| ticks as f64 * 1e3 / hz.max(1) as f64),
+            ended_by = next,
+            mark_in_list = k,
+            marks_in_list = marks.len(),
+            "card split: what ends a split draw's stretch (LARP_CARD_SPLIT)"
+        );
+    }
+}
+
+/// Adds the stretches of `marks` (mark `k` from timestamp `k` to `k + 1`)
+/// to `sums` by their names.
+fn add_marks(sums: &mut std::collections::HashMap<String, Sum>, marks: &[Mark], t: &[u64]) {
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
         let s = match sums.get_mut(mark.name.as_ref()) {
@@ -733,6 +891,11 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+        s.calls += u64::from(mark.calls);
+        s.groups += mark.groups;
+        if s.dims == [0; 3] {
+            s.dims = mark.dims;
+        }
     }
 }
 
@@ -875,10 +1038,18 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
-    if !times() {
+    if !summed() {
+        return;
+    }
+    // The profiler's window: ten seconds, so the report comes every other frame line.
+    let window = prof().then(crate::gpuprof::window);
+    if window == Some(None) {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let full = FULL.swap(0, Ordering::Relaxed) as f64 / frames;
+    let mut rows: Vec<crate::gpuprof::Row> = Vec::new();
+    let mut between_ms = 0.0;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -903,6 +1074,10 @@ pub(crate) fn report() {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
+        }
+        if window.is_some() {
+            between_ms += ms(gaps.all.ticks) / frames;
+            rows.extend(sums.iter().map(|(name, s)| crate::gpuprof::Row::of(format!("{name}{tag}"), s, frames, ms)));
         }
         all.extend(
             sums.into_iter()
@@ -943,6 +1118,29 @@ pub(crate) fn report() {
         let mut read = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
         (read.ticks, read.stretches) = (read.ticks * PROBE_EVERY, read.stretches * PROBE_EVERY);
         gap(read, format!("{BETWEEN}: the lists' read-backs of their timestamps, by one in {PROBE_EVERY} measured{tag}"));
+        // The same parts in one line of their own, for A/Bs of the submit path (`LARP_SUBMIT_AHEAD`).
+        if gaps.all.stretches > 0 {
+            let at = |s: Sum| ms(s.ticks) / frames;
+            tracing::info!(
+                "card idle between lists{tag} (LARP_CARD_TIMES), ms a frame over {frames:.0} frames: {:.3} in all ({:.1} \
+                 stretches, the longest {:.3}); no submission sent yet {:.3} ({:.1} stretches, the longest {:.3}), of it \
+                 before the title's call {:.3} and the layer preparing the call {:.3}; between lists of one submission \
+                 {:.3}; a submission sent and not begun {:.3}; not known {:.3}; the timestamps' own read-backs (this \
+                 measuring's cost, in the parts above) about {:.3}",
+                at(gaps.all),
+                gaps.all.stretches as f64 / frames,
+                ms(gaps.all.longest),
+                at(gaps.unsent),
+                gaps.unsent.stretches as f64 / frames,
+                ms(gaps.unsent.longest),
+                at(gaps.unsent_title),
+                at(gaps.unsent_layer),
+                at(gaps.inside),
+                at(gaps.sent),
+                at(gaps.unknown),
+                at(read),
+            );
+        }
         if queue == crate::queues::GRAPHICS {
             let mut after: Vec<(String, Sum)> = gaps.after.into_iter().collect();
             after.sort_by_key(|(_, s)| std::cmp::Reverse(s.ticks));
@@ -950,6 +1148,12 @@ pub(crate) fn report() {
                 gap(s, format!("{BETWEEN}: a list the queue had and not begun, after {name}"));
             }
         }
+    }
+    if let Some(Some(secs)) = window {
+        crate::gpuprof::log(frames, secs, rows, between_ms, full);
+    }
+    if !times() {
+        return;
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
@@ -966,7 +1170,7 @@ pub(crate) fn report() {
         queues[0].1,
         queues[1].0,
         queues[1].1,
-        FULL.swap(0, Ordering::Relaxed) as f64 / frames,
+        full,
         heaviest.join("; "),
         last_stage.len(),
         draws.join("; ")
@@ -998,8 +1202,50 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
             (false, true) => "draws".to_owned(),
             (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
         };
+        let text = if prof() { profiled(text, p) } else { text };
         Box::leak(text.into_boxed_str())
     }))
+}
+
+/// With the profiler, a pipeline's name ([`pipeline`]): its dispatches
+/// named as such, and tagged where a stage traces rays (ray queries on a
+/// structure) or runs a replacement's code (`crate::shader_replace`).
+fn profiled(text: String, p: &crate::pipeline::host::HostPipeline) -> String {
+    let mut text = if p.compute && !text.starts_with("dispatches") { format!("dispatches: {text}") } else { text };
+    if p.stages.iter().any(|s| s.plan.structures || s.walks_listed || s.heap_structures) {
+        text += " [traces]";
+    }
+    if p.stages.iter().any(|s| s.shader.translated().is_some_and(|t| t.replaced)) {
+        text += " [replaced]";
+    }
+    text
+}
+
+/// With the profiler, what a draw's work goes under: its pipeline
+/// ([`pipeline`]) and its bound targets (`targets`, made at the first
+/// draw of a pipeline and set of targets, `key`).
+/// shortcut: names are kept by key, of resource addresses; a texture made
+/// again at an address in another size or format keeps the old name until
+/// the cache is full and emptied. Good enough for a profile.
+pub(crate) fn drawn(key: u64, p: &crate::pipeline::host::HostPipeline, targets: impl FnOnce() -> String) -> Cow<'static, str> {
+    static NAMES: Mutex<Option<std::collections::HashMap<u64, String>>> = Mutex::new(None);
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let names = names.get_or_insert_with(Default::default);
+    if names.len() >= 1 << 16 {
+        names.clear();
+    }
+    Cow::Owned(names.entry(key).or_insert_with(|| format!("{} @ {}", pipeline(p), targets())).clone())
+}
+
+/// The mark of the title's copies, resolves and clears of targets.
+const COPIES: &str = "copies and clears (the title's)";
+
+/// With the profiler, before the title's copy, resolve or clear of a
+/// target is recorded into `list`: its own stretch.
+pub(crate) fn copies(list: &HostList) {
+    if prof() {
+        own(list, COPIES);
+    }
 }
 
 /// A program's name in a mark: the name the names file gives its hash
@@ -1020,8 +1266,32 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             .collect()
     });
     match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
+        Some(name) if summed() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mark(name: &'static str, calls: u32, groups: u64, dims: [u32; 3]) -> Mark {
+        Mark { scope: None, name: Cow::Borrowed(name), calls, groups, dims }
+    }
+
+    #[test]
+    fn marks_add_up_by_name() {
+        let mut sums = std::collections::HashMap::new();
+        // Mark k runs from timestamp k to k + 1.
+        let marks = [mark("a", 3, 0, [0; 3]), mark("b", 1, 64, [8, 8, 1]), mark("a", 2, 0, [0; 3])];
+        add_marks(&mut sums, &marks, &[100, 110, 140, 145]);
+        add_marks(&mut sums, &[mark("b", 2, 32, [4, 8, 1])], &[0, 20]);
+        let a = sums["a"];
+        assert_eq!((a.stretches, a.ticks, a.longest, a.calls, a.groups), (2, 15, 10, 5, 0));
+        let b = sums["b"];
+        assert_eq!((b.stretches, b.ticks, b.longest, b.calls, b.groups), (2, 50, 30, 3, 96));
+        // The first dispatch's dimensions stay.
+        assert_eq!(b.dims, [8, 8, 1]);
     }
 }

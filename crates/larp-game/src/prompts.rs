@@ -12,8 +12,8 @@
 //! title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -239,10 +239,56 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
+/// Each control's keys, a list a situation.
+type KeyLists = Vec<Vec<(PadControl, Vec<u8>)>>;
+
 /// The keys the keyboard and mouse bind to each control, a list a situation
 /// (`controls.ini`'s sections, or one list for `bindings.ini`): the prompts
-/// show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<Vec<(PadControl, Vec<u8>)>>> = OnceLock::new();
+/// show those in place of the stand-in pad's. Replaceable while the title runs
+/// (an F10 rebind, [`replace_bound_keys`]), after DelusionalWizard/Delusion's
+/// `use_bound_keys` `RwLock` (DelusionFix v1.7.2, `5651802`, GPL-3.0-or-later), itself from
+/// gamingwithhomie/larp and Darner (TrustNo1, GPL-3.0).
+struct KeyStore {
+    lists: RwLock<Option<Arc<KeyLists>>>,
+}
+
+impl KeyStore {
+    const fn new() -> Self {
+        Self { lists: RwLock::new(None) }
+    }
+
+    fn get(&self) -> Option<Arc<KeyLists>> {
+        self.lists.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// `keys` as the store's first lists; `false` (and nothing changes) when it has some.
+    fn first(&self, keys: KeyLists) -> bool {
+        let mut lists = self.lists.write().unwrap_or_else(PoisonError::into_inner);
+        if lists.is_some() {
+            return false;
+        }
+        *lists = Some(Arc::new(keys));
+        true
+    }
+
+    /// `keys` in place of the store's lists; `false` (and nothing changes) when it has none:
+    /// prompts that never showed bound keys do not start to.
+    fn replace(&self, keys: KeyLists) -> bool {
+        let mut lists = self.lists.write().unwrap_or_else(PoisonError::into_inner);
+        if lists.is_none() {
+            return false;
+        }
+        *lists = Some(Arc::new(keys));
+        true
+    }
+
+    /// The keys of `set` (the first list where it has none); `None` without lists.
+    fn set_keys(&self, set: usize) -> Option<Vec<(PadControl, Vec<u8>)>> {
+        self.get().and_then(|lists| lists.get(set).or(lists.first()).cloned())
+    }
+}
+
+static BOUND_KEYS: KeyStore = KeyStore::new();
 
 /// The situation the keyboard is in (an index of [`BOUND_KEYS`]), as the input's poll last said.
 static KEY_CONTEXT: AtomicUsize = AtomicUsize::new(0);
@@ -253,7 +299,15 @@ static KEY_CONTEXT: AtomicUsize = AtomicUsize::new(0);
 /// keys can name (bound to the mouse wheel, or not at all: the right stick is
 /// the mouse) keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<Vec<(PadControl, Vec<u8>)>>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+    BOUND_KEYS.first(keys)
+}
+
+/// The bound keys changed while the title runs (an F10 rebind): prompts loaded from
+/// now on show `keys`. The hook keeps its drawings by the keys they show, so a set
+/// drawn with the old keys is not served again. `false` when the prompts were given
+/// no bound keys at the start (they show the stand-in pad's, or none).
+pub fn replace_bound_keys(keys: Vec<Vec<(PadControl, Vec<u8>)>>) -> bool {
+    BOUND_KEYS.replace(keys)
 }
 
 /// The situation the keyboard is in now: key caps drawn from now on show its keys.
@@ -264,7 +318,13 @@ pub fn set_key_context(context: usize) {
 /// The key caps' set for the situation now: the first situation with the same keys, so
 /// that situations alike share one drawing.
 pub(crate) fn key_set() -> usize {
-    set_of(BOUND_KEYS.get().map_or(&[][..], Vec::as_slice), KEY_CONTEXT.load(Ordering::Relaxed))
+    set_of(BOUND_KEYS.get().as_deref().map_or(&[][..], Vec::as_slice), KEY_CONTEXT.load(Ordering::Relaxed))
+}
+
+/// The keys set `set` shows now (`None`: the stand-in pad's): what a drawing of it is kept by.
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only the Windows hook keeps drawings"))]
+pub(crate) fn set_keys(set: usize) -> Option<Vec<(PadControl, Vec<u8>)>> {
+    BOUND_KEYS.set_keys(set)
 }
 
 /// [`key_set`] of situation `now` among `lists`; 0 for a situation without a list.
@@ -273,8 +333,8 @@ fn set_of(lists: &[Vec<(PadControl, Vec<u8>)>], now: usize) -> usize {
 }
 
 fn input_labels(set: usize, controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    let bound = BOUND_KEYS.get().and_then(|lists| lists.get(set).or(lists.first()));
-    labels_for(bound.map(Vec::as_slice), controls)
+    let bound = BOUND_KEYS.set_keys(set);
+    labels_for(bound.as_deref(), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -1092,6 +1152,25 @@ mod tests {
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
+    }
+
+    /// An F10 rebind swaps the store whole: the new keys from then on, the first lists only
+    /// once, and no keys where the start gave none.
+    #[test]
+    fn the_bound_keys_store_swaps_whole() {
+        use super::KeyStore;
+        let store = KeyStore::new();
+        let sprint = |vk: u8| vec![vec![(PadControl::LeftStick, vec![vk])], vec![(PadControl::A, vec![0x20])]];
+        assert!(!store.replace(sprint(0x10)), "no keys at the start: none later");
+        assert_eq!(store.set_keys(0), None);
+        assert!(store.first(sprint(0x10)));
+        assert!(!store.first(sprint(b'Q')), "the start's keys are given once");
+        assert_eq!(store.set_keys(0), Some(vec![(PadControl::LeftStick, vec![0x10])]));
+        assert!(store.replace(sprint(b'V')));
+        assert_eq!(store.set_keys(0), Some(vec![(PadControl::LeftStick, vec![b'V'])]));
+        assert_eq!(store.set_keys(1), Some(vec![(PadControl::A, vec![0x20])]));
+        // A set the lists do not have shows the first.
+        assert_eq!(store.set_keys(7), store.set_keys(0));
     }
 
     #[test]

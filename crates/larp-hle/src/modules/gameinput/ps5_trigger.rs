@@ -201,6 +201,185 @@ pub(super) fn scaled(effect: Trigger, percent: u8) -> Trigger {
     }
 }
 
+/// StrangerIX's trigger knobs (the F10 DualSense page, live; `ds_*` in settings.ini).
+mod knobs {
+    use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32};
+
+    pub(super) static RESISTANCE: AtomicBool = AtomicBool::new(true);
+    pub(super) static VIBRATION: AtomicBool = AtomicBool::new(true);
+    pub(super) static BRAKE_CLICK: AtomicBool = AtomicBool::new(false);
+    /// Steps added to the title's shapes in a vehicle, by the vehicle producer's class.
+    pub(super) static CLASS: [AtomicI8; 16] = [const { AtomicI8::new(0) }; 16];
+    pub(super) static FOOT: AtomicI8 = AtomicI8::new(0);
+    /// The comfort share (0.1 to 1) as f32 bits; 1.0 by default.
+    pub(super) static COMFORT: AtomicU32 = AtomicU32::new(0x3f80_0000);
+}
+
+/// The PS5 build's "Adaptive Triggers Resistance" and "Adaptive Triggers Vibration" (`ds_trigger_resistance`,
+/// `ds_trigger_buzz`; on by default).
+pub(super) fn set_switches(resistance: Option<bool>, vibration: Option<bool>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(on) = resistance {
+        knobs::RESISTANCE.store(on, Relaxed);
+    }
+    if let Some(on) = vibration {
+        knobs::VIBRATION.store(on, Relaxed);
+    }
+}
+
+/// Steps (-4 to +5) added to the title's shapes in a vehicle of `class` (0 car, 1 plane, 5 bicycle,
+/// 7 motorbike, 9 boat).
+pub(super) fn set_class_force(class: u8, steps: i8) {
+    if let Some(cell) = knobs::CLASS.get(usize::from(class)) {
+        cell.store(steps.clamp(-4, 5), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The force on foot (-3 to +4), in proportion to the title's.
+pub(super) fn set_foot_force(steps: i8) {
+    knobs::FOOT.store(steps.clamp(-3, 4), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The L2 click at 30-50% in a vehicle when the title sends no brake shape (`ds_brake_click`, off by default).
+pub(super) fn set_brake_click(on: bool) {
+    knobs::BRAKE_CLICK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The share (0.1 to 1) of every vibration the hand feels (`ds_comfort`): the motors, the haptics and, half
+/// as much, the triggers' buzz.
+pub(super) fn set_comfort(share: f32) {
+    let share = if share.is_finite() { share.clamp(0.1, 1.0) } else { 1.0 };
+    knobs::COMFORT.store(share.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn comfort() -> f32 {
+    f32::from_bits(knobs::COMFORT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether the title's trigger rumble levels (`SetRumble`'s) reach the pad: the vibration switch.
+pub(super) fn vibration_on() -> bool {
+    knobs::VIBRATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The knobs as they stand, with `percent` the trigger strength (`ds_trigger_strength`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Knobs {
+    pub resistance: bool,
+    pub vibration: bool,
+    pub class: [i8; 16],
+    pub foot: i8,
+    pub brake_click: bool,
+    pub percent: u8,
+    pub comfort: f32,
+}
+
+impl Knobs {
+    pub(super) fn now(percent: u8) -> Knobs {
+        Knobs {
+            resistance: knobs::RESISTANCE.load(std::sync::atomic::Ordering::Relaxed),
+            vibration: vibration_on(),
+            class: std::array::from_fn(|i| knobs::CLASS[i].load(std::sync::atomic::Ordering::Relaxed)),
+            foot: knobs::FOOT.load(std::sync::atomic::Ordering::Relaxed),
+            brake_click: knobs::BRAKE_CLICK.load(std::sync::atomic::Ordering::Relaxed),
+            percent,
+            comfort: comfort(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for Knobs {
+    /// The defaults: the console's.
+    fn default() -> Knobs {
+        Knobs { resistance: true, vibration: true, class: [0; 16], foot: 0, brake_click: false, percent: 100, comfort: 1.0 }
+    }
+}
+
+/// A force step `s` (1-8) with `add` (-3 to +4) on foot: proportional, up to twice the title's at +4 (a
+/// pistol's 2 becomes 4, a rifle's 5 the pad's 8), a quarter at -3. A step that was set stays at least 1.
+fn stronger(s: u8, add: i8) -> u8 {
+    if s == 0 || add == 0 {
+        return s;
+    }
+    let s = f32::from(s.min(8));
+    (s * (1.0 + f32::from(add.clamp(-3, 4)) / 4.0)).round().clamp(1.0, 8.0) as u8
+}
+
+/// A force step `s` (1-8) with `add` (-4 to +5) steps more, in a vehicle: the title's car steps are small
+/// (its brake point 2-3, its R2 notch 1) and in proportion would hardly grow. A step that was set stays at
+/// least 1.
+fn added(s: u8, add: i8) -> u8 {
+    if s == 0 { 0 } else { (i16::from(s) + i16::from(add)).clamp(1, 8) as u8 }
+}
+
+/// A trigger vibration's amplitude at half the comfort cut.
+fn soften(a: u8, comfort: f32) -> u8 {
+    if a == 0 {
+        return 0;
+    }
+    (f32::from(a) * (0.5 + 0.5 * comfort)).round().clamp(1.0, 8.0) as u8
+}
+
+/// The effect the pad gets on `target` (2 L2, 3 R2) for the title's own (`None`: released), in a vehicle of
+/// `vehicle`'s class or on foot (StrangerIX, from Darner's PS5 handling): `None` for no effect.
+pub(super) fn shaped(title: Option<Trigger>, target: u32, vehicle: Option<u8>, k: &Knobs) -> Option<Trigger> {
+    let effect = match vehicle {
+        Some(class) => in_vehicle(title, target, class, k),
+        None => finish(title?, k.foot, false, k),
+    };
+    (effect != Trigger::Off).then_some(effect)
+}
+
+/// In a vehicle: the title's shapes (its brake point, its speed-limit notch) with the class's added steps;
+/// its even light hold as one gets in and out (1 in every zone) as it is; with the brake click, L2 without a
+/// shape of the title's gets a step at 30-50% (brake up to it for a clean stop, past it to lock the wheels).
+fn in_vehicle(title: Option<Trigger>, target: u32, class: u8, k: &Knobs) -> Trigger {
+    let add = k.class.get(usize::from(class)).copied().unwrap_or(0);
+    match title {
+        Some(Trigger::MultiFeedback(s)) if s.iter().all(|&v| v == s[0]) && s[0] <= 1 => {
+            finish(Trigger::MultiFeedback(s), 0, true, k)
+        }
+        None | Some(Trigger::Off) if target == 2 && k.brake_click => {
+            let mut z = [0u8; 10];
+            z[3] = added(2, add);
+            z[4] = added(3, add);
+            finish(Trigger::MultiFeedback(z), 0, true, k)
+        }
+        None | Some(Trigger::Off) => Trigger::Off,
+        Some(e) => finish(e, add, true, k),
+    }
+}
+
+/// The PS5's resistance and vibration switches, `add` steps (added to each step, or in proportion), then
+/// `ds_trigger_strength` ([`scaled`]); a vibration's amplitude at half the comfort cut.
+fn finish(effect: Trigger, add: i8, additive: bool, k: &Knobs) -> Trigger {
+    use Trigger::*;
+    let resistance = matches!(effect, Feedback { .. } | Weapon { .. } | MultiFeedback(_) | Slope { .. });
+    let vibration = matches!(effect, Vibration { .. } | MultiVibration { .. });
+    if (resistance && !k.resistance) || (vibration && !k.vibration) {
+        return Off;
+    }
+    let up = |s: u8| if additive { added(s, add) } else { stronger(s, add) };
+    let stepped = match effect {
+        Feedback { position, strength } => Feedback { position, strength: up(strength) },
+        Weapon { start, end, strength } => Weapon { start, end, strength: up(strength) },
+        MultiFeedback(z) => MultiFeedback(z.map(up)),
+        Slope { start, end, start_strength, end_strength } => {
+            Slope { start, end, start_strength: up(start_strength), end_strength: up(end_strength) }
+        }
+        other => other,
+    };
+    match scaled(stepped, k.percent) {
+        Vibration { position, amplitude, frequency } => {
+            Vibration { position, amplitude: soften(amplitude, k.comfort), frequency }
+        }
+        MultiVibration { frequency, amplitudes } => {
+            MultiVibration { frequency, amplitudes: amplitudes.map(|a| soften(a, k.comfort)) }
+        }
+        other => other,
+    }
+}
+
 /// The trigger effect of `kind` with the values `v` (the object from +0x10),
 /// `None` for a kind that is not a trigger's.
 pub(super) fn decode(kind: i32, v: &[u8; 16]) -> Option<Trigger> {
@@ -329,6 +508,61 @@ mod tests {
         assert_eq!(scaled(Trigger::Off, 25), Trigger::Off);
         // Scaled, the effect still encodes as the pad's form, with the lower force.
         assert_eq!(encode(scaled(w, 50))[3], 3);
+    }
+
+    #[test]
+    fn the_knobs_shape_the_titles_effects() {
+        let k = Knobs::default();
+        let rifle = Trigger::Weapon { start: 2, end: 6, strength: 5 };
+        // At the defaults, on foot and in a vehicle, the title's effect as it is.
+        assert_eq!(shaped(Some(rifle), 3, None, &k), Some(rifle));
+        assert_eq!(shaped(Some(rifle), 3, Some(0), &k), Some(rifle));
+        assert_eq!(shaped(None, 2, Some(0), &k), None);
+        // On foot +4: double, up to the pad's 8; -3 a quarter, at least 1.
+        let foot = Knobs { foot: 4, ..k };
+        assert_eq!(shaped(Some(rifle), 3, None, &foot), Some(Trigger::Weapon { start: 2, end: 6, strength: 8 }));
+        let light = Knobs { foot: -3, ..k };
+        assert_eq!(shaped(Some(rifle), 3, None, &light), Some(Trigger::Weapon { start: 2, end: 6, strength: 1 }));
+        // Cars +5: steps added to the brake point, not to the even entry hold.
+        let mut cars = k;
+        cars.class[0] = 5;
+        let brake = Trigger::MultiFeedback([0, 0, 0, 2, 3, 5, 5, 3, 2, 2]);
+        assert_eq!(
+            shaped(Some(brake), 2, Some(0), &cars),
+            Some(Trigger::MultiFeedback([0, 0, 0, 7, 8, 8, 8, 8, 7, 7]))
+        );
+        let entry = Trigger::MultiFeedback([1; 10]);
+        assert_eq!(shaped(Some(entry), 2, Some(0), &cars), Some(entry));
+        // A boat (class 9) keeps its own +0.
+        assert_eq!(shaped(Some(brake), 2, Some(9), &cars), Some(brake));
+        // The brake click on L2 alone, where the title sends nothing.
+        let click = Knobs { brake_click: true, ..k };
+        assert_eq!(
+            shaped(None, 2, Some(0), &click),
+            Some(Trigger::MultiFeedback([0, 0, 0, 2, 3, 0, 0, 0, 0, 0]))
+        );
+        assert_eq!(shaped(None, 3, Some(0), &click), None);
+        assert_eq!(shaped(None, 2, None, &click), None);
+    }
+
+    #[test]
+    fn the_switches_strength_and_comfort_apply() {
+        let k = Knobs::default();
+        let rifle = Trigger::Weapon { start: 2, end: 6, strength: 8 };
+        let buzz = Trigger::Vibration { position: 0, amplitude: 8, frequency: 30 };
+        assert_eq!(shaped(Some(rifle), 3, None, &Knobs { resistance: false, ..k }), None);
+        assert_eq!(shaped(Some(buzz), 3, None, &Knobs { resistance: false, ..k }), Some(buzz));
+        assert_eq!(shaped(Some(buzz), 3, None, &Knobs { vibration: false, ..k }), None);
+        // `ds_trigger_strength` still scales.
+        assert_eq!(
+            shaped(Some(rifle), 3, None, &Knobs { percent: 50, ..k }),
+            Some(Trigger::Weapon { start: 2, end: 6, strength: 4 })
+        );
+        // Comfort 50%: the buzz at three quarters.
+        assert_eq!(
+            shaped(Some(buzz), 3, None, &Knobs { comfort: 0.5, ..k }),
+            Some(Trigger::Vibration { position: 0, amplitude: 6, frequency: 30 })
+        );
     }
 
     #[test]

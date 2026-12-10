@@ -73,6 +73,10 @@ use crate::{HleModule, hle_export};
 #[path = "recordside.rs"]
 mod recordside;
 
+// `LARP_CORES=spread`: console processors on different host cores first.
+#[path = "spreadcores.rs"]
+mod spreadcores;
+
 /// `GROUP_AFFINITY`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -212,6 +216,8 @@ fn better() -> Option<u64> {
 enum Mode {
     Fast,
     Title,
+    /// `LARP_CORES=spread` ([`spreadcores`]): as `Title`, by another order.
+    Spread,
     Free,
 }
 
@@ -221,6 +227,7 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("title") => Mode::Title,
+            Ok("spread") => Mode::Spread,
             Ok("free") => Mode::Free,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
@@ -431,6 +438,13 @@ fn frame_thread() {
     bind(current_thread(), Side::Layer);
 }
 
+/// Whether the calling thread is one of the frame threads `recordside` sorted
+/// (the title's main, render, recording, submit and job threads, the layer's
+/// frame threads); false where it is not sorted (`LARP_RECORD_SIDE=0`).
+pub(crate) fn frame_thread_now() -> bool {
+    recordside::frame_thread_now()
+}
+
 /// The processors `LARP_RECORD_SIDE=1`'s reserve keeps for the record side,
 /// while it is live (the XMA decoder's line in `audio` says how often the
 /// decoder ran on them); `None` otherwise.
@@ -636,7 +650,11 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    let placed = match mode() {
+        Mode::Title => placed(asked.mask as u64),
+        Mode::Spread => spreadcores::placed(asked.mask as u64),
+        _ => Placed::Dropped,
+    };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {

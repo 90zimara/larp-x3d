@@ -28,11 +28,18 @@ macro_rules! assert_layout {
     }};
 }
 
+/// The default sound output device in the log (1.3).
+pub mod audio_watch;
+/// Which camera director the title renders through (`LARP_CAMERA_DIRECTOR`; after Delusion).
+pub mod camdirector;
 pub mod exitgame;
 pub mod firstperson;
 mod host;
 /// Panic catch around our part of a hook (cnf-extras; used by `recguard`).
 pub mod hookguard;
+pub mod joinwake;
+/// `LARP_KEEP_AWAKE=1`: the screen on and the PC awake while the game runs (DILIH port, 1.3).
+pub mod keepawake;
 pub mod modules;
 pub mod mouselook;
 pub mod native;
@@ -41,11 +48,16 @@ mod registry;
 pub mod rainrange;
 /// `LARP_RECSET_GUARD=report|1` (cnf-extras): the record-set 16-bit overflow guard.
 pub mod recguard;
+/// PR #248's and PR #282's (sov87) ray-tracing tuning, each part off unless asked (`rt_clarity`,
+/// `gi_high_plus`, `LARP_RT_Q3_NAN_GUARD`, `LARP_GI_ULTRA_PROBES`).
+pub mod rt_clarity;
 pub mod runtime;
 pub mod settings;
+pub mod spatial_fallback;
 /// `LARP_FEED_ON_STALL=report|1` (cnf-extras): the title's watchdog fed while a wait of ours is open.
 pub mod stallfeed;
 pub mod vehicle;
+pub mod world;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

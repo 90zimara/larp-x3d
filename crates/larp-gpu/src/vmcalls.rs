@@ -84,7 +84,9 @@ pub(crate) enum Phase {
     Refresh,
     /// Snapshots of ranges shaders may write.
     Snapshot,
-    /// Sending changed ranges of card copies up, and settles for it.
+    /// Sending changed ranges of card copies up, and settles for it (the
+    /// pieces' uploads, the card copies' sends: `Host::card_before`); the
+    /// stages below are split off it.
     CardBefore,
     /// Waiting for the card.
     Card,
@@ -121,9 +123,20 @@ pub(crate) enum Phase {
     /// (`Shadow::writing`), as the lists' steps come; [`Phase::Snapshot`]
     /// is then the taking of the snapshots alone.
     Declare,
+    /// Split off [`Phase::CardBefore`] ([`stage`]): textures' uploads and the
+    /// buffer objects used under an open write lock.
+    Uploads,
+    /// Split off [`Phase::CardBefore`]: buffer objects', taken buffers' and
+    /// the fed heap's copies recorded and sent on the copy queue.
+    CopyQueue,
+    /// Split off [`Phase::CardBefore`]: the lists to the card (the host's
+    /// `ExecuteCommandLists`, its signal).
+    Execute,
+    /// Split off [`Phase::CardBefore`]: after the lists went to the card.
+    After,
 }
 #[cfg(feature = "diagnostics")]
-const PHASES: usize = 16;
+const PHASES: usize = 20;
 #[cfg(feature = "diagnostics")]
 const PHASE_NAMES: [&str; PHASES] = [
     "outside submissions (all threads)",
@@ -142,6 +155,10 @@ const PHASE_NAMES: [&str; PHASES] = [
     "submission: refreshes, flushes spread over threads",
     "submission: steps of ours, title buffer copies and fills on the CPU",
     "submission: shader-written ranges declared",
+    "submission: texture uploads and open-lock objects sent up",
+    "submission: copy queue copies recorded and sent",
+    "submission: lists to the card (the host's ExecuteCommandLists)",
+    "submission: after the lists went to the card",
 ];
 
 #[cfg(feature = "diagnostics")]
@@ -325,6 +342,21 @@ pub(crate) fn enter(p: Phase) -> Entered {
         let _ = p;
         Entered()
     }
+}
+
+/// A submission's stage (`crate::submitzones::to`): its phase, for those
+/// split off [`Phase::CardBefore`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stage(place: crate::submitzones::Place) {
+    use crate::submitzones::Place as S;
+    set(match place {
+        S::TextureSend => Phase::Uploads,
+        S::SmallSend => Phase::CopyQueue,
+        S::CardBefore => Phase::CardBefore,
+        S::Execute => Phase::Execute,
+        S::After => Phase::After,
+        _ => return,
+    });
 }
 
 /// The submitting thread goes on to phase `p` (in place of the one it is in).

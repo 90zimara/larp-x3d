@@ -204,6 +204,6 @@ mod tests {
         // 16 units at 1080p (x1.2) and at 4K (x2.4): twice the pixels, not a scaled bitmap.
         let (a, b) = (glyph(Face::Title, 16.0 * 1.2, 'H').unwrap(), glyph(Face::Title, 16.0 * 2.4, 'H').unwrap());
         assert!(b.height + 2 >= 2 * a.height && b.height <= 2 * a.height + 2);
-        assert!(b.coverage.iter().any(|&c| c == 255));
+        assert!(b.coverage.contains(&255));
     }
 }

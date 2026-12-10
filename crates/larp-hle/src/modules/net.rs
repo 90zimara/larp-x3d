@@ -15,13 +15,19 @@
 //!   downloads) fails with `ERROR_WINHTTP_AUTODETECTION_FAILED`.
 //! * A bind to all interfaces is narrowed to loopback, so nothing on the
 //!   network can connect in.
+//! * The title's crash reporter gets no minidump (`dbghelp!MiniDumpWriteDump`
+//!   fails): the dump, tens of MB on `T:\`, is only made to be uploaded.
+//!
+//! Each refused host is logged once: `network: the title's request to <host>
+//! refused (offline)`. `LARP_TITLE_NETWORK=1` (testing only) lets connects,
+//! lookups and the minidump through; proxies and binds stay as above.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use windows_sys::Win32::Foundation::SetLastError;
 
@@ -37,6 +43,7 @@ const WSASERVICE_NOT_FOUND: i32 = 10108;
 const WSAHOST_NOT_FOUND: i32 = 11001;
 const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
 const ERROR_WINHTTP_AUTODETECTION_FAILED: u32 = 12180;
+const ERROR_NOT_SUPPORTED: u32 = 50;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 23;
 const NI_NUMERICHOST: i32 = 0x02;
@@ -73,6 +80,33 @@ fn once(what: &'static str, destination: String) {
     if !seen.iter().any(|(w, d)| *w == what && *d == destination) {
         tracing::debug!(%destination, "network: {what}");
         seen.push((what, destination));
+    }
+}
+
+/// False with `LARP_TITLE_NETWORK=1`: the title may reach the network.
+fn offline() -> bool {
+    static OFFLINE: LazyLock<bool> = LazyLock::new(|| {
+        let online = std::env::var("LARP_TITLE_NETWORK").is_ok_and(|v| v.trim() == "1");
+        if online {
+            tracing::warn!(
+                "LARP_TITLE_NETWORK=1: the title may reach the network and its crash reporter may upload (testing only)"
+            );
+        }
+        !online
+    });
+    *OFFLINE
+}
+
+/// Logs a refused host once (whatever was asked of it; no payload, ever).
+fn refused(what: &'static str, host: String) {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&host) {
+        tracing::info!(
+            what,
+            "network: the title's request to {host} refused (offline)"
+        );
+        seen.push(host);
     }
 }
 
@@ -147,8 +181,9 @@ fn shown(addr: Option<impl ToString>) -> String {
 fn reachable(what: &'static str, addr: *const u8, len: i32) -> bool {
     match socket_addr(addr, len) {
         Some(a) if loopback(a.ip()) => true,
+        _ if !offline() => true,
         a => {
-            once(what, shown(a));
+            refused(what, shown(a));
             wsa_error(WSAENETUNREACH);
             false
         }
@@ -159,9 +194,9 @@ fn reachable(what: &'static str, addr: *const u8, len: i32) -> bool {
 /// (`WSAHOST_NOT_FOUND`), an address a route (`WSAENETUNREACH`).
 fn reachable_name(name: Option<String>) -> bool {
     match name {
-        Some(name) if !loopback_name(&name) => {
+        Some(name) if offline() && !loopback_name(&name) => {
             let literal = name.parse::<IpAddr>().is_ok();
-            once("connect blocked", name);
+            refused("connect blocked", name);
             wsa_error(if literal {
                 WSAENETUNREACH
             } else {
@@ -179,11 +214,12 @@ fn reachable_name(name: Option<String>) -> bool {
 fn resolvable(name: Option<String>) -> bool {
     match name {
         Some(name)
-            if !(name.is_empty()
-                || name.eq_ignore_ascii_case("localhost")
-                || name.parse::<IpAddr>().is_ok()) =>
+            if offline()
+                && !(name.is_empty()
+                    || name.eq_ignore_ascii_case("localhost")
+                    || name.parse::<IpAddr>().is_ok()) =>
         {
-            once("name lookup blocked", name);
+            refused("name lookup blocked", name);
             wsa_error(WSAHOST_NOT_FOUND);
             false
         }
@@ -195,8 +231,9 @@ fn resolvable(name: Option<String>) -> bool {
 fn reverse_resolvable(ip: Option<IpAddr>) -> bool {
     match ip {
         Some(ip) if loopback(ip) => true,
+        _ if !offline() => true,
         ip => {
-            once("reverse lookup blocked", shown(ip));
+            refused("reverse lookup blocked", shown(ip));
             false
         }
     }
@@ -537,6 +574,21 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
 
 // Forward lookups.
 
+/// `LARP_NET_CLEAR_RESULT=1` (off by default; read once): a blocked
+/// address lookup also writes null to the caller's result pointer, as
+/// Windows' own failing lookups do; without it the pointer is left as the
+/// caller had it, and a caller that frees the result of a failed lookup
+/// (`freeaddrinfo` on what it holds) frees garbage. From the earlier DILIH
+/// runtime (2d34e466b).
+fn blocked_lookup(result: *mut *mut c_void) -> i32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("LARP_NET_CLEAR_RESULT").is_some_and(|v| v == "1")) && !result.is_null() {
+        // SAFETY: the caller's out pointer for the lookup's result.
+        unsafe { result.write(std::ptr::null_mut()) };
+    }
+    WSAHOST_NOT_FOUND
+}
+
 pub extern "system" fn getaddrinfo(
     node: *const c_char,
     service: *const c_char,
@@ -544,7 +596,7 @@ pub extern "system" fn getaddrinfo(
     result: *mut *mut c_void,
 ) -> i32 {
     if !resolvable(narrow(node)) {
-        return WSAHOST_NOT_FOUND;
+        return blocked_lookup(result);
     }
     host!("ws2_32.dll", "getaddrinfo": extern "system" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> i32)(
         node, service, hints, result,
@@ -558,7 +610,7 @@ pub extern "system" fn GetAddrInfoW(
     result: *mut *mut c_void,
 ) -> i32 {
     if !resolvable(wide(node)) {
-        return WSAHOST_NOT_FOUND;
+        return blocked_lookup(result);
     }
     host!("ws2_32.dll", "GetAddrInfoW": extern "system" fn(*const u16, *const u16, *const c_void, *mut *mut c_void) -> i32)(
         node, service, hints, result,
@@ -578,7 +630,7 @@ pub extern "system" fn GetAddrInfoExA(
     handle: *mut Handle,
 ) -> i32 {
     if !resolvable(narrow(name)) {
-        return WSAHOST_NOT_FOUND;
+        return blocked_lookup(result);
     }
     host!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
         name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle,
@@ -598,7 +650,7 @@ pub extern "system" fn GetAddrInfoExW(
     handle: *mut Handle,
 ) -> i32 {
     if !resolvable(wide(name)) {
-        return WSAHOST_NOT_FOUND;
+        return blocked_lookup(result);
     }
     host!("ws2_32.dll", "GetAddrInfoExW": extern "system" fn(*const u16, *const u16, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
         name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle,
@@ -725,9 +777,10 @@ pub extern "system" fn WinHttpConnect(
     reserved: u32,
 ) -> Handle {
     if let Some(name) = wide(server)
+        && offline()
         && !loopback_name(&name)
     {
-        once("HTTP connection blocked", format!("{name}:{port}"));
+        refused("HTTP connection blocked", name);
         // SAFETY: no pointers.
         unsafe { SetLastError(ERROR_WINHTTP_CANNOT_CONNECT) };
         return std::ptr::null_mut();
@@ -826,6 +879,33 @@ pub extern "system" fn WinHttpGetProxySettingsEx(
     no_auto_proxy()
 }
 
+// The title's crash reporter.
+
+/// The title's crash reporter writes a full minidump (30 to 50 MB) only to
+/// upload it; offline it fails as a dump the system cannot write. larp's own
+/// crash lines (registers, stack) are in the log before this.
+pub extern "system" fn MiniDumpWriteDump(
+    process: Handle,
+    pid: u32,
+    file: Handle,
+    kind: u32,
+    exception: *const c_void,
+    user: *const c_void,
+    callback: *const c_void,
+) -> i32 {
+    if offline() {
+        tracing::info!(
+            "network: the title's crash reporter's minidump not written (offline; larp's own crash lines are above)"
+        );
+        // SAFETY: no pointers.
+        unsafe { SetLastError(ERROR_NOT_SUPPORTED) };
+        return 0;
+    }
+    host!("dbghelp.dll", "MiniDumpWriteDump": extern "system" fn(Handle, u32, Handle, u32, *const c_void, *const c_void, *const c_void) -> i32)(
+        process, pid, file, kind, exception, user, callback,
+    )
+}
+
 /// Winsock imports by ordinal; the Winsock 1.1 numbers are fixed.
 fn ordinal(name: &'static str, f: usize) -> HleExport {
     HleExport { name, address: f }
@@ -834,7 +914,7 @@ fn ordinal(name: &'static str, f: usize) -> HleExport {
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "net",
-        dlls: &["ws2_32.dll", "winhttp.dll"],
+        dlls: &["ws2_32.dll", "winhttp.dll", "dbghelp.dll"],
         exports: vec![
             hle_export!(connect),
             hle_export!(WSAConnect),
@@ -867,6 +947,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WinHttpGetProxyForUrlEx),
             hle_export!(WinHttpGetProxyForUrlEx2),
             hle_export!(WinHttpGetProxySettingsEx),
+            hle_export!(MiniDumpWriteDump),
             ordinal("#2", bind as *const () as usize),
             ordinal("#4", connect as *const () as usize),
             ordinal("#20", sendto as *const () as usize),
@@ -875,5 +956,37 @@ pub(crate) fn module() -> HleModule {
             ordinal("#102", WSAAsyncGetHostByAddr as *const () as usize),
             ordinal("#103", WSAAsyncGetHostByName as *const () as usize),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loopback_name;
+
+    #[test]
+    fn only_loopback_hosts_pass() {
+        for host in [
+            "localhost",
+            "LocalHost",
+            "127.0.0.1",
+            "127.8.9.10",
+            "::1",
+            "[::1]",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(loopback_name(host), "{host}");
+        }
+        for host in [
+            "submit.backtrace.io",
+            "paradise.sp.backtrace.io",
+            "localhost.backtrace.io",
+            "127.0.0.1.backtrace.io",
+            "8.8.8.8",
+            "[2001:db8::1]",
+            "0.0.0.0",
+            "",
+        ] {
+            assert!(!loopback_name(host), "{host}");
+        }
     }
 }

@@ -210,11 +210,11 @@ pub(crate) fn end_origin(class: Class, origin: usize, why: Ended) {
             .map(|(&start, _)| start)
             .collect()
     };
-    if mine(&*finals()).is_empty() {
+    if mine(&finals()).is_empty() {
         return;
     }
     let mut map = finals_mut();
-    let starts = mine(&*map);
+    let starts = mine(&map);
     let gone: Vec<Arc<Final>> = starts.iter().filter_map(|s| map.remove(s)).collect();
     drop(map);
     gone_for(&gone, why);

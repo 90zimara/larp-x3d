@@ -70,6 +70,33 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// A reference of the layer's own to a [`Fence`], held while a queue holds a wait or a signal of
+/// it (or a signal behind the flights): the title may release its own reference first, and the
+/// fence is freed with the last (larpcity/larp #3033, egemego; GPL-3.0-or-later).
+pub(crate) struct FenceRef(usize);
+
+impl FenceRef {
+    /// Takes a reference of its own to `this`, a live fence.
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+
+    pub(crate) fn addr(&self) -> usize {
+        self.0
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.as_this());
+    }
+}
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = larp_tracy::zone_fine!("fence: completed value");
@@ -95,6 +122,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         // settled, which sets it.
         if crate::host::late() {
             drop(waiters);
+            // `LARP_SUBMIT_AHEAD`: the signal may be in a call not run yet.
+            crate::submitahead::drain(crate::submitahead::Drain::Fence);
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;

@@ -505,6 +505,7 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -564,6 +565,7 @@ fn twin_texture(
         }
         texture.map(|texture| {
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -2362,6 +2364,9 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                    crate::residency::set_resource(&host.device, &t, priority);
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
@@ -2545,9 +2550,14 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
-            crate::host::retire(host);
-            if let Some(twin) = twin {
-                crate::host::retire(twin);
+            if crate::perf_flags::submit_trims() {
+                // (`LARP_SUBMIT_TRIMS=1`: one reaper entry, PR #272)
+                crate::host::retire_release(0, (host, twin));
+            } else {
+                crate::host::retire(host);
+                if let Some(twin) = twin {
+                    crate::host::retire(twin);
+                }
             }
         }
         if let Backing::Address(at) = self.backing {
@@ -3117,6 +3127,55 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    if !texture_at_cache_on() {
+        return texture_at_table(address, desc);
+    }
+    thread_local! {
+        static SEEN: std::cell::RefCell<TextureAtCache> = std::cell::RefCell::new(TextureAtCache::default());
+    }
+    SEEN.with(|s| s.borrow_mut().get_or_insert_with(address, desc, |a, d| texture_at_table(a, d).map(|p| p as usize)))
+        .map(|r| r as This)
+}
+
+/// `LARP_TEXTURE_AT_CACHE=1` (off by default; larpcity/larp v1.2.6-rc.1): each
+/// thread keeps what [`texture_at`] found by `(address, desc)` as asked, so a
+/// repeat takes no table lock. Sound because [`PLACED_TEXTURES`] keeps every
+/// entry for the run; keyed by the raw description, so a hit is one this
+/// thread already counted for `placed_filler_twins`.
+fn texture_at_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_TEXTURE_AT_CACHE"))
+}
+
+/// The most entries a thread's [`TextureAtCache`] holds before it starts over.
+const TEXTURE_AT_TLS_MAX: usize = 16_384;
+
+#[derive(Default)]
+struct TextureAtCache {
+    entries: crate::host::FastMap<(u64, [u32; 14]), usize>,
+}
+
+impl TextureAtCache {
+    fn get_or_insert_with(
+        &mut self,
+        address: u64,
+        desc: &[u32; 14],
+        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
+    ) -> Option<usize> {
+        if let Some(&r) = self.entries.get(&(address, *desc)) {
+            return Some(r);
+        }
+        let r = lookup(address, desc)?;
+        if self.entries.len() >= TEXTURE_AT_TLS_MAX {
+            self.entries.clear();
+        }
+        self.entries.insert((address, *desc), r);
+        Some(r)
+    }
+}
+
+/// [`texture_at`] from the shared [`PLACED_TEXTURES`] table.
+fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     let raw = *desc;
     let key = placed_desc_key(desc);
     let desc = &key;
@@ -3400,3 +3459,25 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod texture_at_cache_tests {
+    use super::{TEXTURE_AT_TLS_MAX, TextureAtCache};
+
+    #[test]
+    fn a_hit_skips_the_table_a_miss_is_not_kept_and_a_full_cache_starts_over() {
+        let mut c = TextureAtCache::default();
+        let d = [7u32; 14];
+        assert_eq!(c.get_or_insert_with(1, &d, |_, _| Some(10)), Some(10));
+        assert_eq!(c.get_or_insert_with(1, &d, |_, _| unreachable!()), Some(10));
+        // Another description at the same address is its own entry.
+        assert_eq!(c.get_or_insert_with(1, &[8; 14], |_, _| Some(11)), Some(11));
+        // Nothing found is asked again next time.
+        assert_eq!(c.get_or_insert_with(2, &d, |_, _| None), None);
+        assert_eq!(c.get_or_insert_with(2, &d, |_, _| Some(12)), Some(12));
+        for a in 0..TEXTURE_AT_TLS_MAX as u64 * 2 {
+            c.get_or_insert_with(100 + a, &d, |a, _| Some(a as usize));
+            assert!(c.entries.len() <= TEXTURE_AT_TLS_MAX);
+        }
+    }
+}

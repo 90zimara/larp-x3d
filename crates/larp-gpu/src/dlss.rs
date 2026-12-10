@@ -56,10 +56,21 @@ use crate::object::This;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
-/// `LARP_UPSCALER=off` leaves the title's own, unhooked.
+/// `LARP_UPSCALER=off` (or `0`, the same choice in the settings table,
+/// `larp_game::settings`, which reads a number as the choice of that value)
+/// leaves the title's own, unhooked.
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+    *ON.get_or_init(|| upscaler_value_wanted(std::env::var("LARP_UPSCALER").ok().as_deref()))
+}
+
+/// Whether a `LARP_UPSCALER` value leaves the title's upscaler hooked
+/// (Nipeno, PR #289: `0` was taken as on here while the settings read it as off).
+fn upscaler_value_wanted(value: Option<&str>) -> bool {
+    value.is_none_or(|v| {
+        let v = v.trim();
+        !(v.eq_ignore_ascii_case("off") || v == "0")
+    })
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR, and DLSS Ray
@@ -148,7 +159,93 @@ fn pick(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
 }
 
 fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    asked_as(asked_upscaler(), ASKED_SCALE.load(Relaxed), own_bits())
+}
+
+/// The title's own size, two thirds of the output's, as an `f32`'s bits: its temporal pass's scene
+/// scale in the image as it ships.
+const OWN_SCALE: u32 = (2.0f32 / 3.0).to_bits();
+
+/// The render size while the title's own upscaler answers (its temporal anti-aliasing,
+/// `CS_TAA2_Resolve`, which resolves and scales the scene up to the output), as a part of the
+/// output size: the settings' "Render scale (upscaler off)" (`scaling_mode`), an `f32`'s bits; 0
+/// for the title's own ([`OWN_DEFAULT`]). Taken at the title's frame reset as the rest of what is
+/// asked; `apps/larp` `temporal_scale` writes it into the title's scene scale there.
+static ASKED_OWN_SCALE: AtomicU32 = AtomicU32::new(0);
+
+/// The title's own scene scale as the image held it at the start: two thirds, or the most a
+/// native ultrawide output renders (`apps/larp` `ultrawide_output`).
+static OWN_DEFAULT: AtomicU32 = AtomicU32::new(OWN_SCALE);
+
+/// The scale's bits asked for the title's own upscaler: the one chosen, else its own.
+fn own_bits() -> u32 {
+    match ASKED_OWN_SCALE.load(Relaxed) {
+        0 => OWN_DEFAULT.load(Relaxed),
+        bits => bits,
+    }
+}
+
+/// What is asked for, as [`TAKEN`] holds it, from `upscaler`, the scale's bits for DLSS or FSR
+/// (`scale`) and for the title's own (`own`). Only the scale of the upscaler asked is part of it:
+/// Upscaler mode changed with the upscaler off asks for no frame reset (larp-dilih 1.3: it flashed
+/// the screen) and is taken once DLSS or FSR is; the render scale for the title's own, changed
+/// with it off, likewise.
+fn asked_as(upscaler: u32, scale: u32, own: u32) -> u64 {
+    let scale = if upscaler == OWN { own } else { scale };
+    u64::from(scale) | u64::from(upscaler) << UPSCALER_SHIFT
+}
+
+/// Asks for the render size while the title's own upscaler answers (Upscaler off): `scale` of the
+/// output size each side (0.33 to 1.0; 1.0 is native, the output's size), `None` for the title's
+/// own (two thirds). From any thread; taken at the title's frame reset (module comment).
+pub fn ask_own_scale(scale: Option<f64>) {
+    let bits = scale.filter(|s| s.is_finite() && *s > 0.0).map_or(0, |s| (s.clamp(0.33, 1.0) as f32).to_bits());
+    ASKED_OWN_SCALE.store(bits, Relaxed);
+}
+
+/// The title's scene scale as its image holds it at the start, before anything of ours is
+/// asked of it (`apps/larp` `temporal_scale`): the title's own upscaler's default.
+pub fn own_scale_default(scale: f32) {
+    if scale.is_finite() && scale > 0.0 {
+        OWN_DEFAULT.store(scale.to_bits(), Relaxed);
+    }
+}
+
+/// The scene scale the title's own upscaler is to render at as the title was last told (at its
+/// last frame reset; before its first question, as asked): `None` while DLSS or FSR answers, whose
+/// render size is not the title's scene scale. Where the layer answers nothing (no DLSS, FSR or
+/// hook: [`not_used`]) the title's own always runs.
+pub fn own_scale() -> Option<f32> {
+    let current = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    own_scale_of(NOT_USED.get().is_some(), current, own_bits())
+}
+
+/// [`own_scale`] from whether the layer answers nothing (`not_used`), what the title was told
+/// (`current`, as [`TAKEN`] holds it) and the own scale asked (`own`, bits).
+fn own_scale_of(not_used: bool, current: u64, own: u32) -> Option<f32> {
+    if not_used {
+        return Some(f32::from_bits(own));
+    }
+    (upscaler_of(current) == OWN).then(|| f32::from_bits(current as u32))
+}
+
+/// For the settings menu's "Render scale (upscaler off)" row: how it stands.
+pub fn own_scale_status() -> String {
+    let asked = f32::from_bits(own_bits());
+    let percent = |s: f32| if (s - 1.0).abs() < 1e-4 { "100% (native)".to_owned() } else { format!("{:.0}%", s * 100.0) };
+    match own_scale() {
+        None => format!("Used with Upscaler off; now DLSS or FSR answers (at Upscaler mode's size). Asked: {}.", percent(asked)),
+        Some(s) if (s - asked).abs() > 1e-6 => format!(
+            "The game's TAA renders at {}; {} {}",
+            percent(s),
+            percent(asked),
+            if live() { "at the title's frame reset." } else { "at the next start." }
+        ),
+        Some(s) => format!("The game's own anti-aliasing (TAA) renders at {} of the output a side.", percent(s)),
+    }
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`] or [`DLSS_RR`]; `None` (or any other
@@ -231,7 +328,10 @@ pub fn status() -> String {
                 None => "DLSS Ray Reconstruction answers.".to_owned(),
             }),
             FSR => said.push(crate::fsr::version(crate::ffx::Library::Amd).map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
-            _ => {}
+            _ => said.push(format!(
+                "The game's own anti-aliasing (TAA) answers, at {:.0}% of the output a side (Render scale (upscaler off)).",
+                f32::from_bits(if taken == NOT_TAKEN { own_bits() } else { taken as u32 }) * 100.0
+            )),
         },
     }
     said.join(" ")
@@ -268,7 +368,8 @@ fn say_fallback() {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    // (also every few minutes with `LARP_FRAME_RESET_MINUTES`, `crate::periodic_reset`)
+    if request != 0 && ((taken != NOT_TAKEN && taken != asked_for()) || crate::periodic_reset::due()) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -296,6 +397,17 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::periodic_reset::reset_ran();
+    // `LARP_RR_FIXES=reset`: the G-buffer is made again, and a ray reconstruction failure of the
+    // old one is not this one's. Said when it forgives one (larp-frontier's 2026.12.09 RC7 says the
+    // same), so a run shows Ray Reconstruction coming back after a reset rather than staying off.
+    if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
+        crate::gbuffer::clear();
+        if RR_BROKEN.swap(false, Relaxed) {
+            tracing::info!("DLSS Ray Reconstruction: tried again after the title's frame reset (LARP_RR_FIXES=reset)");
+        }
+    }
+    crate::gametaa::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -349,7 +461,17 @@ fn crop_grid_padding(render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
 }
 
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    capped_render_size(width, height, f64::from(f32::from_bits(taken() as u32)))
+    let scale = f64::from(f32::from_bits(taken() as u32));
+    let most = most_render_scale(width, height);
+    if scale > most + 1e-6 {
+        larp_core::sense::fixed(
+            "upscaler_mode",
+            format_args!("{:.0}%", scale * 100.0),
+            "the title lights a render size up to 4K's width (3840) and pixels",
+            format_args!("{:.0}% a side at {width}x{height}", most * 100.0),
+        );
+    }
+    capped_render_size(width, height, scale)
 }
 
 /// The most 16x16 tiles of a render size: the final gather's indirect dispatch
@@ -360,12 +482,18 @@ pub const MOST_RENDER_TILES: u64 = crate::indirect::SPLIT as u64 * crate::indire
 // The final gather's 8 groups a tile fit the parts at the most tiles.
 const _: () = assert!(MOST_RENDER_TILES * 8 <= crate::indirect::SPLIT as u64 * crate::indirect::PART as u64);
 
-/// The largest render scale for a `width` x `height` output whose render size,
-/// each side rounded up to the grid, has at most [`MOST_RENDER_TILES`]: 1.0 up to
-/// 4K's pixels (5120x2880 0.75, 7680x4320 0.5).
+/// The widest render size: 4K's. Past it the title's lighting stops short of the right
+/// edge (issue 228: 5120x2160 at DLAA, 4400 wide, dark from about 4064 on), though the
+/// tiles fit [`MOST_RENDER_TILES`].
+pub const MOST_RENDER_WIDTH: i32 = 3840;
+
+/// The largest render scale for a `width` x `height` output whose render size is at
+/// most [`MOST_RENDER_WIDTH`] wide and, each side rounded up to the grid, has at most
+/// [`MOST_RENDER_TILES`]: 1.0 up to 4K's width and pixels (5120x2160 and 5120x2880
+/// 0.75, 7680x4320 0.5).
 pub fn most_render_scale(width: i32, height: i32) -> f64 {
     let tiles = |s: f64| (f64::from(width) * s / f64::from(GRID)).ceil() * (f64::from(height) * s / f64::from(GRID)).ceil();
-    let mut scale = 1.0;
+    let mut scale = (f64::from(MOST_RENDER_WIDTH) / f64::from(width.max(1))).min(1.0);
     while scale > 0.1 && tiles(scale) > MOST_RENDER_TILES as f64 {
         scale -= 0.005;
     }
@@ -413,13 +541,45 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
+
+/// The settings file's `upscaler_auto_exposure` (`larp_hle::settings`), given at
+/// its load, before the first dispatch; the variable wins. Off by default (1.3).
+static ASKED_AUTO_EXPOSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The settings file's `upscaler_auto_exposure`: on or off (off unless the file says `on`).
+pub fn ask_auto_exposure(on: bool) {
+    ASKED_AUTO_EXPOSURE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `LARP_UPSCALER_AUTO_EXPOSURE=1` (or settings.ini / F10 / the launcher's
+/// `upscaler_auto_exposure = on`): DLSS, Ray Reconstruction and FSR find the
+/// exposure themselves where the title asks (or gives no exposure texture),
+/// as before 1.3. Off by default since 1.3: the upscaler's auto exposure made
+/// the picture dim and brighten at night (owner, 2026-12-09). Read once, at
+/// the first dispatch: a feature (or FSR's context) is made with it.
+pub(crate) fn upscaler_auto_exposure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, by) = match std::env::var("LARP_UPSCALER_AUTO_EXPOSURE") {
+            Ok(v) => (matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"), "LARP_UPSCALER_AUTO_EXPOSURE"),
+            Err(_) => (ASKED_AUTO_EXPOSURE.load(std::sync::atomic::Ordering::Relaxed), "settings upscaler_auto_exposure"),
+        };
+        tracing::info!(on, by, "upscaler auto exposure: off by default; the title's exposure is used");
+        on
+    })
+}
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second transformer model,
-/// larp's preset for every mode but DLAA.
+/// larp's preset for every mode but DLAA on RTX 40/50 cards.
 const PRESET_M: u32 = 13;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: NVIDIA's transformer preset for
 /// DLAA (M is made for the smaller render sizes); unless `LARP_DLSS_PRESET`
 /// names one.
 const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: the last CNN model (deprecated in
+/// the SDK, still offered by 310.9), every mode's preset on RTX 20/30 cards:
+/// NVIDIA's DLSS guide (310.6, performance mode, 2560x1440 output) has E at
+/// 0.98 ms, K 2.39 ms, M 5.05 ms on an RTX 3060 (2080 Ti: 0.62, 1.80, 3.41).
+const PRESET_E: u32 = 5;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -728,21 +888,21 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
-    }
+/// The presets for the upscaling modes and for DLAA: the one asked
+/// (`LARP_DLSS_PRESET`: a letter or the number) for both, else the CNN
+/// model E on an RTX 20/30 card (`cnn`), else M and K.
+fn presets(asked: Option<&str>, cnn: bool) -> (u32, u32) {
+    let Some(v) = asked.map(str::trim) else {
+        return if cnn { (PRESET_E, PRESET_E) } else { (PRESET_M, PRESET_K) };
+    };
+    let preset = match v.parse::<u32>() {
+        Ok(n) => n,
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
+            _ => PRESET_M,
+        },
+    };
+    (preset, preset)
 }
 
 /// `LARP_DLSS_RR_PRESET`: ray reconstruction's model (`default`, `d`, `e`,
@@ -884,8 +1044,18 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
-    let dlaa_preset = if std::env::var_os("LARP_DLSS_PRESET").is_some() { preset } else { PRESET_K };
+    let asked = std::env::var("LARP_DLSS_PRESET").ok();
+    let device = crate::vendor::device();
+    let cnn = crate::vendor::turing_or_ampere(crate::vendor::vendor(), device);
+    let (preset, dlaa_preset) = presets(asked.as_deref(), cnn);
+    match &asked {
+        Some(v) => tracing::info!("DLSS preset {} (LARP_DLSS_PRESET={v})", preset_name(preset)),
+        None if cnn => tracing::info!(
+            "DLSS preset E (CNN) for this {} card, where the transformer models cost 3 to 5 times as much;              LARP_DLSS_PRESET=M (or K) for the transformer model",
+            if device < 0x2200 { "RTX 20" } else { "RTX 30" }
+        ),
+        None => tracing::info!("DLSS preset M (transformer), K for DLAA; LARP_DLSS_PRESET names another"),
+    }
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let rr_why = if rr_old_driver.is_some_and(|v| v != 0) {
         Some("DLSS Ray Reconstruction needs a newer driver".to_owned())
@@ -1046,7 +1216,7 @@ fn spare_fits(f: &Feature, ctx_flags: u32, render: [u32; 2], output: [u32; 2], a
     f.output == output
         && render[0] <= f.render[0]
         && render[1] <= f.render[1]
-        && (f.auto_exposure || !auto_exposure)
+        && crate::rrfixes::exposure_fits(f.auto_exposure, auto_exposure, crate::rrfixes::on(crate::rrfixes::Fix::Exposure))
         && f.rr == rr
         && f.ctx_flags == ctx_flags
 }
@@ -1105,6 +1275,10 @@ struct Context {
     /// Made for DLSS Ray Reconstruction: Super Resolution stands in for
     /// frames without guides or camera.
     rr: bool,
+    /// Ray reconstruction's run of frames without its inputs (`crate::rrhold`).
+    hold: Mutex<crate::rrhold::Hold>,
+    /// Features this context replaced, for a return to them (`crate::rrhold::keep_cap`).
+    kept: Mutex<Vec<Arc<Feature>>>,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1124,6 +1298,10 @@ static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// The last dispatch's render and output size, zeros before one (`crate::output_mode::note`).
+pub(crate) fn last_sizes() -> [u32; 4] {
+    SIZES.each_ref().map(|v| v.load(Relaxed))
+}
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -1205,6 +1383,7 @@ fn read<T: Copy>(desc: *const u8, offset: usize) -> T {
 /// own taken (the title took the FidelityFX path itself), for the default.
 /// A context is written whatever the runtime answered: the title does not
 /// test the result (`gctx_ffx_fsr_create_context_q`).
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // FFI entry: the title calls it through its import slot
 pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8, _alloc: *const c_void) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: create context");
     if context.is_null() || desc.is_null() {
@@ -1234,9 +1413,17 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         refused: Mutex::new(None),
         fsr,
         rr: upscaler == DLSS_RR,
+        hold: Mutex::default(),
+        kept: Mutex::new(Vec::new()),
     };
     // The G-buffer is watched, and the guide decode pass made, only for ray
     // reconstruction.
+    if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
+        crate::gbuffer::clear();
+        if RR_BROKEN.swap(false, Relaxed) {
+            tracing::info!("DLSS Ray Reconstruction: tried again with the title's new upscaler context (LARP_RR_FIXES=reset)");
+        }
+    }
     crate::gbuffer::watch(ctx.rr);
     if ctx.rr {
         crate::rrdecode::prepare();
@@ -1251,12 +1438,14 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    crate::hitch::note("the title remade its upscaler context (its frame reset)", None);
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
     code
 }
 
 /// `ffxDestroyContext(context, allocator)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // FFI entry: the title calls it through its import slot
 pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const c_void) -> u32 {
     if context.is_null() {
         return FFX_PARAMETER;
@@ -1268,6 +1457,10 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     }
     // SAFETY: made by `create_context`; the title destroys it once.
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
+        crate::gbuffer::watch(false);
+        crate::gbuffer::clear();
+    }
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1288,6 +1481,7 @@ fn halton(index: i32, base: i32) -> f32 {
 
 /// `ffxQuery(context, description)`: on an FSR context the runtime's
 /// answer ([`crate::fsr::query`]), else answered here.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // FFI entry: the title calls it through its import slot
 pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
     if desc.is_null() {
         return FFX_PARAMETER;
@@ -1486,9 +1680,11 @@ fn make_feature(
         }
     };
     memory("right before the DLSS feature is made");
+    let began = std::time::Instant::now();
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let feature = if rr { NGX_FEATURE_RAY_RECONSTRUCTION } else { NGX_FEATURE_SUPER_SAMPLING };
     let result = unsafe { (ngx.create)(list, feature, params, &mut handle) };
+    crate::hitch::note(if rr { "DLSS Ray Reconstruction feature made" } else { "DLSS feature made" }, Some(began.elapsed()));
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -1561,9 +1757,56 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
+/// The DLSS evaluation's zone in the card's time (`crate::cardzones`).
+const ZONE: &str = "layer: upscaler (DLSS)";
+
+/// `LARP_UPSCALER_RESET_MS=<ms>` (off by default; `0` off): the upscaler's history (DLSS and FSR alike)
+/// is reset every `<ms>` milliseconds, without making any context anew. From a player's water fix
+/// (WaterFix patch): artifacts building up in the history over water clear at each reset, but the whole
+/// world flickers at each one (owner, RC4), so it is off since the title's reactive mask reaches DLSS
+/// per pixel (`crate::watermask`, `LARP_WATER_MASK`). Values under 100 ms count as 100.
+fn upscaler_reset_due() -> bool {
+    static PERIOD_MS: OnceLock<u64> = OnceLock::new();
+    let period = *PERIOD_MS.get_or_init(|| {
+        let ms = reset_period(std::env::var("LARP_UPSCALER_RESET_MS").ok().as_deref());
+        if ms > 0 {
+            tracing::info!(period_ms = ms, "upscaler: its history reset every so often (LARP_UPSCALER_RESET_MS)");
+        }
+        ms
+    });
+    if period == 0 {
+        return false;
+    }
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let last = LAST_MS.load(Relaxed);
+    now.saturating_sub(last) >= period && LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
+}
+
+/// `LARP_UPSCALER_RESET_MS`'s period in milliseconds: 0 (off) unset, unreadable or `0`/`off`, else at
+/// least 100.
+fn reset_period(value: Option<&str>) -> u64 {
+    match value.map(str::trim).map(str::parse::<u64>) {
+        Some(Ok(0)) | Some(Err(_)) | None => 0,
+        Some(Ok(ms)) => ms.max(100),
+    }
+}
+
+#[test]
+fn upscaler_reset_period_reads() {
+    assert_eq!(reset_period(None), 0);
+    assert_eq!(reset_period(Some("0")), 0);
+    assert_eq!(reset_period(Some("off")), 0);
+    assert_eq!(reset_period(Some("x")), 0);
+    assert_eq!(reset_period(Some("1000")), 1000);
+    assert_eq!(reset_period(Some("5")), 100);
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // FFI entry: the title calls it through its import slot
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: evaluate");
     if context.is_null() || desc.is_null() {
@@ -1594,7 +1837,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
-    let reset = read::<u8>(desc, 0x198) != 0;
+    // `LARP_UPSCALER_RESET_MS`: a forced history reset every so often (off by default; DLSS and FSR).
+    let reset = read::<u8>(desc, 0x198) != 0 || upscaler_reset_due();
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -1638,8 +1882,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    // The title's reactive and transparency masks: FSR is handed them as named, DLSS the reactive one
+    // (`LARP_WATER_MASK`).
+    let masks = crate::watermask::title_masks(desc);
+    crate::watermask::note(if ctx.fsr.is_some() { "FSR" } else { "DLSS" }, &masks);
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, reset);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     // The feature, its subrect and frame generation see only the lines the title draws
@@ -1661,10 +1909,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
     let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
-    let fov: f32 = read(desc, 0x1A4);
+    // The title's own, or the camera's where the field of view option changed it.
+    let fov: f32 = crate::dlssfg::dispatch_fov(planes, read(desc, 0x1A4));
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
     crate::list::with_state(title_list, |list, state| {
+        // (the upscaler's work in the title's list: Loom's buffer first, its chain ends)
+        crate::barriers::loom_work(list);
         ran = true;
+        // Its own zone in the `LARP_CARD_TIMES` sums, as FSR's: unmarked, its time went to the title draw
+        // before it (DoF tiles e732a8b4bea4c0dd + 456f02b52910aabc, 2.4 ms a frame with Ray Reconstruction).
+        crate::cardzones::own(list, ZONE);
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
@@ -1690,12 +1944,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // Ray reconstruction where its guides and the title's camera are
         // there, else Super Resolution. A change of kind is a feature made
         // anew: its history starts over (the camera came or went).
+        // The upscaler's own auto exposure only with upscaler_auto_exposure = on
+        // or LARP_UPSCALER_AUTO_EXPOSURE=1 (1.3: off; it hunted at night): else the title's exposure texture or,
+        // with none, the pre-exposure the title passes.
+        let auto_exposure = upscaler_auto_exposure() && (ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none());
         let rr_inputs = ctx.rr.then(|| rr_inputs(render, planes, fov, depth_inverted));
-        if let Some(inputs) = &rr_inputs {
+        // #214: a few frames without them run on the running feature with the last guides (no feature made).
+        let held = match &rr_inputs {
+            Some(Ok(_)) => {
+                ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).found();
+                None
+            }
+            Some(Err(why)) => hold_frame(ctx, why, render, upscale, auto_exposure),
+            None => None,
+        };
+        if let Some(inputs) = rr_inputs.as_ref().filter(|_| held.is_none()) {
             rr_fell_back(inputs.as_ref().err().copied());
         }
         let rr_inputs = rr_inputs.and_then(Result::ok);
-        let rr = rr_inputs.is_some();
+        let rr = rr_inputs.is_some() || held.is_some();
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
@@ -1704,18 +1971,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut reused = false;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
-            let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
-                    && render[0] <= f.render[0]
-                    && render[1] <= f.render[1]
-                    && (f.auto_exposure || !auto_exposure)
-                    && f.rr == rr
-            });
+            let fits = slot.as_ref().is_some_and(|f| spare_fits(f, ctx.flags, render, upscale, auto_exposure, rr));
             let asked = (wanted_render, upscale, auto_exposure, rr);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-            let spare = if fits || !reuse() {
+            // #214: one this context replaced earlier (Ray Reconstruction's or Super Resolution's).
+            let kept = if fits {
+                None
+            } else {
+                let mut kept = ctx.kept.lock().unwrap_or_else(|e| e.into_inner());
+                let at = kept.iter().position(|f| spare_fits(f, ctx.flags, render, upscale, auto_exposure, rr));
+                at.map(|i| kept.remove(i))
+            };
+            let spare = if fits || kept.is_some() || !reuse() {
                 None
             } else {
                 let mut spares = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1724,6 +1991,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             };
             if fits {
                 (slot.clone(), None)
+            } else if let Some(feature) = kept {
+                reused = true;
+                tracing::info!(
+                    render = format_args!("{}x{}", feature.render[0], feature.render[1]),
+                    output = format_args!("{}x{}", feature.output[0], feature.output[1]),
+                    ray_reconstruction = rr,
+                    "DLSS: a feature kept from before taken again (no new feature made; LARP_DLSS_KEEP)"
+                );
+                crate::hitch::note("DLSS feature kept from before taken again", None);
+                let old = slot.replace(feature.clone());
+                (Some(feature), old)
             } else if let Some(feature) = spare {
                 reused = true;
                 tracing::info!(
@@ -1733,6 +2011,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     reused = REUSED.fetch_add(1, Relaxed) + 1,
                     "DLSS: the feature of the title's last context taken again (no new feature made)"
                 );
+                crate::hitch::note("DLSS feature of the last context reused", None);
                 let old = slot.replace(feature.clone());
                 (Some(feature), old)
             } else if *refused == Some(asked) {
@@ -1742,6 +2021,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 // Nothing kept fitted: the spares go before a new feature takes the card's memory.
                 let spares = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
                 drop(spares);
+                let kept = std::mem::take(&mut *ctx.kept.lock().unwrap_or_else(|e| e.into_inner()));
+                drop(kept);
                 let made = {
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
@@ -1752,8 +2033,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (feature, old)
             }
         };
-        // The context's share of a feature replaced goes outside the lock.
-        drop(old);
+        // The context's share of a feature replaced goes outside the lock, or is kept for a return.
+        if let Some(old) = old {
+            let gone = crate::rrhold::put(&mut ctx.kept.lock().unwrap_or_else(|e| e.into_inner()), old, crate::rrhold::keep_cap());
+            drop(gone);
+        }
         let Some(feature) = feature else {
             if rr {
                 // Super Resolution from the next frame on, not no picture.
@@ -1767,28 +2051,61 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         // The guides, decoded on this list right before the evaluation.
+        if rr {
+            crate::cardzones::own(list, "layer: upscaler (DLSS Ray Reconstruction guides)");
+        }
         let guides = match &rr_inputs {
             Some((guides, _)) => match rr_guides(list, guides, render) {
                 Ok(outputs) => Some(outputs),
                 Err(why) => {
                     // An RR feature without guides is not evaluated: this
                     // frame keeps the last picture, the next ones go to
-                    // Super Resolution.
-                    rr_broke(why);
+                    // Super Resolution (`LARP_RR_FIXES=fallback`: only this
+                    // frame, PR #248).
+                    if crate::rrfixes::on(crate::rrfixes::Fix::Fallback) {
+                        rr_fell_back(Some(why));
+                    } else {
+                        rr_broke(why);
+                    }
                     state.after_foreign(list);
                     return;
                 }
             },
             None => None,
         };
+        // (`LARP_RR_SPECULAR`) The reflections' hit distance, made on this list too; none: as without it.
+        let hit = match &rr_inputs {
+            Some((guides, _)) if crate::rrspec::on() => crate::rrspec::record(list, guides.size, render),
+            _ => None,
+        };
+        crate::cardzones::own(list, ZONE);
+        // (`LARP_WATER_MASK`) The title's reactive mask, moved for the read where it is not readable.
+        let bias = crate::watermask::bias(list, &masks);
+        if let Some(b) = &bias {
+            b.before(list);
+        }
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let result = {
             let _held = lock();
+            if let Some(outputs) = &held {
+                // The last guides; the camera stays the one the map was last given (the feature's own copy).
+                map.set_resource(c"DLSS.Input.DiffuseAlbedo", outputs.albedo.as_raw());
+                map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular.as_raw());
+                map.set_resource(c"GBuffer.Normals", outputs.normal_roughness.as_raw());
+                if crate::rrspec::on() {
+                    map.set_resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
+                }
+            }
             if let (Some(outputs), Some((_, camera))) = (&guides, &rr_inputs) {
                 map.set_resource(c"DLSS.Input.DiffuseAlbedo", outputs.albedo.as_raw());
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular.as_raw());
                 // Normals with roughness in their alpha (made packed).
                 map.set_resource(c"GBuffer.Normals", outputs.normal_roughness.as_raw());
+                // Null where none was made this frame (the map keeps what it was given).
+                if crate::rrspec::on() {
+                    let hit = hit.as_ref().map_or(std::ptr::null_mut(), |h| h.texture.as_raw());
+                    map.set_resource(c"DLSSD.SpecularHitDistance", hit);
+                }
                 let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
                 *kept = *camera;
                 // The feature's own copy: it lives as long as the map.
@@ -1801,6 +2118,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if crate::watermask::on() {
+                // Null where the title named none this frame (the map keeps what it was given).
+                map.set_resource(crate::watermask::BIAS_MASK, bias.as_ref().map_or(std::ptr::null_mut(), |b| b.raw));
+            }
             // ZerefDragnee1l 3c88d8940 / 1fd05bbf0: no NaN or infinity reaches NGX (one spreads as pink/white blobs).
             let safe_jitter = sanitize_jitter(jitter);
             let safe_scale = sanitize_mv_scale(scale);
@@ -1819,11 +2140,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
         };
+        if let Some(b) = &bias {
+            b.after(list);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
+        if let Some(outputs) = held {
+            list.hold(Box::new(outputs));
+        }
         if succeeded(result) {
+            if rr_inputs.is_some() {
+                ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).evaluated();
+            }
             EVALUATED.fetch_add(1, Relaxed);
             RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -1885,6 +2215,44 @@ fn rr_fell_back(why: Option<&'static str>) {
         match why {
             Some(why) => tracing::info!("DLSS Ray Reconstruction: Super Resolution in its place ({why})"),
             None => tracing::info!("DLSS Ray Reconstruction: it does the upscaling"),
+        }
+    }
+}
+
+/// A frame of a ray reconstruction context without its inputs (`why`): the
+/// last guides if the running feature evaluates it (`crate::rrhold`), else
+/// none (Super Resolution).
+fn hold_frame(
+    ctx: &Context,
+    why: &'static str,
+    render: [u32; 2],
+    output: [u32; 2],
+    auto_exposure: bool,
+) -> Option<Arc<crate::rrdecode::Outputs>> {
+    let runs = ctx
+        .feature
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|f| spare_fits(f, ctx.flags, render, output, auto_exposure, true));
+    let last = (runs && !RR_BROKEN.load(Relaxed)).then(|| crate::rrdecode::last(render)).flatten();
+    let missed = ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).missed(last.is_some(), crate::rrhold::hold_on());
+    match missed {
+        crate::rrhold::Missed::Absorbed(in_row) => {
+            crate::rrhold::absorbed(why, render, output, in_row);
+            last
+        }
+        crate::rrhold::Missed::Switched(held) => {
+            if held > 0 {
+                tracing::warn!(
+                    frames = held,
+                    render = format_args!("{}x{}", render[0], render[1]),
+                    output = format_args!("{}x{}", output[0], output[1]),
+                    "DLSS Ray Reconstruction: still without its inputs ({why}) after the frames held; Super \
+                     Resolution takes over (LARP_RR_HOLD)"
+                );
+            }
+            None
         }
     }
 }
@@ -1977,6 +2345,54 @@ pub(crate) fn report(frames: f64) {
 mod tests {
     use super::*;
 
+    /// Upscaler mode asked with the title's own upscaler is no change, so no frame reset is raised
+    /// for it; with DLSS or FSR it is, and turning one on takes the scale asked meanwhile. The
+    /// render scale for the title's own is the other way round.
+    #[test]
+    fn only_the_scale_of_the_upscaler_asked_is_a_change() {
+        let (quality, ultra, native) = ((2.0f32 / 3.0).to_bits(), 0.77f32.to_bits(), 1.0f32.to_bits());
+        assert_eq!(asked_as(OWN, quality, OWN_SCALE), asked_as(OWN, ultra, OWN_SCALE));
+        assert_eq!(asked_as(OWN, 0.5f32.to_bits(), native), asked_as(OWN, 1.0f32.to_bits(), native));
+        // Upscaler off: the render scale is what is asked (a frame reset makes the targets again).
+        assert_ne!(asked_as(OWN, quality, OWN_SCALE), asked_as(OWN, quality, native));
+        assert_eq!(asked_as(OWN, quality, native) as u32, native);
+        for upscaler in [DLSS, FSR, DLSS_RR, DITTO] {
+            assert_ne!(asked_as(upscaler, quality, OWN_SCALE), asked_as(upscaler, ultra, OWN_SCALE), "{upscaler}");
+            assert_ne!(asked_as(OWN, ultra, ultra), asked_as(upscaler, ultra, ultra), "{upscaler}");
+            assert_eq!(asked_as(upscaler, ultra, native) as u32, ultra, "{upscaler}");
+            // With DLSS or FSR the title's own render scale changes nothing.
+            assert_eq!(asked_as(upscaler, ultra, native), asked_as(upscaler, ultra, OWN_SCALE), "{upscaler}");
+        }
+    }
+
+    /// The scene scale written into the title: the one asked while its own upscaler answers
+    /// (native at 1.0), none while DLSS or FSR does, and always the own one where the layer
+    /// answers nothing.
+    #[test]
+    fn the_titles_scene_scale_follows_the_upscaler_taken() {
+        let native = 1.0f32.to_bits();
+        assert_eq!(own_scale_of(false, asked_as(OWN, OWN_SCALE, native), native), Some(1.0));
+        assert_eq!(own_scale_of(false, asked_as(OWN, native, OWN_SCALE), OWN_SCALE), Some(2.0 / 3.0));
+        for upscaler in [DLSS, FSR, DLSS_RR, DITTO] {
+            assert_eq!(own_scale_of(false, asked_as(upscaler, native, native), native), None, "{upscaler}");
+            assert_eq!(own_scale_of(true, asked_as(upscaler, native, native), 0.75f32.to_bits()), Some(0.75), "{upscaler}");
+        }
+    }
+
+    #[test]
+    fn the_own_scale_asked_is_held_to_its_range() {
+        let bits = |s: Option<f64>| {
+            ask_own_scale(s);
+            ASKED_OWN_SCALE.load(Relaxed)
+        };
+        assert_eq!(bits(Some(1.0)), 1.0f32.to_bits());
+        assert_eq!(bits(Some(2.0)), 1.0f32.to_bits());
+        assert_eq!(bits(Some(0.1)), 0.33f32.to_bits());
+        assert_eq!(bits(Some(f64::NAN)), 0);
+        assert_eq!(bits(None), 0);
+        assert_eq!(own_bits(), OWN_DEFAULT.load(Relaxed));
+    }
+
     #[test]
     fn grid_padding_past_the_output_aspect_is_cropped() {
         // Performance at 3840x2160: 1080 lines rounded up to the grid's 1088.
@@ -1993,6 +2409,16 @@ mod tests {
         assert_eq!(crop_grid_padding([1920, 1072], [3840, 2160]), [1920, 1072]);
         assert_eq!(crop_grid_padding([0, 1088], [3840, 2160]), [0, 1088]);
         assert_eq!(crop_grid_padding([1920, 1088], [0, 0]), [1920, 1088]);
+    }
+
+    #[test]
+    fn presets_by_card_unless_asked() {
+        assert_eq!(presets(None, false), (PRESET_M, PRESET_K));
+        assert_eq!(presets(None, true), (PRESET_E, PRESET_E));
+        assert_eq!(presets(Some("k"), true), (PRESET_K, PRESET_K));
+        assert_eq!(presets(Some(" E "), false), (PRESET_E, PRESET_E));
+        assert_eq!(presets(Some("13"), true), (PRESET_M, PRESET_M));
+        assert_eq!(presets(Some("?"), true), (PRESET_M, PRESET_M));
     }
 
     #[test]
@@ -2076,18 +2502,36 @@ mod tests {
                 // Each side within half a grid line of one scale: the output's aspect.
                 let off = (f64::from(rw) / f64::from(w) - f64::from(rh) / f64::from(h)).abs();
                 assert!(off <= 8.0 / f64::from(rw) + 8.0 / f64::from(rh) + 1e-9, "{w}x{h} at {scale}: {rw}x{rh}");
-                if u64::try_from(w * h).unwrap() <= 3840 * 2160 {
+                assert!(rw <= MOST_RENDER_WIDTH, "{w}x{h} at {scale}: {rw}x{rh}");
+                if w <= MOST_RENDER_WIDTH && u64::try_from(w * h).unwrap() <= 3840 * 2160 {
                     assert_eq!((rw, rh), (render_side(w, scale), render_side(h, scale)));
                 }
             }
         }
         assert_eq!(capped_render_size(3840, 2160, 1.0), (3840, 2160));
-        assert_eq!(capped_render_size(5120, 1440, 1.0), (5120, 1440));
         assert_eq!(capped_render_size(7680, 4320, 0.5), (3840, 2160));
         assert!(most_render_scale(5120, 2880) < 0.76 && most_render_scale(5120, 2880) > 0.74);
         // The final gather's groups at the largest render size fit the parts.
         let (rw, rh) = capped_render_size(3840, 2400, 1.0);
         assert!(u64::try_from(rw / GRID * (rh / GRID) * 8).unwrap() <= u64::from(crate::indirect::SPLIT * crate::indirect::PART));
+    }
+
+    /// Issue 228: DLAA (and FSR's native anti-aliasing, the same render size) at an
+    /// output wider than 4K renders 4K's width, so the title's lighting reaches the
+    /// right edge; the modes already under it keep their size.
+    #[test]
+    fn ultrawide_render_width_stays_within_4k() {
+        assert_eq!(most_render_scale(5120, 2160), 0.75);
+        assert_eq!(capped_render_size(5120, 2160, 1.0), (3840, 1616));
+        assert_eq!(capped_render_size(5120, 2160, 0.77), (3840, 1616));
+        assert_eq!(capped_render_size(5120, 2160, 2.0 / 3.0), (3408, 1440));
+        assert_eq!(capped_render_size(5120, 1440, 1.0), (3840, 1088));
+        assert_eq!(capped_render_size(5120, 1440, 2.0 / 3.0), (3408, 960));
+        assert_eq!(capped_render_size(3440, 1440, 1.0), (3440, 1440));
+        assert_eq!(capped_render_size(3840, 1600, 1.0), (3840, 1600));
+        assert_eq!(capped_render_size(7680, 2160, 1.0), (3840, 1088));
+        // Capped, NGX is told Quality (its ratio), not DLAA.
+        assert_eq!(perf_quality(3840.0 / 5120.0), 2);
     }
 
     #[test]
@@ -2149,5 +2593,22 @@ mod nan_guard_tests {
         assert_eq!(sanitize_scalars(2.5, 8.3), (2.5, 8.3));
         assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
         assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
+    }
+}
+
+
+#[cfg(test)]
+mod upscaler_switch_tests {
+    #[test]
+    fn off_and_zero_unhook_the_upscaler() {
+        use super::upscaler_value_wanted as wanted;
+        assert!(wanted(None));
+        assert!(wanted(Some("dlss")));
+        assert!(wanted(Some("1")));
+        assert!(wanted(Some("fsr")));
+        assert!(!wanted(Some("off")));
+        assert!(!wanted(Some(" OFF ")));
+        assert!(!wanted(Some("0")));
+        assert!(!wanted(Some("0 ")));
     }
 }

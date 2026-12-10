@@ -284,6 +284,15 @@ pub(crate) fn sent_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
+/// Since the last report: untouched title lists left out of their submission
+/// (`LARP_OPT_SKIP_UNTOUCHED_LISTS=1`, larpcity/larp #1230).
+static UNTOUCHED_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// An untouched title list was left out of its submission (`LARP_OPT_SKIP_UNTOUCHED_LISTS=1`).
+pub(crate) fn skipped_untouched() {
+    UNTOUCHED_SKIPPED.fetch_add(1, Relaxed);
+}
+
 /// Allocators alive, and of them reset and free (`crate::host::objects_line`).
 pub(crate) fn alive() -> (u64, usize) {
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
@@ -302,9 +311,13 @@ pub(crate) fn log(frames: f64) {
     );
     #[cfg(not(feature = "diagnostics"))]
     let untouched = "";
+    let left_out = match UNTOUCHED_SKIPPED.swap(0, Relaxed) {
+        0 => String::new(),
+        n => format!("; untouched title lists left out (LARP_OPT_SKIP_UNTOUCHED_LISTS) {:.1}", n as f64 / frames),
+    };
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}{left_out}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,

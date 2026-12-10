@@ -1,1 +1,4 @@
 target/
+# The Atlas tables are made from the game's files: never in the repository (LARP_ATLAS_DIR, crates/larp-gpu/build.rs).
+atlas-*.txt
+atlas-*.bin

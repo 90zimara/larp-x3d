@@ -49,11 +49,17 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// Waiting for the lock of the card's work (`crate::host`'s
+    /// `CARD_WORK`), found taken ([`lock`]).
+    CardWorkLock,
+    /// Waiting for the descriptor views' lock (`crate::descriptor`'s
+    /// `VIEWS`), found taken ([`lock`]).
+    ViewsLock,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 14] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -66,6 +72,8 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::CardWorkLock,
+            Doing::ViewsLock,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -174,7 +182,25 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::CardWorkLock => at!("wait: the card work's lock"),
+        Doing::ViewsLock => at!("wait: the descriptor views' lock"),
     })
+}
+
+/// Takes `mutex`, ignoring poison as the layer's locks do. Free, it is
+/// taken at once and nothing is noted; found taken, the wait is noted as
+/// `what` ([`doing`]: the stall report, and a zone in the profiler) until
+/// the lock is had. So an uncontended lock costs one `try_lock`, and a
+/// contended one shows in a capture and in a stall line (Nipeno, PR #289).
+pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>, what: Doing) -> std::sync::MutexGuard<'_, T> {
+    match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _noted = doing(what, 0);
+            mutex.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
 }
 
 impl Drop for Noted {

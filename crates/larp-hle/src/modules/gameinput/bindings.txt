@@ -1,0 +1,38 @@
+# Edit while the game is closed, or save for your next launch.
+# Multiple keys for one button are separated by commas. Mouse1 = left, Mouse2 = right.
+# A-Z, 0-9, named keys below, or Windows virtual key codes such as 0xA2.
+# WheelUp and WheelDown are the mouse wheel: each notch is one short press (about 70 ms,
+# 40 ms apart when queued), e.g. "DpadUp = Up, WheelUp". Bound to nothing by default.
+# Sensitivity is stick deflection per cursor pixel over an 8 ms polling interval.
+# LookUp, LookDown, LookLeft and LookRight push the right stick from keys (the mouse still
+# looks). I K J L by default, for playing on keys without a mouse or pad.
+# Laid out for the game's default control scheme (Settings > Controls > Control scheme left at its
+# default): Space jumps (A), Ctrl crouches (B, held: rest), R is melee and reload (X), F interacts
+# (Y). Sprint = Shift runs: it clicks the left stick (the default scheme's run) as you start moving
+# with Shift held. H is the left stick itself (the horn in a car).
+Sensitivity = 0.135
+MoveUp = W
+MoveDown = S
+MoveLeft = A
+MoveRight = D
+RT = Mouse1
+LT = Mouse2
+A = Space, Enter
+B = Ctrl, Backspace
+X = R
+Y = F
+LB = Tab
+RB = Q
+LS = H
+Sprint = Shift
+RS = Mouse3
+Menu = Esc
+View = V
+DpadUp = Up
+DpadDown = Down
+DpadLeft = Left
+DpadRight = Right
+LookUp = I
+LookDown = K
+LookLeft = J
+LookRight = L

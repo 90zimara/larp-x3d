@@ -51,14 +51,37 @@ pub(crate) fn on() -> bool {
 /// first) and gets these.
 pub(crate) fn line(last: &mut Figures, cache_views_mb: u64) {
     let now = figures();
-    let [entries, room, high, shape_none, _] = crate::descriptor::table_figures();
+    let t = crate::descriptor::table_figures();
     let [shapes_used, shapes] = crate::descriptor::shapes_in_use();
     tracing::info!(
-        "memory, last minute (MB, change since the line before): {}; driver shader cache views {cache_views_mb} MB; the layer's own blocks of 16 MB and more: {}; the views' table: {entries} entries (room for {room}), views of placed memory made entries since the start: {high} at or above 1 TiB, {shape_none} with no shape number; placed views' shapes: {shapes_used} named in the last two minutes of {shapes} ever made (at most 4194304)",
+        "memory, last minute (MB, change since the line before): {}; driver shader cache views {cache_views_mb} MB; the layer's own blocks of 16 MB and more: {}; {}; views of placed memory made entries since the start: {} at or above 1 TiB, {} with no shape number; placed views' shapes: {shapes_used} named in the last two minutes of {shapes} ever made (at most 4194304; {:.1} MB, kept for the run)",
         text(&now, last),
-        ours().1
+        ours().1,
+        views_table(&t),
+        t.placed_high,
+        t.placed_shape_none,
+        t.shape_bytes as f64 / f64::from(1 << 20),
     );
     *last = now;
+}
+
+/// The views' table's part of the line (`crate::descriptor`'s `Views`):
+/// views alive, entries ever made and free, what it holds, and since the
+/// start what went (`LARP_VIEWS_TABLE_TRIM`).
+fn views_table(t: &crate::descriptor::TableFigures) -> String {
+    let [with_resource, aged, kept_as_used, pages_given, pages_remade] = crate::descriptor::table_counts();
+    let mb = |b: u64| b as f64 / f64::from(1 << 20);
+    format!(
+        "the views' table: {} views alive in {} entries ({} free for reuse), {} pages held, {:.1} MB with its index; since the start {with_resource} entries removed as the game released their resources, {aged} views without a resource aged out ({kept_as_used} kept a round more as in use; {} kept, LARP_OWNERLESS_VIEWS), {pages_given} pages of free entries given back ({:.1} MB; {pages_remade} made again) (LARP_VIEWS_TABLE_TRIM {})",
+        t.entries - t.free,
+        t.entries,
+        t.free,
+        t.pages,
+        mb(t.bytes),
+        t.ownerless,
+        mb(pages_given * crate::descriptor::table_page_bytes()),
+        if crate::descriptor::table_trim() { "on" } else { "off" },
+    )
 }
 
 /// The line's text: each figure and its change.

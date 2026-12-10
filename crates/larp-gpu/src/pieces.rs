@@ -326,6 +326,19 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// (`LARP_EARLY_COPY_KICK`) Whether copies wait for the next submission.
+pub(crate) fn has_copies() -> bool {
+    HAS_COPIES.load(Ordering::Acquire)
+}
+
+/// (`LARP_EARLY_COPY_KICK`) The bytes waiting for the next submission, not taken.
+pub(crate) fn pending_bytes() -> u64 {
+    if !has_copies() {
+        return 0;
+    }
+    state().as_ref().map_or(0, |s| s.bytes)
+}
+
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());

@@ -285,13 +285,20 @@ fn folder() -> Result<PathBuf, String> {
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked: Vec<PathBuf> =
         [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
-    looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
+    let taken = looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
             "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
             looked.join(", ")
         )
-    })
+    })?;
+    // Another set that exists and lost to it (a package's shadowing a newer one was invisible;
+    // LarpCity #2918, via larp-frontier).
+    let others: Vec<String> = looked.iter().filter(|d| **d != taken && d.is_dir()).map(|d| d.display().to_string()).collect();
+    if !others.is_empty() {
+        tracing::info!(taken = %taken.display(), others = %others.join(", "), "shader replacements: other sets exist and are not the one taken");
+    }
+    Ok(taken)
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -310,10 +317,44 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     // mapping is on for the run, else not read at all (sorted after the
     // plain one: it takes its place).
     let tonemap = crate::tonemap::wanted();
+    // `<hash>.<stage>.atlas.dxil`: the replacement with the ray-traced local shadows' atlas in the
+    // layout `LARP_SHADOW_ATLAS_LAYOUT=1` gives every writer of it (`larp_shader` `by_hash`), in
+    // place of the plain one where the switch is on, else not read (sorted before the plain one,
+    // which then leaves it in place).
+    let atlas = larp_shader::emit::shadow_atlas_layout();
+    // `<hash>.<stage>.novig.dxil`: the replacement without the game's vignette, in place of the plain
+    // one where Vignette is Off (`LARP_NO_VIGNETTE=1`) and tone mapping is not (the HDR replacement
+    // has its own vignette strength); sorted after the plain one, it takes its place. Without it a
+    // replaced composite kept the vignette: the switch only edits translations.
+    let novig = no_vignette_variant(std::env::var("LARP_NO_VIGNETTE").ok().as_deref(), tonemap);
+    // On by default since 1.3 RC3 (#257: a tester's game drew the PQ output with the rebuilt program, so
+    // without it no tone mapper engaged); `LARP_HDR_PQ_REBUILD=0` leaves the copy out.
+    let pq_rebuild = !std::env::var("LARP_HDR_PQ_REBUILD").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
     for path in paths {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let hdr = name.ends_with(".hdr.dxil");
         if hdr && !tonemap {
+            continue;
+        }
+        if !rebuilt_pq_taken(name, pq_rebuild) {
+            tracing::info!(
+                file = %path.display(),
+                "shader replacement: the rebuilt PQ output's HDR tone mapping left out (LARP_HDR_PQ_REBUILD=0)"
+            );
+            continue;
+        }
+        if hdr && REBUILT_PQ_OUTPUT.iter().any(|h| name.starts_with(h)) {
+            tracing::info!(
+                file = %path.display(),
+                "shader replacement: the rebuilt PQ output's HDR tone mapping taken: the game's highlight shoulder is skipped after RenoDRT (LARP_HDR_PQ_REBUILD, on by default)"
+            );
+        }
+        let variant = name.ends_with(".atlas.dxil");
+        if variant && !atlas {
+            continue;
+        }
+        let unvignetted = name.ends_with(".novig.dxil");
+        if unvignetted && !novig {
             continue;
         }
         match load(&path) {
@@ -321,7 +362,15 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 if hdr {
                     tracing::info!(file = %path.display(), "shader replacement: the HDR tone mapping's (crate::tonemap)");
                 }
-                files.insert(key, file);
+                if variant {
+                    tracing::info!(file = %path.display(), "shader replacement: the shadow atlas layout's (LARP_SHADOW_ATLAS_LAYOUT=1)");
+                }
+                if unvignetted {
+                    tracing::info!(file = %path.display(), "shader replacement: Vignette Off's (LARP_NO_VIGNETTE=1)");
+                }
+                if variant || unvignetted || !(atlas && files.contains_key(&key)) {
+                    files.insert(key, file);
+                }
             }
             Err(why) => {
                 refused += 1;
@@ -518,11 +567,38 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+/// Whether the `.novig` replacements are read: `LARP_NO_VIGNETTE=1` (Vignette Off; `tint` keeps
+/// the radial edge colour, so the plain one) and tone mapping off.
+fn no_vignette_variant(value: Option<&str>, tonemap: bool) -> bool {
+    !tonemap && value.is_some_and(|v| v.trim() == "1")
+}
+
+/// The game's PQ output (`PS_BlitHDRACES`, the HDR10 encode with the game's own highlight shoulder)
+/// under the hashes of a rebuild of the program hdr-larp's replacement was written for
+/// (`6c948c6e56430fb7.pixel.hdr.hlsl`, the local shaders' `replace-hdr`). larp-frontier's 2026.12.09
+/// RC7 found its build drew the PQ output with `76cf21306691cd0c`, the same program built again
+/// (checked there against its disassembly: the same table, constants, transfer modes and dither), so
+/// the replacement never loaded and the game's shoulder ran after RenoDRT: HDR with a tone mapper
+/// looked like the game's default. Its fix ships the same source under the new hash too; here that
+/// copy sits in `replace-hdr` beside the first (`76cf21306691cd0c.pixel.hdr.hlsl`), read only where
+/// HDR tone mapping is on for the run, as every `.hdr` replacement, and then only with
+/// `LARP_HDR_PQ_REBUILD` (on by default since 1.3 RC3: a tester confirmed RenoDRT engages with it, #257; `=0` leaves it out). The
+/// log's "shader replaced" line with `76cf21306691cd0c` shows it in use.
+const REBUILT_PQ_OUTPUT: [&str; 1] = ["76cf21306691cd0c."];
+
+/// Whether the replacement file `name` is read: anything but a [`REBUILT_PQ_OUTPUT`] HDR
+/// replacement, and that only where `LARP_HDR_PQ_REBUILD` is on (`switch`, the default).
+fn rebuilt_pq_taken(name: &str, switch: bool) -> bool {
+    switch || !(name.ends_with(".hdr.dxil") && REBUILT_PQ_OUTPUT.iter().any(|h| name.starts_with(h)))
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".hdr.dxil").or_else(|| key(name, ".dxil")) else {
+    let Some((hash, stage, kind)) =
+        key(name, ".hdr.dxil").or_else(|| key(name, ".atlas.dxil")).or_else(|| key(name, ".novig.dxil")).or_else(|| key(name, ".dxil"))
+    else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
@@ -813,9 +889,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
-    let undeclared = file.bindings.iter().find_map(|b| {
+    let undeclared = file.bindings.iter().find(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
-        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
+        unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))
     });
     if let Some(b) = undeclared {
         REFUSED.fetch_add(1, Relaxed);
@@ -1057,6 +1133,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vignette_off_reads_the_novig_replacements_without_hdr() {
+        assert!(no_vignette_variant(Some("1"), false));
+        assert!(no_vignette_variant(Some(" 1 "), false));
+        assert!(!no_vignette_variant(Some("1"), true), "HDR: its own vignette strength");
+        assert!(!no_vignette_variant(Some("tint"), false), "tint keeps the edge colour: the plain one");
+        assert!(!no_vignette_variant(None, false));
+        assert!(!no_vignette_variant(Some("0"), false));
+    }
+
+    #[test]
+    fn the_rebuilt_pq_output_waits_for_its_switch() {
+        assert!(!rebuilt_pq_taken("76cf21306691cd0c.pixel.hdr.dxil", false));
+        assert!(rebuilt_pq_taken("76cf21306691cd0c.pixel.hdr.dxil", true));
+        // The first build's PQ output, the composite and every other file are read as before.
+        assert!(rebuilt_pq_taken("6c948c6e56430fb7.pixel.hdr.dxil", false));
+        assert!(rebuilt_pq_taken("7c649c422f6208e4.pixel.hdr.dxil", false));
+        assert!(rebuilt_pq_taken("76cf21306691cd0c.pixel.dxil", false));
+    }
+
+    #[test]
     fn the_variants_folder_is_beside_the_folder() {
         let at = |d: &str| variants_folder(Path::new(d));
         assert_eq!(at(r"C:\larp\target\shader-replace"), Path::new(r"C:\larp\target\shader-replace-610"));
@@ -1073,5 +1169,16 @@ mod tests {
         assert!(shadow_replacement_left_out(Some(" 0")));
         assert!(!shadow_replacement_left_out(Some("1")));
         assert!(!shadow_replacement_left_out(Some(" 1 ")));
+    }
+
+    #[test]
+    fn an_atlas_variant_names_its_program_and_is_read_before_the_plain_file() {
+        let variant = "07c93bfb77fecebb.compute.atlas.dxil";
+        assert_eq!(key(variant, ".atlas.dxil").map(|(h, s, _)| (h, s)), Some(("07c93bfb77fecebb".to_owned(), "compute")));
+        assert!(key(variant, ".dxil").is_none());
+        // `read` relies on the order: a plain file after its variant leaves the variant in place.
+        let mut names = [PathBuf::from("07c93bfb77fecebb.compute.dxil"), PathBuf::from(variant)];
+        names.sort();
+        assert_eq!(names[0], PathBuf::from(variant));
     }
 }

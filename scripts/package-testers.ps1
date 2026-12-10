@@ -1,6 +1,7 @@
-# The tester package of larp-dilih, in one command (from DILIH's scripts\package-testers.ps1). CNF's release
+﻿# The tester package of larp-dilih, in one command (from DILIH's scripts\package-testers.ps1). CNF's release
 # layout, so larp's testers find their way: bin\larp.exe and its runtime, configure.cmd / series-x.cmd /
 # series-s.cmd / options.ini (CNF's, package\), plus our larp-launcher.exe, README.txt (package\README.txt),
+# controls.ini (the built-in keymap) and bin\bindings.ini (the simple controller layout, 1.3),
 # BUILD.txt (commit, date, what is in it), SOURCE-OFFER.txt (GPL-3.0 section 6(b): no source in the package),
 # LICENSE, CREDITS.md and licenses\ (package\licenses: the runtime's licence texts, SOURCES.txt says from where).
 # It goes into a folder outside the repository and its .zip; nothing is uploaded.
@@ -18,6 +19,11 @@
 #                   include (the owner's decision, 2026-12-05): the compiled replacement shaders built from
 #                   LARP_SHADERS_DIR (larp's translations of the game's own shaders). exclude: an empty
 #                   bin\shader-replace (larp stops at its start without the folder); the translator's output runs.
+#   -AtlasDir <folder>
+#                   the Atlas tables (atlas-effects.txt, atlas-cells.txt, atlas-textures.txt; default
+#                   %USERPROFILE%\larp-atlas), made from the game's own files: built into larp.exe compressed
+#                   (LARP_ATLAS_DIR), never in the package as files. The script stops without them (the Atlas and,
+#                   since RC4, the texture budget v2 that reads atlas-textures.txt are on by default).
 #   -Runtime <folder>
 #                   laid out as CNF's bin\ (default %USERPROFILE%\larp-play\bin, read only): D3D12\ (Agility SDK,
 #                   the version agility.rs names), dlss\, fsr\, streamline\ (NVIDIA Streamline SDK 2.14: sl.*.dll and
@@ -38,6 +44,7 @@ param(
     [string]$Branch = 'larp-dilih',
     [string]$Commit = '',
     [ValidateSet('include', 'exclude')][string]$Shaders = 'include',
+    [string]$AtlasDir = (Join-Path $env:USERPROFILE 'larp-atlas'),
     [string]$Runtime = (Join-Path $env:USERPROFILE 'larp-play\bin'),
     [string]$VcRedist = '',
     [string]$Contact = 'Request the complete corresponding source of this build in the channel or server where you obtained this package.',
@@ -53,6 +60,9 @@ $BuildDir = [IO.Path]::GetFullPath($BuildDir)
 if ($Out.StartsWith($here, [StringComparison]::OrdinalIgnoreCase)) { throw "-Out must be outside the repository: $Out" }
 if ($BuildDir.StartsWith($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)) { throw "-BuildDir must be outside $env:USERPROFILE" }
 if ($Shaders -eq 'include' -and -not $env:LARP_SHADERS_DIR) { throw '-Shaders include needs LARP_SHADERS_DIR (the shader sources the build compiles)' }
+foreach ($t in 'atlas-effects.txt', 'atlas-cells.txt', 'atlas-textures.txt') {
+    if (-not (Test-Path -PathType Leaf (Join-Path $AtlasDir $t))) { throw "no $t in $AtlasDir (-AtlasDir): a package without the Atlas tables built in would lose the Atlas" }
+}
 
 # The commit, and a clean checkout of it (a detached worktree of this repository).
 & git -C $here fetch -q origin
@@ -97,10 +107,11 @@ if (-not $VcRedist) {
 # <checkout>\target\shader-replace, and makes the icon the launcher's build takes, target\icon\larp.ico).
 # Source paths in the program's messages: the checkout's as '.', the cargo registry's as '~'.
 $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$BuildDir=."
+$env:LARP_ATLAS_DIR = $AtlasDir   # (crates\larp-gpu\build.rs: the build fails if the tables are not there)
 Push-Location $BuildDir
 $ErrorActionPreference = 'Continue'   # (cargo writes its progress to the error stream)
 try { & cargo build --release --locked -p larp --target-dir (Join-Path $BuildDir 'target'); $built = $LASTEXITCODE }
-finally { Pop-Location; Remove-Item Env:RUSTFLAGS; $ErrorActionPreference = 'Stop' }
+finally { Pop-Location; Remove-Item Env:RUSTFLAGS, Env:LARP_ATLAS_DIR; $ErrorActionPreference = 'Stop' }
 if ($built -ne 0) { throw 'larp did not build' }
 $larp = Join-Path $BuildDir 'target\release\larp.exe'
 & (Join-Path $BuildDir 'scripts\build-launcher.ps1')
@@ -139,6 +150,10 @@ foreach ($f in $fontSha.Keys) {
     Copy-Item $src (Join-Path $bin 'fonts')
 }
 Copy-Item $larp $bin
+# The simple controller layout (the owner's bindings.ini, 2026-12-08) as bin\bindings.ini beside larp.exe, which the
+# launcher gives larp (LARP_MNK_BINDINGS) when the player picks it in Folders > Mouse and keys; the repository keeps
+# it as bindings.txt (.ini is not an allowed type).
+Copy-Item (Join-Path $BuildDir 'crates\larp-hle\src\modules\gameinput\bindings.txt') (Join-Path $bin 'bindings.ini')
 Copy-Item $launcher $dir
 foreach ($f in 'LICENSE', 'CREDITS.md', 'CHANGELOG.md') { Copy-Item (Join-Path $BuildDir $f) $dir }
 Copy-Item (Join-Path $Runtime 'D3D12\D3D12Core.dll'), (Join-Path $Runtime 'D3D12\d3d12SDKLayers.dll') (Join-Path $bin 'D3D12')
@@ -186,6 +201,21 @@ if ($Shaders -eq 'include') {
         $shaderCount++
     }
     if ($shaderCount -eq 0) { throw "no replacement shader sources in $replaceSrc" }
+    # 1.3: the variants build.rs compiles from replace-hdr (HDR tone mapping, loaded with HDR and a tone mapper),
+    # replace-atlas (the local-shadow atlas layout, on by default) and replace-novig (Vignette Off), beside the
+    # plain programs: <hash>.<stage>.<variant>.dxil. Without them the package ran unlike the tested build.
+    $variantCount = 0
+    foreach ($v in 'replace-hdr', 'replace-atlas', 'replace-novig') {
+        $vsrc = Join-Path $env:LARP_SHADERS_DIR $v
+        if (-not (Test-Path $vsrc)) { continue }
+        foreach ($src in Get-ChildItem -File (Join-Path $vsrc '*.hlsl')) {
+            $base = [IO.Path]::GetFileNameWithoutExtension($src.Name)
+            $dxil = Join-Path $compiled "$base.dxil"
+            if (-not (Test-Path $dxil)) { throw "no ${dxil}: the build did not compile $v\$($src.Name)" }
+            Copy-Item $dxil (Join-Path $bin 'shader-replace')
+            $variantCount++
+        }
+    }
 }
 
 # options.ini: CNF's, as its release has it (an .ini cannot be in the repository: xtask policy).
@@ -239,22 +269,25 @@ function Get-Version([string]$file) { (Get-Item (Join-Path $bin $file)).VersionI
     "larp-dilih tester package $name"
     "Built $($today.ToString('yyyy-MM-dd HH:mm')) from branch $Branch, commit $full ($commitDate), in a clean checkout."
     "Packaged by scripts\package-testers.ps1 of commit $scriptCommit."
-    "Replacement shaders: $(if ($Shaders -eq 'include') { "included ($shaderCount in bin\shader-replace)" } else { 'not included (bin\shader-replace is empty: the translator''s output runs for those programs)' })"
+    "Replacement shaders: $(if ($Shaders -eq 'include') { "included ($shaderCount in bin\shader-replace, plus $variantCount HDR / shadow-atlas / no-vignette variants)" } else { 'not included (bin\shader-replace is empty: the translator''s output runs for those programs)' })"
     'Ray-tracing position fetch: off, and its preview runtime is not in the package.'
     "Runtime: Agility SDK D3D12Core $coreVersion, DLSS $(Get-Version 'dlss\nvngx_dlss.dll'), FSR upscaler $(Get-Version 'fsr\amd_fidelityfx_upscaler_dx12.dll'), Visual C++ runtime $(Get-Version 'vcruntime140.dll')."
     'Licences: LICENSE (GPL-3.0-or-later), licenses\ (SOURCES.txt says where each comes from). Source: SOURCE-OFFER.txt.'
 ) | Set-Content -Path (Join-Path $dir 'BUILD.txt') -Encoding ASCII
 
-# Every file against the allowlist: no game data, no preview runtime, no cache, save or log.
+# Every file against the allowlist: no game data (the Atlas tables are inside larp.exe, never loose), no preview
+# runtime, no cache, save or log.
 $allowed = @(
     '^(README\.txt|HOW-TO-PLAY\.txt|BUILD\.txt|SOURCE-OFFER\.txt|LICENSE|CREDITS\.md|CHANGELOG\.md|options\.ini|configure\.cmd|series-[sx]\.cmd|larp-launcher\.exe|controls\.ini)$'
-    '^bin\\(larp\.exe|launch\.ps1|configure\.ps1|msvcp140\.dll|vcruntime140(_1)?\.dll|SDL3\.dll)$'
+    '^bin\\(larp\.exe|launch\.ps1|configure\.ps1|msvcp140\.dll|vcruntime140(_1)?\.dll|SDL3\.dll|bindings\.ini)$'
     '^bin\\D3D12\\(D3D12Core|d3d12SDKLayers)\.dll$'
     '^bin\\dlss\\nvngx_dlss[dg]?\.dll$'
     '^bin\\streamline\\(sl\.(interposer|common|dlss_g|reflex|pcl)|nvngx_dlssg)\.dll$'
     '^bin\\fsr\\amd_fidelityfx_(loader|upscaler|framegeneration)_dx12\.dll$'
     '^bin\\fonts\\(ChakraPetch-SemiBold|InterVariable|JetBrainsMono-Bold)\.ttf$'
+    '^bin\\vise\\scripts\\autosave\.luau$'
     '^bin\\shader-replace\\[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$'
+    '^bin\\shader-replace\\[0-9a-f]{16}\.(compute|pixel)\.(hdr|atlas|novig)\.dxil$'
     '^licenses\\SOURCES\.txt$'
     '^licenses\\[^\\]+\\[^\\.]+(\.(txt|md|rtf|pdf|html?))?$'
 )

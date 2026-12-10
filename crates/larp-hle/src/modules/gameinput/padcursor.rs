@@ -1,10 +1,11 @@
-//! The cursor hidden while a pad plays and the window covers its monitor
-//! (`pad_hides_cursor = on` in settings.ini, or `LARP_PAD_HIDES_CURSOR=1`;
-//! off by default, the game's own cursor).
+//! The cursor hidden while a pad plays and the game's window has the focus
+//! (`pad_hides_cursor`, on by default since 1.3, owner: "if the window is in
+//! focus and a user is using a controller then it hides the mouse";
+//! `pad_hides_cursor = off` or `LARP_PAD_HIDES_CURSOR=0` keeps the cursor).
 //!
 //! A pad's use ([`poll`]) hides the system cursor over the game's window
-//! when that window covers its monitor (Alt+Enter's borderless window, or a
-//! window made that size). Moving the mouse past a few pixels, a mouse
+//! while that window is the one in front (any size: windowed, borderless or
+//! covering its monitor). Moving the mouse past a few pixels, a mouse
 //! button or a key shows it again. Everywhere: the world, the menus and the
 //! map, with bindings.ini or without.
 //!
@@ -14,8 +15,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::Relaxed};
 
-use windows_sys::Win32::Foundation::{POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// The mouse must move this far (pixels, either way) to show the cursor
@@ -30,9 +30,10 @@ static WINDOW: AtomicUsize = AtomicUsize::new(0);
 static AT_X: AtomicI32 = AtomicI32::new(0);
 static AT_Y: AtomicI32 = AtomicI32::new(0);
 
-/// Whether `text` (the variable's or settings.ini's) asks for it.
+/// Whether `text` (the variable's or settings.ini's) leaves it on: on unless
+/// `off` / `0` (nothing or `default`: on).
 fn asked(text: Option<&str>) -> bool {
-    text.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
+    !text.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 fn on() -> bool {
@@ -41,7 +42,7 @@ fn on() -> bool {
         let env = std::env::var("LARP_PAD_HIDES_CURSOR").ok();
         let on = asked(env.as_deref().or_else(|| crate::settings::chosen("pad_hides_cursor")));
         if on {
-            tracing::info!("input: the cursor hides in fullscreen while a pad plays (pad_hides_cursor)");
+            tracing::info!("input: the cursor hides over the focused window while a pad plays (pad_hides_cursor)");
         }
         on
     })
@@ -53,25 +54,11 @@ fn cursor() -> Option<POINT> {
     (unsafe { wm::GetCursorPos(&mut p) } != 0).then_some(p)
 }
 
-/// Whether `hwnd` covers the whole of its monitor.
-fn fullscreen(hwnd: *mut std::ffi::c_void) -> bool {
-    let mut window = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    // SAFETY: a plain-data structure, zeroed is valid.
-    let mut monitor: MONITORINFO = unsafe { std::mem::zeroed() };
-    monitor.cbSize = size_of::<MONITORINFO>() as u32;
-    // SAFETY: plain queries on a window of this process, into locals.
-    unsafe {
-        if wm::GetWindowRect(hwnd, &mut window) == 0
-            || GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) == 0
-        {
-            return false;
-        }
-    }
-    covers(&window, &monitor.rcMonitor)
-}
-
-fn covers(window: &RECT, m: &RECT) -> bool {
-    window.left <= m.left && window.top <= m.top && window.right >= m.right && window.bottom >= m.bottom
+/// Whether `hwnd` is the window in front (has the focus).
+fn focused(hwnd: *mut std::ffi::c_void) -> bool {
+    // SAFETY: a plain query.
+    let front = unsafe { wm::GetForegroundWindow() };
+    !front.is_null() && front == hwnd
 }
 
 /// Whether a host pad is in use: a button, a trigger past a quarter or a
@@ -126,7 +113,7 @@ pub(super) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: 
             });
             if moved {
                 give_back("the mouse moved");
-            } else if fullscreen(hwnd) {
+            } else if focused(hwnd) {
                 // SAFETY: a plain Win32 call on the window's thread.
                 unsafe { wm::SetCursor(std::ptr::null_mut()) };
                 return Some(1);
@@ -142,10 +129,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn off_unless_asked() {
-        assert!(!asked(None));
+    fn on_unless_turned_off() {
+        assert!(asked(None));
+        assert!(asked(Some("default")));
         assert!(!asked(Some("off")));
-        assert!(!asked(Some("0")));
+        assert!(!asked(Some(" 0 ")));
         assert!(asked(Some(" On ")));
         assert!(asked(Some("1")));
     }
@@ -156,13 +144,5 @@ mod tests {
         assert!(!in_use(&rest));
         assert!(in_use(&super::super::PadState { right_y: -0.7, ..Default::default() }));
         assert!(in_use(&super::super::PadState { buttons: 1, ..Default::default() }));
-    }
-
-    #[test]
-    fn a_window_covers_its_monitor_or_not() {
-        let m = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
-        assert!(covers(&RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, &m));
-        assert!(covers(&RECT { left: -8, top: -8, right: 2568, bottom: 1448 }, &m));
-        assert!(!covers(&RECT { left: 100, top: 100, right: 1380, bottom: 820 }, &m));
     }
 }

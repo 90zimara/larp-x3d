@@ -250,25 +250,43 @@ pub fn seat_kind() -> Option<Seat> {
 
 /// The vehicle the local player is in, if any.
 fn vehicle_of_player(base: usize) -> Option<u64> {
+    let (main, alt) = vehicles_of_player(base);
+    main.or(alt)
+}
+
+/// The local player's two vehicle states, menus or not (`crate::firstperson` watches both, as
+/// which one changes first when getting in or out is not known; Skodar's): whether the vehicle
+/// component and the other component each say the player is in a vehicle. Both false before
+/// the look hook is placed.
+pub(crate) fn seat() -> (bool, bool) {
+    match PLAY_BASE.load(Ordering::Acquire) {
+        0 => (false, false),
+        base => {
+            let (main, alt) = vehicles_of_player(base);
+            (main.is_some(), alt.is_some())
+        }
+    }
+}
+
+/// The vehicle of the local player by the vehicle component, and by the other component.
+fn vehicles_of_player(base: usize) -> (Option<u64>, Option<u64>) {
     // SAFETY: the image's local player, then its entity state, each pointer checked.
     unsafe {
         let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
         if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
-            return None;
+            return (None, None);
         }
         let handle = ((player + 0x9c) as *const u32).read_unaligned();
         let is_vehicle = |veh: u64| ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE;
-        if let Some(comp) = ped_comp(base, handle, PED_COMP_VEHICLE)
-            && ((comp + 0x10) as *const u32).read_unaligned() & PED_IN_VEHICLE_BIT != 0
-        {
+        let main = ped_comp(base, handle, PED_COMP_VEHICLE).and_then(|comp| {
             let veh = ((comp + 0x898) as *const u64).read_unaligned();
-            if is_vehicle(veh) {
-                return Some(veh);
-            }
-        }
-        let comp = ped_comp(base, handle, PED_COMP_VEH_ALT)?;
-        let veh = ((comp + 0xda0) as *const u64).read_unaligned();
-        (((comp + 0xdb2) as *const u8).read() & 1 != 0 && is_vehicle(veh)).then_some(veh)
+            (((comp + 0x10) as *const u32).read_unaligned() & PED_IN_VEHICLE_BIT != 0 && is_vehicle(veh)).then_some(veh)
+        });
+        let alt = ped_comp(base, handle, PED_COMP_VEH_ALT).and_then(|comp| {
+            let veh = ((comp + 0xda0) as *const u64).read_unaligned();
+            (((comp + 0xdb2) as *const u8).read() & 1 != 0 && is_vehicle(veh)).then_some(veh)
+        });
+        (main, alt)
     }
 }
 

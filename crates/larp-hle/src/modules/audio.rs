@@ -390,6 +390,11 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.slots = (0..counts[4]).map(|_| Slot { voice: Mutex::new(None), ring: Mutex::new(Taken::default()) }).collect();
+    drop(xma);
+    // `LARP_XMA_POOL`: every voice's buffers, made now rather than as the voices play.
+    if pool::on() {
+        pool::prefill(counts[4] as usize);
+    }
     S_OK
 }
 
@@ -512,6 +517,8 @@ use larp_formats::xma;
 
 struct Tuning {
     priority: bool,
+    /// `LARP_AUDIO_MMCSS` ([`title_audio_work`]).
+    mmcss: bool,
     lead_ms: u32,
     hold_ms: u32,
     refill: bool,
@@ -521,6 +528,8 @@ struct Tuning {
     /// `LARP_XMA_PAD_END`.
     pad_end: bool,
     reverb: bool,
+    /// `LARP_AUDIO_REVERB_OVERLAP`.
+    reverb_overlap: bool,
 }
 
 /// A switch that is on unless set to `0`.
@@ -558,6 +567,12 @@ pub(crate) fn reverb() -> bool {
     tuning().reverb
 }
 
+/// `LARP_AUDIO_REVERB_OVERLAP` (on; `=0` off): each reverb block adds the part of the last block's
+/// convolution that spills into it (`dsp::conv`); off, it is dropped as up to 1.2.4.
+pub(crate) fn reverb_overlap() -> bool {
+    tuning().reverb_overlap
+}
+
 /// Milliseconds from a switch: `default` when unset or not a number, at most `max`.
 fn parse_ms(value: Option<&str>, default: u32, max: u32) -> u32 {
     value.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(default).min(max)
@@ -569,6 +584,7 @@ fn tuning() -> &'static Tuning {
         let var = |name: &str| std::env::var(name).ok();
         let tuning = Tuning {
             priority: on_unless_0(var("LARP_AUDIO_PRIORITY").as_deref()),
+            mmcss: on_unless_0(var("LARP_AUDIO_MMCSS").as_deref()),
             lead_ms: parse_ms(var("LARP_AUDIO_BUFFER_MS").as_deref(), 60, 500),
             hold_ms: parse_ms(var("LARP_XMA_HOLD_MS").as_deref(), 50, 1000),
             refill: on_unless_0(var("LARP_XMA_REFILL").as_deref()),
@@ -579,9 +595,11 @@ fn tuning() -> &'static Tuning {
             gain: Some(parse_gain(var("LARP_AUDIO_GAIN").as_deref())).filter(|&g| g != 1.0),
             pad_end: var("LARP_XMA_PAD_END").is_some_and(|v| v.trim() == "1"),
             reverb: on_unless_0(var("LARP_AUDIO_REVERB").as_deref()),
+            reverb_overlap: on_unless_0(var("LARP_AUDIO_REVERB_OVERLAP").as_deref()),
         };
         tracing::info!(
             priority = tuning.priority,
+            mmcss = tuning.mmcss,
             buffer_ms = tuning.lead_ms,
             hold_ms = tuning.hold_ms,
             refill = tuning.refill,
@@ -589,9 +607,11 @@ fn tuning() -> &'static Tuning {
             keep_dry = tuning.seams.keep_dry,
             gain = tuning.gain.unwrap_or(1.0),
             reverb = tuning.reverb,
+            reverb_overlap = tuning.reverb_overlap,
             pad_end = tuning.pad_end,
-            "audio switches (LARP_AUDIO_PRIORITY, LARP_AUDIO_BUFFER_MS, LARP_XMA_HOLD_MS, LARP_XMA_REFILL, \
-             LARP_XMA_CARRY, LARP_XMA_KEEP_DRY, LARP_AUDIO_GAIN, LARP_AUDIO_REVERB, LARP_XMA_PAD_END)"
+            "audio switches (LARP_AUDIO_PRIORITY, LARP_AUDIO_MMCSS, LARP_AUDIO_BUFFER_MS, LARP_XMA_HOLD_MS, LARP_XMA_REFILL, \
+             LARP_XMA_CARRY, LARP_XMA_KEEP_DRY, LARP_AUDIO_GAIN, LARP_AUDIO_REVERB, LARP_AUDIO_REVERB_OVERLAP, \
+             LARP_XMA_PAD_END)"
         );
         tuning
     })
@@ -607,20 +627,10 @@ fn lead_samples(context: Context, ms: u32) -> usize {
 /// critical, then the "Pro Audio" multimedia class. What took effect.
 #[cfg(windows)]
 fn raise_for_audio() -> &'static str {
-    use windows_sys::Win32::System::Threading::{
-        AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
-    };
-    let name: Vec<u16> = "Pro Audio".encode_utf16().chain([0]).collect();
-    let mut index = 0u32;
-    // SAFETY: settings of the calling thread; `name` is NUL-terminated and
-    // outlives the call. The class handle lives as long as the thread.
-    let (critical, mmcss) = unsafe {
-        (
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0,
-            !AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index).is_null(),
-        )
-    };
-    match (mmcss, critical) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+    // SAFETY: a setting of the calling thread.
+    let critical = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
+    match (pro_audio(), critical) {
         (true, _) => "Pro Audio (MMCSS)",
         (false, true) => "time critical (MMCSS refused)",
         (false, false) => "normal (raising refused)",
@@ -630,6 +640,81 @@ fn raise_for_audio() -> &'static str {
 #[cfg(not(windows))]
 fn raise_for_audio() -> &'static str {
     "normal"
+}
+
+/// What a thread of ours that does the console's audio hardware's work begins with
+/// (`LARP_APU_WORKERS`' and `LARP_DSP_THREAD`'s; the XMA decoder's does the same): the
+/// console's floating point mode, and the audio priority unless `LARP_AUDIO_PRIORITY=0`.
+/// What its priority is.
+pub(super) fn audio_worker_start() -> &'static str {
+    // Fading voices decode to denormal floats otherwise (`LARP_DENORMALS=flush`).
+    super::placement::console_float_mode();
+    if tuning().priority { raise_for_audio() } else { "normal (LARP_AUDIO_PRIORITY=0)" }
+}
+
+/// The calling thread joins the "Pro Audio" multimedia class (MMCSS): whether it did.
+#[cfg(windows)]
+fn pro_audio() -> bool {
+    use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+    let name: Vec<u16> = "Pro Audio".encode_utf16().chain([0]).collect();
+    let mut index = 0u32;
+    // SAFETY: a setting of the calling thread; `name` is NUL-terminated and
+    // outlives the call. The class handle lives as long as the thread.
+    unsafe { !AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index).is_null() }
+}
+
+#[cfg(not(windows))]
+fn pro_audio() -> bool {
+    false
+}
+
+/// Called where the title's audio threads do audio-rate work in our code (an
+/// Opus packet, a DSP block, an XMA read command: each has a block to fill
+/// every few ms, and on the console its audio runs beside the game's cores,
+/// not among them). A thread's first call: unless it is one of the frame
+/// threads (main, render, recording, submit, the job pools; `placement`
+/// sorts them), it joins "Pro Audio" (MMCSS), as the host's own audio
+/// threads and our XMA decoder do, so busy game threads and frame
+/// generation's presenting never set its mixing aside (heard as split-second
+/// dropouts); `LARP_AUDIO_MMCSS=0` leaves it as the title set it. Every later
+/// call: the gap since its last one goes to the minute line ([`count::gap`]).
+pub(crate) fn title_audio_work() {
+    thread_local! {
+        static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+    if !SEEN.replace(true) {
+        if !super::placement::frame_thread_now() {
+            join_title_audio();
+            LAST.set(Some(Instant::now()));
+        }
+        return;
+    }
+    if let Some(last) = LAST.get() {
+        let now = Instant::now();
+        LAST.set(Some(now));
+        count::gap(now - last);
+    }
+}
+
+/// [`title_audio_work`]'s first call on a title audio thread.
+fn join_title_audio() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static TRIED: AtomicU32 = AtomicU32::new(0);
+    // shortcut: at most 8 threads join (the title has 3 audio threads); sort by entry if more ever call.
+    if !tuning().mmcss || TRIED.fetch_add(1, Relaxed) >= 8 {
+        return;
+    }
+    let joined = pro_audio();
+    if joined {
+        count::JOINED.fetch_add(1, Relaxed);
+    }
+    #[cfg(windows)]
+    // SAFETY: a plain query of the calling thread.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    #[cfg(not(windows))]
+    let thread = 0u32;
+    tracing::info!(thread, joined, "a title audio thread joins the Pro Audio multimedia class (LARP_AUDIO_MMCSS)");
 }
 
 const ENABLE_XMA: u32 = 5;
@@ -720,6 +805,9 @@ fn rate(context: Context) -> u32 {
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// (`LARP_XMA_POOL`) The frame being decoded, kept so decoding does not allocate; empty
+    /// and unused without it.
+    frame: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -902,6 +990,23 @@ pub(crate) mod count {
     pub(super) static PASS_US: AtomicU64 = AtomicU64::new(0);
     /// Per minute: silence blocks written after a voice's end (`LARP_XMA_PAD_END`).
     pub(super) static PADDED: AtomicU64 = AtomicU64::new(0);
+    /// Per minute: gaps over [`LATE_US`] between a title audio thread's calls
+    /// ([`super::title_audio_work`]), and the longest gap.
+    pub(super) static LATE: AtomicU64 = AtomicU64::new(0);
+    pub(super) static LATE_LONGEST_US: AtomicU64 = AtomicU64::new(0);
+    /// Title audio threads in "Pro Audio" (`LARP_AUDIO_MMCSS`).
+    pub(super) static JOINED: AtomicU64 = AtomicU64::new(0);
+    /// A gap this long on a thread that fills a block every 5-21 ms is a mix
+    /// that came late (or a pause in sound: a loading screen counts once).
+    pub(super) const LATE_US: u64 = 50_000;
+
+    pub(super) fn gap(d: std::time::Duration) {
+        let us = d.as_micros() as u64;
+        if us > LATE_US {
+            add(&LATE);
+            LATE_LONGEST_US.fetch_max(us, Relaxed);
+        }
+    }
 
     pub(super) fn add(n: &AtomicU64) {
         n.fetch_add(1, Relaxed);
@@ -921,9 +1026,10 @@ pub(crate) mod count {
     }
 
     /// The per-minute counts, reset: reads, drained, waits, longest wait,
-    /// passes, pass time summed, longest pass, padded.
-    pub(super) fn take_minute() -> [u64; 8] {
-        [&READS, &DRAINED, &WAITS, &WAIT_US, &PASSES, &PASS_SUM_US, &PASS_US, &PADDED].map(|n| n.swap(0, Relaxed))
+    /// passes, pass time summed, longest pass, padded, late gaps, longest gap.
+    pub(super) fn take_minute() -> [u64; 10] {
+        [&READS, &DRAINED, &WAITS, &WAIT_US, &PASSES, &PASS_SUM_US, &PASS_US, &PADDED, &LATE, &LATE_LONGEST_US]
+            .map(|n| n.swap(0, Relaxed))
     }
 
     pub(super) fn total(n: &AtomicU64) -> u64 {
@@ -986,7 +1092,7 @@ fn minute_line() {
     let first = last.is_none();
     *last = Some(Instant::now());
     drop(last);
-    let [reads, drained, waits, wait_us, passes, pass_sum, pass_us, padded] = count::take_minute();
+    let [reads, drained, waits, wait_us, passes, pass_sum, pass_us, padded, late, late_us] = count::take_minute();
     let [opus, opus_sum, opus_us] = count::OPUS.take();
     let [dsp, dsp_sum, dsp_us] = count::DSP.take();
     if first {
@@ -998,13 +1104,20 @@ fn minute_line() {
         let heap = lock(&HEAP);
         (heap.blocks.len(), heap.blocks.values().map(|b| b.size).sum::<usize>())
     };
-    tracing::info!(
+    let generation = match (larp_gpu::dlssfg::running(), larp_gpu::dlssfg::generated_each()) {
+        (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
+        _ => "off".to_owned(),
+    };
+    let line = format!(
         "audio, last minute: {} XMA contexts enabled ({} with their input used up, {} of them drained and \
          still enabled over 1 s, {} busy at the look), {} enabled and {} disabled since the start; rings hold \
          {} ms and {} ms are decoded ahead per voice on average; {reads} read commands, {drained} left a ring \
          empty with input left, {waits} waited over 1 ms (longest {wait_us} us); {passes} decoding passes, \
          mean {} us, longest {pass_us} us; {padded} silence blocks after an end (LARP_XMA_PAD_END); APU heap \
-         {blocks} blocks, {} MB; on the title's audio threads: {opus} Opus packets, {} ms in all, longest          {opus_us} us; {dsp} DSP commands ({} reverb partitions active), {} ms in all, longest {dsp_us} us",
+         {blocks} blocks, {} MB; on the title's audio threads: {opus} Opus packets, {} ms in all, longest \
+         {opus_us} us; {dsp} DSP commands ({} reverb partitions active), {} ms in all, longest {dsp_us} us; \
+         {late} gaps over {} ms in their work (a mix that came late, or a pause in sound; longest {} ms), {} of \
+         them in Pro Audio (LARP_AUDIO_MMCSS); frame generation {generation}",
         c.enabled,
         c.ended,
         c.stuck,
@@ -1018,7 +1131,22 @@ fn minute_line() {
         opus_sum / 1000,
         super::dsp::partitions(),
         dsp_sum / 1000,
+        count::LATE_US / 1000,
+        late_us / 1000,
+        count::total(&count::JOINED),
     );
+    // Warned, so that a log at LARP_LOG=warn shows a minute with dropouts.
+    if drained + late != 0 {
+        tracing::warn!("{line}");
+    } else {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = super::apu::workers_line() {
+        tracing::info!("audio decoder workers (LARP_APU_WORKERS), last minute: {line}");
+    }
+    if let Some(line) = super::dsp::thread_line() {
+        tracing::info!("audio DSP thread (LARP_DSP_THREAD), last minute: {line}");
+    }
 }
 
 /// Written only when the context arrays are allocated or released.
@@ -1129,9 +1257,17 @@ impl Xma {
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
+        // `LARP_XMA_POOL`: buffers from the pool (a voice enabled again without a disable
+        // between keeps its own, emptied).
+        let (pcm, frame) = if pool::on() {
+            pool::take(voice.take().map(|old| (old.pcm, old.frame)))
+        } else {
+            (VecDeque::new(), Vec::new())
+        };
         *voice = Some(Voice {
             decoder,
-            pcm: VecDeque::new(),
+            pcm,
+            frame,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             dry_since: None,
@@ -1149,6 +1285,9 @@ impl Xma {
         });
         *lock(&slot.ring) = Taken::default();
         drop(voice);
+        if pool::rescan() {
+            pool::enabled();
+        }
         count::add(&count::ENABLES);
         wake_decoder();
     }
@@ -1182,6 +1321,9 @@ impl Xma {
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        if pool::on() {
+            pool::give(voice.pcm, voice.frame);
+        }
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -1233,9 +1375,20 @@ impl Xma {
         let mut active = 0;
         let mut first = true;
         let (lead_ms, pad_end) = (tuning().lead_ms, tuning().pad_end);
+        let rescan = pool::rescan();
+        let mut enables = if rescan { pool::enables() } else { 0 };
         // Each round keeps the contexts it wrote a block or decoded ahead for;
         // 64 rounds cover the deepest ring (31 blocks) and the longest lead.
         for _ in 0..64 {
+            // `LARP_XMA_RESCAN`: a voice enabled since the list was made is put back in it.
+            if rescan {
+                let now = pool::enables();
+                if now != enables {
+                    enables = now;
+                    busy.clear();
+                    busy.extend(0..self.slots.len() as u32);
+                }
+            }
             if busy.is_empty() {
                 break;
             }
@@ -1443,9 +1596,15 @@ fn decode_with(context: Context, voice: &mut Voice, seams: Seams) -> bool {
             // over, so a frame across the gap goes with its state.
             if !voice.carried {
                 if let Some(decoder) = &mut voice.decoder {
-                    let mut tail = Vec::new();
-                    decoder.flush(&mut tail);
-                    voice.pcm.extend(tail);
+                    if pool::on() {
+                        voice.frame.clear();
+                        decoder.flush(&mut voice.frame);
+                        voice.pcm.extend(&voice.frame);
+                    } else {
+                        let mut tail = Vec::new();
+                        decoder.flush(&mut tail);
+                        voice.pcm.extend(tail);
+                    }
                 }
                 if voice.head.take().is_some() {
                     seam::add(seam::DRY);
@@ -1511,7 +1670,9 @@ fn decode_with(context: Context, voice: &mut Voice, seams: Seams) -> bool {
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate(context)));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    // `LARP_XMA_POOL`: into the voice's kept frame buffer, given back below.
+    let pooled = pool::on();
+    let mut pcm = if pooled { kept_frame(&mut voice.frame) } else { Vec::with_capacity(xma::FRAME_SAMPLES * channels) };
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
@@ -1545,6 +1706,9 @@ fn decode_with(context: Context, voice: &mut Voice, seams: Seams) -> bool {
     let skip = (voice.skip * channels).min(pcm.len());
     voice.skip -= skip / channels;
     voice.pcm.extend(&pcm[skip..]);
+    if pooled {
+        voice.frame = pcm;
+    }
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -1579,7 +1743,9 @@ fn decode_across(context: Context, voice: &mut Voice, current: u32, data: &[u8],
     seam::add(seam::CARRIED);
     let channels = context.channels();
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate(context)));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    // `LARP_XMA_POOL`: into the voice's kept frame buffer, given back below.
+    let pooled = pool::on();
+    let mut pcm = if pooled { kept_frame(&mut voice.frame) } else { Vec::with_capacity(xma::FRAME_SAMPLES * channels) };
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
@@ -1590,6 +1756,9 @@ fn decode_across(context: Context, voice: &mut Voice, current: u32, data: &[u8],
     let skip = (voice.skip * channels).min(pcm.len());
     voice.skip -= skip / channels;
     voice.pcm.extend(&pcm[skip..]);
+    if pooled {
+        voice.frame = pcm;
+    }
     // Where the next frame is, in this input.
     let next = frame.next.map_or(0, |n| n - seam * xma::PACKET_BYTES * 8);
     if next == 0 {
@@ -1597,6 +1766,13 @@ fn decode_across(context: Context, voice: &mut Voice, current: u32, data: &[u8],
     }
     context.set_field(2, 0, 26, next as u32);
     true
+}
+
+/// (`LARP_XMA_POOL`) A voice's kept frame buffer, emptied, taken out of it for a decode.
+fn kept_frame(frame: &mut Vec<i16>) -> Vec<i16> {
+    let mut pcm = std::mem::take(frame);
+    pcm.clear();
+    pcm
 }
 
 /// Clears the "input ran out" status and its error flag, which a refill ends.
@@ -1727,7 +1903,10 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
                 }
             }
         }
-        ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
+        ADVANCE_XMA_READ => {
+            title_audio_work();
+            xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0));
+        }
         _ => return false,
     }
     true
@@ -1973,6 +2152,9 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
 /// `LARP_AUDIO_DEVICE_MS`: the WASAPI buffer asked longer.
 mod device;
 
+/// `LARP_XMA_POOL`, `LARP_XMA_RESCAN`.
+mod pool;
+
 pub(crate) fn module() -> HleModule {
     device::install();
     HleModule {
@@ -2038,6 +2220,7 @@ mod tests {
         Voice {
             decoder: None,
             pcm: (1..=samples as i16).collect(),
+            frame: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -3025,6 +3208,7 @@ mod coprocessor_tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -3155,6 +3339,7 @@ mod coprocessor_tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,

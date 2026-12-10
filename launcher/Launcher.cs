@@ -26,8 +26,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("larp-dilih")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("1.2.4.2")]
-[assembly: AssemblyFileVersion("1.2.4.2")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 namespace Larp
 {
@@ -63,6 +63,14 @@ namespace Larp
             m.Size = (short)Marshal.SizeOf(typeof(DevMode));
             for (int n = 0; n < 1000 && EnumDisplaySettings(null, n, ref m); n++) sizes.Add(m.PelsWidth + "x" + m.PelsHeight);
             return sizes;
+        }
+
+        // A display's refresh rate now (ENUM_CURRENT_SETTINGS), 0 when Windows does not say.
+        public static int Hz(string device)
+        {
+            DevMode m = new DevMode();
+            m.Size = (short)Marshal.SizeOf(typeof(DevMode));
+            return EnumDisplaySettings(device, -1, ref m) ? m.Frequency : 0;
         }
     }
 
@@ -145,7 +153,7 @@ namespace Larp
         }
 
         // A plain warning when the PC has less than larp needs to run well ("" when it has enough). Measured on the
-        // pans at Jason's house (feat/larp-lowend, 2026-12-05, 1440p DLSS Quality): larp's working set 15-17 GB (22 GB
+        // pans at the bench house (feat/larp-lowend, 2026-12-05, 1440p DLSS Quality): larp's working set 15-17 GB (22 GB
         // committed), 9.2-9.5 GB of the card's own memory in use.
         public static string Warning()
         {
@@ -155,7 +163,7 @@ namespace Larp
             if (ram > 0 && ram < 20) low.Add(string.Format("{0:0} GB of RAM", ram));
             if (card != null && vram > 0 && vram < 10) low.Add(string.Format("a {0:0} GB card", vram));
             if (low.Count == 0) return "";
-            return "This PC has " + string.Join(" and ", low.ToArray()) + ": less than larp needs to run smoothly. Low-end (on the Advanced page) sets lighter settings; close other programs (browsers too) while you play.";
+            return "This PC has " + string.Join(" and ", low.ToArray()) + ": less than larp needs to run smoothly. The Low end settings tier (on the Picture page) sets lighter settings; close other programs (browsers too) while you play.";
         }
     }
 
@@ -187,7 +195,10 @@ namespace Larp
             pick("resolution", small || (height > 0 && height < 1440) ? "1920x1080" : "2560x1440");
             if (card != null)
             {
-                pick("upscaler", card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ? "dlss" : "fsr");
+                bool rtx = card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0;
+                pick("upscaler", rtx ? "dlss" : "fsr");
+                // RTX: DLSS with Ray Reconstruction by default (owner, 1.3): cleaner ray tracing for about 2 ms.
+                pick("rr", rtx ? "on" : "off");
                 // Under 10 GB: Performance; 10 to 19 GB: Balanced; 20 GB and more: Quality.
                 pick("upscaler_mode", small ? "performance" : vram >= 19.5 ? "quality" : "balanced");
             }
@@ -558,6 +569,8 @@ namespace Larp
             sizes.Add("custom");
             List<string> sizeNames = sizes.ConvertAll(v => v == "auto" ? "Auto (this display, " + own + ")" : v == "custom" ? "Custom size..." : v);
             const string f10 = " Also in the game's F10 menu: a change made there shows here.";
+            // The rows that only controls.ini's keyboard and mouse read (bindings.ini has lines of its own).
+            const string ciOnly = " Only with controls.ini (the default; Folders > Mouse and keys): with a bindings.ini (the simple controller layout or your own), ";
             List<Opt> list = new List<Opt>();
 
             // ---- the rows, each on its page (Group). This order is the order of settings.ini's lines: keep it ----
@@ -579,18 +592,24 @@ namespace Larp
                 new string[] { "off", "on" },
                 new string[] { "Off (SDR)", "HDR10" },
                 "HDR10 output: with Windows' HDR on for the display, the game renders HDR and larp shows it in HDR10 at the display's own brightness; with Windows' HDR off it stays SDR. The HUD's white: HDR_PAPER_WHITE (80 to 500 nits, 150) in Further switches; the peak: HDR_MAX_NITS.") { Env = "LARP_HDR", Sets = new string[] { null, "1" } });
+            // F10's hdr_tonemap (larp-gpu tonemap.rs), only with HDR on. In no tier: off stays the default.
+            list.Add(new Opt(Group.Display, "hdr_tonemap", "HDR tone mapper", "off",
+                new string[] { "off", "game", "renodrt", "aces", "dice", "reinhard" },
+                new string[] { "Off", "Game's curve", "RenoDRT", "ACES", "DICE", "Reinhard" },
+                "Tone mapping and grading of the game's HDR picture before its HUD, built in. Only with HDR on (the row above). RenoDRT is the reference; Game's curve keeps the game's own curve with the grading; Off leaves the game's picture untouched. The peak and the grading are rows of the game's F10 menu (Display page). Its shaders are read when the game starts: turned on in F10 while it was off, it takes effect at the next start." + f10)
+                { Ini = "hdr_tonemap", Notes = new string[] { "The game's own HDR picture, untouched.", "The game's own curve, with F10's grading.", "The reference.", null, null, null } });
             list.Add(new Opt(Group.Upscaling, "upscaler", "Upscaler", "dlss",
                 new string[] { "dlss", "fsr", "dittosr", "off" },
                 new string[] { "NVIDIA DLSS", "AMD FSR", "DittoSR", "Off" },
-                "What upscales the picture: NVIDIA DLSS (RTX cards), AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On GTX, AMD and Intel cards DLSS gives FSR. Ray Reconstruction is the row below." + f10)
-                { Ini = "upscaler", Notes = new string[] { "RTX cards.", "Any card. FSR 4 on the AMD cards that have it, else 3.1.", "Not shipped with larp: its dittosr folder beside larp.exe.", "The game's own upscaling, from two thirds of the size." } });
+                "What upscales the picture: NVIDIA DLSS (RTX cards), AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or Off: the game's own anti-aliasing (TAA) at the Render scale (upscaler off) row's size, 100% native; frame generation and sharpening work with it too. On GTX, AMD and Intel cards DLSS gives FSR. DLSS runs NVIDIA's transformer model on RTX 40 and 50 cards and the lighter CNN model (preset E, several ms a frame less) on RTX 20 and 30 cards, by itself; DLSS_PRESET=M (or K, E) in Further switches picks one. Ray Reconstruction is the row below." + f10)
+                { Ini = "upscaler", Notes = new string[] { "RTX cards.", "Any card. FSR 4 on the AMD cards that have it, else 3.1.", "Not shipped with larp: its dittosr folder beside larp.exe.", "The game's own anti-aliasing (TAA) at Render scale (upscaler off); 100% = native." } });
             // Owner 2026-12-06: Ray Reconstruction a row of its own under DLSS, with its model. settings.ini keeps
             // one key for both (upscaler = dlss-rr): Pull and Push turn it into these two rows and back.
-            list.Add(new Opt(Group.Upscaling, "rr", "Ray Reconstruction", "off",
+            list.Add(new Opt(Group.Upscaling, "rr", "Ray Reconstruction", "on",
                 new string[] { "off", "on" },
                 new string[] { "Off", "On" },
                 "With NVIDIA DLSS only: DLSS Ray Reconstruction denoises the ray tracing as it upscales, for cleaner reflections, shadows and bounce light, at about 2 ms more card time a frame (RTX 5080). Its render size is the Upscaler quality row's. With another upscaler, or on an AMD or Intel card, it does nothing." + f10)
-                { Notes = new string[] { "Plain DLSS.", "Cleaner ray tracing, a little slower. RTX cards." } });
+                { Notes = new string[] { "Plain DLSS.", "The default on RTX cards: cleaner ray tracing, a little slower." } });
             list.Add(new Opt(Group.Upscaling, "rr_model", "RR model", "default",
                 new string[] { "default", "d", "e", "f" },
                 new string[] { "Default", "D", "E", "F" },
@@ -602,32 +621,42 @@ namespace Larp
                 "The render size while DLSS or FSR upscales, each side as a part of the output's (shown for the Resolution chosen). A smaller scene is less work for the card; where the processor is the limit it changes nothing." + f10)
                 { Ini = "upscaler_mode", NamesFor = s => QualityNames(resolution.Of(s)),
                   Notes = new string[] { "The full size, anti-aliasing only: sharpest, heaviest.", "Between DLAA and Quality.", "Sharper, more work for the card.", "Between Quality and Performance.", "Less work for the card.", "The softest picture, the least work." } });
+            // Upscaler off: the game's own TAA at this size (1.3); the texts are settings.ini's (F10's) own.
+            list.Add(new Opt(Group.Upscaling, "taa_scale", "Render scale (upscaler off)", "default",
+                new string[] { "default", "1/2", "2/3", "3/4", "4/5", "5/6", "7/8", "9/10", "11/12", "14/15", "29/30", "1/1" },
+                new string[] { "Default (67%)", "50%", "67%", "75%", "80%", "83%", "88%", "90%", "92%", "93%", "97%", "100% (native)" },
+                "With Upscaler off: the game's own anti-aliasing (TAA) at this render size, each side as a part of the output's. 100% is native: the output's size, anti-aliased by the game's TAA, no upscaling. Default is the game's own two thirds. With DLSS or FSR, Upscaler quality sets the size instead. Frame generation and Sharpening work with it." + f10)
+                { Ini = "scaling_mode", Notes = new string[] { "The game's own: two thirds of the output (on a size not among the game's own five, such as 21:9 or 16:10, larp's native display mode makes it the full size).", null, null, null, null, null, null, null, null, null, null, "Native: the game's TAA at the output's size. The heaviest." } });
             list.Add(new Opt(Group.FrameGen, "framegen", "Frame generation", "off",
                 new string[] { "off", "2x", "3x", "4x" },
                 new string[] { "Off", "2x", "3x", "4x" },
-                "Pictures generated between the game's frames: smoother, not more responsive. Needs DLSS or FSR upscaling. DLSS frame generation is larp's own through the driver (no Streamline needed): 2x on RTX 40 and 50 cards, 3x and 4x on RTX 50; a larger request than the card can do gives what it can. FSR makes 2x on any card. The generator and its backend are below." + f10)
+                "Pictures generated between the game's frames: smoother, not more responsive. Works with DLSS, FSR or Upscaler off (then from the game's own anti-aliasing, TAA). DLSS frame generation is larp's own through the driver (no Streamline needed): 2x on RTX 40 and 50 cards, 3x and 4x on RTX 50; a larger request than the card can do gives what it can. FSR makes 2x on any card. The generator and its backend are below." + f10)
                 { Ini = "frame_generation", Kind = Kind.Segments, Tags = new string[] { null, null, "RTX 50", "RTX 50" } });
             list.Add(new Opt(Group.FrameGen, "fps", "Frame rate cap", "60",
-                new string[] { "30", "40", "60" },
-                new string[] { "30 fps", "40 fps", "60 fps" },
-                "The frames a second the game aims for: its frame interval and the least step of its game clock." + f10)
-                { Ini = "frame_rate", Kind = Kind.Segments });
+                new string[] { "30", "40", "60", "72", "90", "100", "120", "144", "165", "180", "240", "300" },
+                new string[] { "30 fps", "40 fps", "60 fps", "72 fps", "90 fps", "100 fps", "120 fps", "144 fps", "165 fps", "180 fps", "240 fps", "300 fps" },
+                "The frames a second the game aims for: its frame interval and the least step of its game clock. The console's are 30, 40 and 60; above 60 larp's clock runs at the cap. 30 and 40 hold the game's real frames there however fast the card is: frame generation multiplies the pictures you see, not how the game responds, so pick 60 or more unless you want the console's pace." + f10)
+                { Ini = "frame_rate" });
             list.Add(new Opt(Group.Picture, "raytracing", "Ray tracing", "auto",
                 new string[] { "auto", "ultra", "high", "medium", "low", "custom" },
                 new string[] { "Auto", "Ultra", "High", "Medium", "Low", "Custom (set in F10)" },
-                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Soft shadows are a separate setting (in the F10 menu), Low by default." + f10)
+                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Auto is the game's own for the console chosen (Series S or Series X), with larp's Low structures, the default. The other presets set values neither console uses by default and ask first (F10 marks such values beside them); every preset keeps sun and lamp shadows at Low, the consoles' own (above Low: hair casts no shadow in the sun; black 16 x 16 blocks in lamp shadows, #244). A mix set in F10 shows as Custom and Play leaves it alone.")
                 {
+                    // No preset is held (owner, console defaults): Auto writes `default` for each key, which runs the
+                    // title's own for the console chosen (larp-game settings.rs CONSOLE_DEFAULTS).
                     Inis = new string[] { "rt_directional_shadows", "rt_local_shadows", "bvh_quality", "rt_dynamic_shadows", "rt_lod_light_shadows" },
                     Presets = new string[][] {
                         new string[] { "default", "default", "default", "default", "default" },
-                        new string[] { "ultra", "ultra", "ultra", "on", "on" },
-                        new string[] { "high", "high", "high", "on", "on" },
-                        new string[] { "medium", "medium", "medium", "default", "default" },
-                        // The sun stays Medium (its Low gave blocky tiles); lamp shadows Low drew clean with the 1.2.3 shadow fixes (N12-sb-lo).
-                        new string[] { "medium", "low", "low", "default", "off" },
+                        // Sun and lamp shadows Low only in every preset (owner 2026-12-09: the sun's Low lets hair cast
+                        // its shadow, "just keep sun shadow low, force it, and no one can change it"; from Medium up, black
+                        // 16 x 16 blocks in lamp shadows until fixed; larp holds both at Low whatever is written).
+                        new string[] { "low", "low", "ultra", "on", "on" },
+                        new string[] { "low", "low", "high", "on", "on" },
+                        new string[] { "low", "low", "medium", "default", "default" },
+                        new string[] { "low", "low", "low", "default", "off" },
                         null },
-                    Notes = new string[] { "The game's own for the console chosen, with structures and soft shadows at Low and sun shadows Medium at least.", "Slowest: the most detailed sun and lamp shadows.", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
-                        "Fastest: less detailed lamp shadows and structures, no distant-light shadows; the sun's stay Medium (its Low gives blocky tiles).", "A mix chosen in the F10 menu: Play leaves it as it is." }
+                    Notes = new string[] { "The game's own for the console chosen (Series S or Series X), with larp's Low structures.", "Slowest: the most detailed ray-tracing structures (sun and lamp shadows stay Low).", "More detailed structures than Medium, more work for the card.", "What larp is tested with.",
+                        "Fastest: less detailed structures, no distant-light shadows; sun and lamp shadows stay Low.", "A mix chosen in the F10 menu: Play leaves it as it is." }
                 });
             list.Add(new Opt(Group.Game, "console", "Console", "series-x",
                 new string[] { "series-x", "series-s" },
@@ -640,10 +669,11 @@ namespace Larp
                 "The view from the character's eyes, on foot and driving (game build 1.0.2.1). F7 in the game switches it at any time." + f10) { Ini = "first_person" });
 
             // ---- Picture, with the sharpening rows on Upscaling ----
-            list.Add(new Opt(Group.Picture, "vignette", "Vignette", "off",
+            // On by default, as the game ships (1.3); Off is LARP_NO_VIGNETTE=1.
+            list.Add(new Opt(Group.Picture, "vignette", "Vignette", "on",
                 new string[] { "off", "on" },
                 new string[] { "Off", "On" },
-                "The game's darkening toward the screen's edges. Nothing else in the picture changes.") { Env = "LARP_NO_VIGNETTE", Sets = new string[] { "1", null } });
+                "The game's darkening toward the screen's edges, on as the game ships it. Off takes it out; nothing else in the picture changes.") { Env = "LARP_NO_VIGNETTE", Sets = new string[] { "1", null } });
             // The game's own effects: Off leaves one out (LARP_NO_...=1).
             string[] effects = {
                 "gradient", "Screen gradient", "LARP_NO_SCREEN_GRADIENT", "The game's dark screen edges: the colour gradients down and across the screen that darken the top, bottom and sides, most at night.",
@@ -663,7 +693,7 @@ namespace Larp
             list.Add(new Opt(Group.Upscaling, "sharpening", "Sharpening", "off",
                 new string[] { "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1" },
                 new string[] { "Off", "0.1", "0.2", "0.3 (light)", "0.4", "0.5 (medium)", "0.6", "0.7", "0.8 (strong)", "0.9", "1.0" },
-                "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's or AMD CAS's under DLSS (DLSS sharpener, below), none with the game's own upscaler." + f10) { Ini = "upscaler_sharpening", Kind = Kind.Slider });
+                "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's or AMD CAS's under DLSS (DLSS sharpener, below), and the same on the game's own anti-aliasing (TAA) with Upscaler off." + f10) { Ini = "upscaler_sharpening", Kind = Kind.Slider });
             list.Add(new Opt(Group.Upscaling, "lumasharpen", "Luma sharpen", "0",
                 new string[] { "0", "0.2", "0.4", "0.65", "0.8", "1.0" },
                 new string[] { "Off", "0.2", "0.4 (light)", "0.65 (medium)", "0.8", "1.0 (strong)" },
@@ -703,21 +733,36 @@ namespace Larp
                 new string[] { "skip", "play" },
                 new string[] { "Skip, straight to the menu", "Play" },
                 "Skip: the game starts with -skipToIIS, past the intro. Play: without it, so the game's own intro plays first."));
-            list.Add(new Opt(Group.Game, "movies", "Movies", "play",
-                new string[] { "play", "1", "all" },
-                new string[] { "Play", "Skip logos and intros", "Skip all" },
-                "The game's Bink movies: those that play once (logos, intros) can be skipped, or all of them, the looping menu backgrounds too.")
-                { Env = "LARP_SKIP_BINK", Sets = new string[] { null, "1", "all" }, Notes = new string[] { "As the game plays them.", "The movies that play once.", "The menu backgrounds too: they stay dark." } });
+            // Off by default (owner, 1.3: they show the game's own graphics and dev settings); On is
+            // LARP_GRAPHICS_MENU=1. First person in the View cycle is not this
+            // row's: the View cycle has third-person views only unless LARP_VIEW_FIRST_PERSON=1.
+            list.Add(new Opt(Group.Game, "native_menus", "Game's hidden menus", "off",
+                new string[] { "on", "off" },
+                new string[] { "On", "Off" },
+                "Off (the default): the game's menus as the game ships them. On: the game's own Graphics and Dev settings tabs (Dev has the game's FPS / CPU / GPU counter) and its First-Person control settings (ReVIctory's), for testing. The View button cycles third-person views only either way; first person is F7, or holding View on a controller (its own option). LARP_VIEW_FIRST_PERSON=1 in Further switches puts First Person back in the View cycle.")
+                { Env = "LARP_GRAPHICS_MENU", Sets = new string[] { "1", null } });
+            // Off by default (1.3: not needed for a normal playthrough): On is LARP_VISE=1. The VISE button turns it on.
+            list.Add(new Opt(Group.Game, "vise", "VISE mods", "off",
+                new string[] { "on", "off" },
+                new string[] { "On, when installed", "Off" },
+                "Starts VISE, a script extender and mod loader (someone else's, MIT licence, not part of larp), when it is in bin\\vise\\ (the VISE button below gets it and turns this on): Luau scripts in bin\\vise\\scripts\\, C++ plugins in bin\\vise\\plugins\\, file overrides in bin\\vise\\mods\\, its menu on F4 or Insert. Off (the default): not started.")
+                { Env = "LARP_VISE", Sets = new string[] { "1", null } });
             list.Add(new Opt(Group.Controls, "prompts", "Button prompts", "auto",
                 new string[] { "auto", "xbox", "playstation", "keys" },
                 new string[] { "Automatic", "Xbox", "PlayStation", "Keyboard key caps" },
                 "The button pictures in the game's prompts, set at the start.")
                 { Env = "LARP_PROMPTS", Sets = new string[] { null, "xbox", "playstation", "keys" },
-                  Notes = new string[] { "PlayStation with a DualSense or DS4, else Xbox.", null, null, "The keys and mouse buttons controls.ini binds." } });
+                  Notes = new string[] { "Follows the device you use: keyboard keys with mouse and keyboard, the pad's buttons with a controller (PlayStation symbols for a DualSense or DS4, else Xbox's).", null, null, "The keys and mouse buttons bound (bindings.ini, or controls.ini)." } });
             list.Add(new Opt(Group.Controls, "pad_rumble", "Rumble", "on",
                 new string[] { "on", "off" },
                 new string[] { "On", "Off" },
                 "The controller's vibration motors, a DualSense's and DualShock 4's too. They stop while the game is not the window in front." + f10) { Ini = "pad_rumble" });
+            // Owner, 1.3: off by default. larp-hle gameinput/viewhold.rs; every pad larp reads, either Keys reach.
+            list.Add(new Opt(Group.Controls, "pad_first_person_hold", "Hold for 1st person", "off",
+                new string[] { "off", "on" },
+                new string[] { "Off", "On" },
+                "Hold the camera button to switch first person on and off (the camera button's taps cycle the third-person views). The controller's way into first person: hold its camera button (View on Xbox, Create or the touchpad press on PlayStation) half a second and first person switches, as F7 does, with no extra camera step; a tap reaches the game when the button comes up. In menus, the map and pause the button works as before. Works with every controller and either Keys reach; the keyboard is not affected." + f10)
+                { Ini = "pad_first_person_hold" });
             list.Add(new Opt(Group.Controls, "ds_triggers", "Adaptive triggers", "default",
                 new string[] { "default", "on", "off" },
                 new string[] { "Automatic", "On", "Off" },
@@ -727,10 +772,10 @@ namespace Larp
                 new string[] { "100%", "75%", "50%", "25%" },
                 new string[] { "Full", "75%", "50%", "25%" },
                 "How hard a DualSense's adaptive triggers push back: the game's own strength, or less. Every effect stays, only weaker." + f10) { Ini = "ds_trigger_strength", Kind = Kind.Segments });
-            list.Add(new Opt(Group.Controls, "ds_haptics", "Haptics", "off",
-                new string[] { "off", "on" },
-                new string[] { "Off", "On" },
-                "A DualSense connected by USB plays the PlayStation version's haptic effects on its actuators (through the controller's audio device; Bluetooth has none). New in 1.2.4, so off by default." + f10) { Ini = "ds_haptics" });
+            list.Add(new Opt(Group.Controls, "ds_haptics", "Haptics", "on",
+                new string[] { "on", "off" },
+                new string[] { "On", "Off" },
+                "A DualSense connected by USB plays the PlayStation version's haptic effects on its actuators (through the controller's audio device); on Bluetooth the F10 menu's Haptics over Bluetooth (test, on) sends them in the pad's own reports. On by default since 1.3; without a DualSense nothing happens. Off: the motors only, as before." + f10) { Ini = "ds_haptics" });
             list.Add(new Opt(Group.Controls, "ds_lightbar", "Light bar", "default",
                 new string[] { "default", "red", "amber", "white", "off" },
                 new string[] { "Game colours", "Red", "Amber", "White", "Off" },
@@ -739,38 +784,33 @@ namespace Larp
             list.Add(new Opt(Group.Keyboard, "native_input", "Keys reach", "pad",
                 new string[] { "pad", "native" },
                 new string[] { "A stand-in pad", "The game (experimental)" },
-                "How keys and mouse buttons reach the game. A stand-in pad: they press a controller's buttons as controls.ini binds them (the tested way); that pad is laid out for the game's Classic control scheme, so set the game's control scheme to Classic (Settings > Controls > Control scheme): larp cannot read or set it. The game: the game's own controls read the keys, as on a PC (Night6767's native-truekeys; larp makes its bindings from controls.ini, and what it cannot bind natively stays on the stand-in pad). Experimental: not yet tried in this build; switch back if a key stops working.")
+                "How keys and mouse buttons reach the game. A stand-in pad: they press a controller's buttons as controls.ini binds them (the default; the tested way) or a bindings.ini (Folders > Mouse and keys: the simple controller layout or your own); that pad is laid out for the game's default control scheme, so use the game's default control scheme (Settings > Controls > Control scheme): larp cannot read or set it. The game: the game's own controls read the keys, as on a PC (Night6767's native-truekeys; larp makes its bindings from controls.ini, and what it cannot bind natively stays on the stand-in pad). Experimental: not yet tried in this build; switch back if a key stops working.")
                 { Env = "LARP_NATIVE_INPUT", Sets = new string[] { null, "1" } });
             list.Add(new Opt(Group.Keyboard, "mouse_mode", "Mouse look", "direct",
                 new string[] { "direct", "stick" },
                 new string[] { "1:1 camera", "Right stick" },
-                "The mouse turns the camera 1:1 like a PC game (raw input: no Windows acceleration, no dead zone, no smoothing; menus, the map and the weapon wheel keep the stick, as does holding Alt), or it moves the right stick everywhere as before 1.2. controls.ini's mouse_mode wins.")
+                "The mouse turns the camera 1:1 like a PC game (raw input: no Windows acceleration, no dead zone, no smoothing; menus, the map and the weapon wheel keep the stick, as does holding Alt), or it moves the right stick everywhere as before 1.2. controls.ini's mouse_mode wins." + ciOnly + "the camera is 1:1 unless the file has NativeAim = 0.")
                 { Env = "LARP_MOUSE_MODE", Sets = new string[] { null, "stick" } });
             list.Add(new Opt(Group.Keyboard, "mouse_sens", "Look sensitivity", "default",
                 new string[] { "0.1", "0.25", "0.5", "0.75", "default", "1.25", "1.5", "2", "3" },
                 new string[] { "0.1", "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0" },
-                "How far the camera turns for a mouse movement: 1.0 is 0.086 degrees a mouse count; 0.1 or 0.25 for a mouse of very high DPI. The F10 menu's Controller page changes it in the game, at once. At 1.0 controls.ini's sensitivity is used." + f10)
+                "How far the camera turns for a mouse movement: 1.0 is 0.086 degrees a mouse count; 0.1 or 0.25 for a mouse of very high DPI. The F10 menu's Controller page changes it in the game, at once. At 1.0 controls.ini's sensitivity is used. With a bindings.ini (Folders > Mouse and keys) it scales the file's own: at 1.0 its AimSensitivity line (radians a mouse count, 0.0015 when it has none) and its Sensitivity line (the mouse as a stick)." + f10)
                 { Ini = "mouse_sensitivity", Kind = Kind.Slider });
             list.Add(new Opt(Group.Keyboard, "aim_sens", "Aiming sensitivity", "default",
                 new string[] { "0.1", "0.25", "0.5", "0.75", "default", "1.25", "1.5", "2", "3" },
                 new string[] { "0.1", "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0" },
-                "The look sensitivity times this while aiming on foot (the right mouse button held); a scope's zoom slows it further, as the game does. At 1.0 controls.ini's aim_sensitivity is used." + f10)
+                "The look sensitivity times this while aiming on foot (the right mouse button held); a scope's zoom slows it further, as the game does. At 1.0 controls.ini's aim_sensitivity is used; with bindings.ini, as the look." + f10)
                 { Ini = "aim_sensitivity", Kind = Kind.Slider });
             list.Add(new Opt(Group.Keyboard, "vehicle_sens", "Vehicle sensitivity", "default",
                 new string[] { "0.1", "0.25", "0.5", "0.75", "default", "1.25", "1.5", "2", "3" },
                 new string[] { "0.1", "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0" },
-                "The look sensitivity times this in a car, on a motorbike, a boat or a bicycle. Aircraft have their own in the F10 menu. At 1.0 controls.ini's vehicle_sensitivity is used." + f10)
+                "The look sensitivity times this in a car, on a motorbike, a boat or a bicycle. Aircraft have their own in the F10 menu. At 1.0 controls.ini's vehicle_sensitivity is used; with bindings.ini, as the look." + f10)
                 { Ini = "vehicle_sensitivity", Kind = Kind.Slider });
             list.Add(new Opt(Group.Keyboard, "mouse_invert", "Invert mouse Y", "off",
                 new string[] { "off", "on" },
                 new string[] { "Off", "On" },
-                "On: moving the mouse up looks down. This row wins over controls.ini's invert_y.")
+                "On: moving the mouse up looks down. This row wins over controls.ini's invert_y." + ciOnly + "its InvertY = 1 line does this.")
                 { Env = "LARP_MOUSE_INVERT_Y", Sets = new string[] { null, "1" } });
-            list.Add(new Opt(Group.Keyboard, "melee_on_mouse1", "Left click on foot", "separate",
-                new string[] { "with_shoot", "separate" },
-                new string[] { "Shoot and melee", "Shoot only (melee on V)" },
-                "Shoot only (the default): the left mouse button shoots and melee is V (F if controls.ini gives melee no other key). Shoot and melee: one left click does both, as the built-in keymap is written. Shoot and melee here wins over controls.ini's melee_on_mouse1; at Shoot only controls.ini's is used.")
-                { Env = "LARP_MELEE_ON_MOUSE1", Sets = new string[] { "with_shoot", null } });
             list.Add(new Opt(Group.Keyboard, "vehicle_auto_center", "Vehicle camera", "auto",
                 new string[] { "auto", "off", "on" },
                 new string[] { "Centre after 1.5 s", "Stay where turned", "The game's" },
@@ -797,6 +837,12 @@ namespace Larp
                 new string[] { "nis", "cas" },
                 new string[] { "NVIDIA Image Scaling", "AMD FidelityFX CAS" },
                 "Which sharpener runs on DLSS's picture at the Sharpening row's strength. FSR always uses its own.") { Env = "LARP_SHARPEN_MODE" });
+            // RC4.1 (owner 2026-12-10): the upscalers' own auto exposure, off since 1.3 (night brightness pumping).
+            list.Add(new Opt(Group.Upscaling, "upscaler_auto_exposure", "Upscaler auto exposure", "off",
+                new string[] { "off", "on" },
+                new string[] { "Off", "On" },
+                "The upscaler (DLSS, Ray Reconstruction, FSR) measures the picture's brightness itself instead of using the game's exposure. Off (default): the game's exposure, no brightness pumping at night. On: the old way. The game takes it at its start: a change in F10 is used at the next Play." + f10)
+                { Ini = "upscaler_auto_exposure", Notes = new string[] { "The game's exposure: no brightness pumping at night.", "The upscaler's own auto exposure, as before 1.3." } });
             list.Add(new Opt(Group.Advanced, "priority", "Process priority", "normal",
                 new string[] { "normal", "above", "high" },
                 new string[] { "Normal", "Above normal", "High" },
@@ -808,7 +854,7 @@ namespace Larp
             list.Add(new Opt(Group.Advanced, "log", "Log", "info",
                 new string[] { "info", "warn" },
                 new string[] { "Full (for bug reports)", "Warnings only" },
-                "What a run writes to its log file. The last 8 logs are kept.") { Env = "LARP_LOG", Sets = new string[] { null, "warn" } });
+                "What a run writes to its log file. Warnings only still keeps the performance summaries (fps, 1% low, long frames, memory). The last 8 logs are kept.") { Env = "LARP_LOG", Sets = new string[] { null, "warn" } });
             // Only where larp would find the preview runtime and the 6.10 shaders (never in the tester package).
             if (PosFetch.Present(LarpExe()))
                 list.Add(new Opt(Group.Advanced, "posfetch", "RT position fetch", "off",
@@ -820,6 +866,73 @@ namespace Larp
         }
 
         public static Opt[] In(Opt[] opts, Group group) { return Array.FindAll(opts, o => o.Group == group); }
+
+        // Whether Further switches give the developer override (DEV=1 or LARP_DEV=1, a switch word that is on, as
+        // larp-core switch.rs reads it), which unlocks every setting in larp.exe and the held rows here.
+        public static bool Dev(Store s)
+        {
+            bool on = false;
+            foreach (string item in ExtraItems(s.Get("extra", "")))
+            {
+                int eq = item.IndexOf('=');
+                string name = item.Substring(0, eq).Trim().ToUpperInvariant();
+                if (name != "DEV" && name != "LARP_DEV") continue;
+                string v = item.Substring(eq + 1).Trim().ToLowerInvariant();
+                on = !(v == "" || v == "0" || v == "off" || v == "false" || v == "no");
+            }
+            return on;
+        }
+
+        // Whether the switch `name` of a run's variables is on, as larp-core switch.rs reads it (unset, 0, off, false,
+        // no or empty: off).
+        public static bool SwitchOn(Dictionary<string, string> env, string name)
+        {
+            string v;
+            if (!env.TryGetValue(name, out v)) return false;
+            v = v.Trim().ToLowerInvariant();
+            return !(v == "" || v == "0" || v == "off" || v == "false" || v == "no");
+        }
+
+        // Further switches' text `extra` with the developer override on (one DEV=1 line at the end) or off: every
+        // DEV / LARP_DEV item taken out, whatever its value; the other lines and items kept as they were. The
+        // Developer mode box writes through this, so Further switches stay the one place it is kept (Dev reads it).
+        public static string WithDev(string extra, bool on)
+        {
+            List<string> lines = new List<string>();
+            foreach (string raw in (extra ?? "").Replace("\r", "").Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#") || line.IndexOf('=') <= 0) { if (raw.Length > 0) lines.Add(raw); continue; }
+                string[] words = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                bool each = words.Length > 1;
+                foreach (string w in words) if (w.IndexOf('=') <= 0) { each = false; break; }
+                if (!each) { if (!IsDevItem(line)) lines.Add(raw); continue; }
+                List<string> kept = new List<string>();
+                foreach (string w in words) if (!IsDevItem(w)) kept.Add(w);
+                if (kept.Count == words.Length) lines.Add(raw);
+                else if (kept.Count > 0) lines.Add(string.Join(" ", kept.ToArray()));
+            }
+            if (on) lines.Add("DEV=1");
+            return string.Join("\n", lines.ToArray());
+        }
+
+        static bool IsDevItem(string item)
+        {
+            string name = item.Substring(0, item.IndexOf('=')).Trim().ToUpperInvariant();
+            return name == "DEV" || name == "LARP_DEV";
+        }
+
+        // Whether ticking or unticking the Developer mode box (from `was` to `now`) asks first: only turning it on.
+        public static bool DevWarns(bool was, bool now) { return now && !was; }
+
+        public const string DevWarning = "Developer mode unlocks hidden test settings and switches, some of them known to break the picture or crash the game (untested switches, rows still held for safety). Use it only for testing. Bug reports from Developer mode may not be looked at. Turn it on?";
+
+        // The held rows (Opt.Held) greyed out with why in a player's run, offered again with DEV=1 in Further switches.
+        public static void Hold(Opt[] opts, Store s)
+        {
+            bool dev = Dev(s);
+            foreach (Opt o in opts) if (o.Held != null) o.Disabled = dev ? null : o.HeldWhy;
+        }
 
         // The value of the row `key` (null: this PC has no such row).
         public static string Value(Store s, Opt[] opts, string key)
@@ -861,6 +974,49 @@ namespace Larp
             return string.Equals(Path.GetFileName(dir), "bin", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(dir) : dir;
         }
 
+        // The "bindings" setting (Folders > Mouse and keys): not set ("", or "controls.ini" as a 1.3 test build wrote
+        // it) is the default, controls.ini's keymap (the merged one since 1.3); "simple" the simple controller
+        // layout, the bindings.ini the package ships beside larp.exe; anything else a bindings.ini the player picked.
+        public const string ControlsKeys = "controls.ini";
+        public const string SimpleKeys = "simple";
+
+        // The simple controller layout (1.3): the bindings.ini the package ships beside larp.exe.
+        public static string ShippedBindings(string larp) { return Path.Combine(Path.GetDirectoryName(larp), "bindings.ini"); }
+
+        // The bindings.ini a run is given (LARP_MNK_BINDINGS), or null for controls.ini's keyboard and mouse (the
+        // default): the shipped one when the simple layout is chosen and it is there, else a picked file that is there.
+        public static string BindingsFile(Store s, Opt[] opts, string larp)
+        {
+            string set = s.Get("bindings", "");
+            if (set == SimpleKeys) return File.Exists(ShippedBindings(larp)) ? ShippedBindings(larp) : null;
+            return set.Length > 0 && set != ControlsKeys && File.Exists(set) ? set : null;
+        }
+
+        // What the Folders page's Mouse and keys row says.
+        public static string BindingsShown(Store s, Opt[] opts, string larp)
+        {
+            string set = s.Get("bindings", "");
+            if (set == SimpleKeys)
+                return larp == null || File.Exists(ShippedBindings(larp))
+                    ? "Simple controller layout (bindings.ini)" + (larp == null ? "" : " " + ShippedBindings(larp))
+                    : "(simple controller layout, but no bindings.ini beside larp.exe: controls.ini)";
+            if (set.Length > 0 && set != ControlsKeys && File.Exists(set)) return set;
+            return "(default: controls.ini)" + (larp == null ? "" : " " + KeyBindings.IniPath(larp));
+        }
+
+        // Further switches say LARP_KEYMAP_TOPUP=0: controls.ini is not brought up to 1.3's keymap (KeyBindings.TopUp).
+        public static bool KeymapTopUpOff(Store s)
+        {
+            bool off = false;
+            foreach (string item in ExtraItems(s.Get("extra", "")))
+            {
+                int eq = item.IndexOf('=');
+                string name = item.Substring(0, eq).Trim().ToUpperInvariant();
+                if (name == "LARP_KEYMAP_TOPUP" || name == "KEYMAP_TOPUP") off = item.Substring(eq + 1).Trim() == "0";
+            }
+            return off;
+        }
+
         // What a game folder lacks beside the game's .exe `exe` (after hawttawtyprincess's launcher 1.0.6/1.0.7 setup
         // checks): "" when it looks whole. shaders.rpf is the file every copy of the game has beside its .exe.
         public static string MissingGameFiles(string exe)
@@ -889,6 +1045,7 @@ namespace Larp
         public static void Pull(Store s, Opt[] opts, string ini)
         {
             Dictionary<string, string> file = GameIni.Read(ini);
+            CarryHapticsOn(s, file, ini);
             // Once, after a launcher that gave these rows as variables (which fixed them in the F10 menu, so
             // the file never had them): what was chosen there stays, spelled as settings.ini spells it.
             bool first = s.Get("synced", "") != "1";
@@ -924,6 +1081,22 @@ namespace Larp
                 int at = Array.FindIndex(o.Presets, p => p != null && Array.TrueForAll(o.Inis, k => (file.ContainsKey(k) ? file[k] : "default") == p[Array.IndexOf(o.Inis, k)]));
                 s.Set(o.Key, at < 0 ? "custom" : o.Values[at]);
             }
+        }
+
+        // Once (1.3): Haptics are on by default since 1.3, and earlier launchers wrote their default, off, into
+        // settings.ini at every Play; that off becomes on, in the file too (so a later read does not take it
+        // back). Turned off again afterwards, it stays off.
+        public static void CarryHapticsOn(Store s, Dictionary<string, string> file, string ini)
+        {
+            if (s.Get("haptics_on_13", "") == "1") return;
+            string haptics;
+            if (file.TryGetValue("ds_haptics", out haptics) && haptics == "off")
+            {
+                file["ds_haptics"] = "on";
+                GameIni.Write(ini, new Dictionary<string, string> { { "ds_haptics", "on" } });
+            }
+            if (s.Get("ds_haptics", "") == "off") s.Set("ds_haptics", "on");
+            s.Set("haptics_on_13", "1");
         }
 
         // The rows that have a key in settings.ini, written there.
@@ -973,8 +1146,8 @@ namespace Larp
             if (Directory.Exists(Path.Combine(bin, "fsr"))) env["LARP_FSR_PATH"] = Path.Combine(bin, "fsr");
             string streamline = Folder(s, "streamline_dir", "");
             if (streamline.Length > 0) env["LARP_STREAMLINE_DIR"] = streamline;
-            string bindings = s.Get("bindings", "");
-            if (bindings.Length > 0 && File.Exists(bindings)) env["LARP_MNK_BINDINGS"] = bindings;
+            string bindings = BindingsFile(s, opts, larp);
+            if (bindings != null) env["LARP_MNK_BINDINGS"] = bindings;
             foreach (Opt o in opts)
             {
                 if (o.Env == null || o.Disabled != null) continue;
@@ -992,6 +1165,9 @@ namespace Larp
                 if (!name.StartsWith("LARP_")) name = "LARP_" + name;
                 env[name] = item.Substring(eq + 1).Trim();
             }
+            // VISE off (the default; LARP_VISE unset or off): its own xinput1_4.dll proxy, if one was put beside larp.exe
+            // by hand, starts it before larp.exe can say no.
+            if (!SwitchOn(env, "LARP_VISE")) env["VISE_DISABLE_BOOTSTRAP"] = "1";
             return env;
         }
 
@@ -1083,7 +1259,8 @@ namespace Larp
             const string only = "RTX 40/50, or this card with the MFG Unlocker on (the game asks NVIDIA's driver); else FSR frame generation.";
             by.Notes[Array.IndexOf(by.Values, "default")] = Dlss(card) ? "FSR frame generation with DLSS upscaling." : "FSR frame generation.";
             by.Notes[Array.IndexOf(by.Values, "dlss")] = only;
-            by.Notes[Array.IndexOf(by.Values, "skodar")] = only;
+            // Skodar goes through Streamline, which checks the card itself: the MFG Unlocker does not reach it (#247).
+            by.Notes[Array.IndexOf(by.Values, "skodar")] = "RTX 40/50 only (the MFG Unlocker does not help Skodar): this card gets FSR frame generation.";
         }
 
         // The rows put right in `s`; what changed, one sentence each ("" when nothing did).
@@ -1100,11 +1277,12 @@ namespace Larp
             string by = s.Get("framegen_by", "");
             // With the MFG Unlocker on, an RTX 20/30 card may run DLSS frame generation: larp.exe asks NVIDIA's driver
             // (NGX) and falls back to FSR's itself when it says no, so the choice is left as it is.
-            if (!DlssFg(card) && s.Get("mfg_unlocker", "off") != "on" && (by == "dlss" || by == "skodar"))
+            if (!DlssFg(card) && by == "skodar")
+                set("framegen_by", "default", "Skodar needs an RTX 40/50 card (the MFG Unlocker does not help it): the frame generator is Automatic (FSR frame generation" + (s.Get("upscaler", "dlss") == "dlss" ? " with DLSS upscaling)." : ")."));
+            else if (!DlssFg(card) && s.Get("mfg_unlocker", "off") != "on" && by == "dlss")
                 set("framegen_by", "default", "DLSS frame generation needs an RTX 40/50 card: the frame generator is Automatic (FSR frame generation" + (s.Get("upscaler", "dlss") == "dlss" ? " with DLSS upscaling)." : ")."));
             if (s.Get("rr", "") == "on" && s.Get("upscaler", "dlss") != "dlss") set("rr", "off", "Ray Reconstruction works only with NVIDIA DLSS: off.");
-            string framegen = s.Get("framegen", "off");
-            if (s.Get("upscaler", "dlss") == "off" && framegen != "off") set("framegen", "off", "Frame generation needs DLSS or FSR upscaling: off.");
+            // Frame generation runs with Upscaler off too (1.3: from the game's own anti-aliasing): nothing to put right.
             return string.Join(" ", said.ToArray());
         }
     }
@@ -1114,6 +1292,7 @@ namespace Larp
         readonly Store store = Store.Load();
         readonly Opt[] opts = Settings.Options();
         readonly TextBox gameBox, cacheBox, dataBox, streamlineBox, bindingsBox, extraBox;
+        readonly Label cacheSize;
         readonly Label status;
         readonly Button play;
         readonly HelpPane help = new HelpPane();
@@ -1136,6 +1315,9 @@ namespace Larp
         string padSummary = "";   // the Controls entry's value: `larp pads`' answer, short ("" until it came)
         bool padsAsked;           // `larp pads` runs
         bool fitted;   // the form has been scaled to the display: what moves now moves in its pixels
+        bool askTier;  // the first start's settings tier picker is shown (Tiers.FirstRun)
+        string cardName;   // the card larp runs on (Machine.Card; null: none found) and its GB
+        double cardGb;
 
         // The layout, in pixels of a 96-DPI screen: a sidebar of pages, and the page shown beside it: its title,
         // a card of its rows, a card with the help for the setting in hand, and the status line at the bottom.
@@ -1144,16 +1326,20 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp-dilih 1.2.4.2";
+            Text = "larp-dilih 1.3";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
+            // Before Pull and the recommendations, which mark a store as used: a new player is asked for a tier.
+            string larpAt = Settings.LarpExe();
+            askTier = Tiers.FirstRun(store, larpAt != null && File.Exists(Settings.IniFile(store, larpAt)));
             Pull();
             string set = Recommended.ApplyIfNew(store);
-            double gb;
-            Coherent.Notes(opts, Machine.Card(out gb));
+            cardName = Machine.Card(out cardGb);
+            Coherent.Notes(opts, cardName);
+            Settings.Hold(opts, store);
 
             // ---- the sidebar: the mark and name, the pages, Play ----
             // Its text column is at 24: 12 to an entry, 12 into it (where the pages' icons are).
@@ -1164,7 +1350,7 @@ namespace Larp
             logo.SetBounds(24, 24, 24, 24);
             Label name = Theme.Label("larp-dilih", Theme.Brand, Theme.Text);
             name.Location = new Point(56, 24 + (24 - Theme.Unscaled(name.PreferredHeight)) / 2);
-            Label version = Theme.Label("1.2.4.2", Theme.Figures, Theme.Faint);
+            Label version = Theme.Label("1.3", Theme.Figures, Theme.Faint);
             version.Location = new Point(56 + Theme.Unscaled(name.PreferredWidth) + 4, 24 + (24 - Theme.Unscaled(version.PreferredHeight)) / 2 + 1);
             Label section = Theme.Label("Settings", Theme.Figures, Theme.Faint);
             section.Location = new Point(24, 88);
@@ -1176,7 +1362,17 @@ namespace Larp
             // ---- the pages ----
             Card card = Page("Game", "Runs your own copy of the game. No game files are included");
             gameBox = PathRow(card, "Game", Inset, Inset, InnerW, PickGame);
-            Fit(card, Rows(card, Group.Game, Inset + OptionsPanel.RowPitch).Bottom);
+            // The VISE button under the VISE mods row, set like a row's control: its column, width and height.
+            int viseX = Inset + OptionsPanel.LabelWidth, viseY = Rows(card, Group.Game, Inset + OptionsPanel.RowPitch).Bottom + OptionsPanel.RowPitch - OptionsPanel.RowHeight;
+            Button vise = null;
+            vise = Do(ref viseX, viseY, 260, Vise.ButtonText(Vise.Installed(Settings.LarpExe())), delegate
+                {
+                    Vise.Get(this, vise, delegate(string got) { store.Set("vise", "on"); store.Save(); Push(); Fill(); });
+                },
+                "Downloads the newest VISE (github.com/letilav0/VISE, someone else's script extender and mod loader, MIT licence), checks it against the release's checksums, installs it in bin\\vise\\ and turns the VISE mods row on. Press it again to update: your vise.ini, scripts and mods are kept. Its own keyboard and mouse plugin goes into plugins\\disabled\\ (larp's stay in charge); move vise-mnk.asi up into plugins\\ to use it instead.");
+            vise.SetBounds(Inset + OptionsPanel.LabelWidth, viseY, InnerW - OptionsPanel.LabelWidth, OptionsPanel.RowHeight);
+            card.Controls.Add(vise);
+            Fit(card, viseY + OptionsPanel.RowHeight);
             card = Page("Display", "The game's window, its size, the monitor, the HUD on wide screens and the performance panel");
             Fit(card, Rows(card, Group.Display, Inset).Bottom);
             card = Page("Upscaling", "The upscaler and Ray Reconstruction, the render size it starts from, and the sharpening after it");
@@ -1192,7 +1388,11 @@ namespace Larp
             card.Controls.Add(mfg);
             Fit(card, mfgY + 32);
             card = Page("Picture", "Ray-traced shadows, the game's own screen effects, its colour and brightness, and texture detail");
-            Fit(card, Rows(card, Group.Picture, Inset).Bottom);
+            int tierX = Inset + OptionsPanel.LabelWidth, tierY = Rows(card, Group.Picture, Inset).Bottom + 8;
+            card.Controls.Add(Theme.RowLabel("Settings tier", Inset, tierY, 32));
+            card.Controls.Add(Do(ref tierX, tierY, 260, "Low end, Medium or High end...", delegate { PickTier(false); },
+                "Low end, Medium or High end for this PC's card: sets texture detail, the upscaler and its quality, the Ray tracing row and frame generation together, nothing else. Each can still be changed in the lists afterwards. The first start asks it once."));
+            Fit(card, tierY + 32);
             card = Page("Controls", "Mouse and keyboard, and the button pictures in the game's prompts");
             ControlsCard(card);
 
@@ -1203,8 +1403,15 @@ namespace Larp
             bindingsBox = PathRow(card, "Mouse and keys", Inset, Inset + 108, InnerW, PickBindings);
             int carryX = Inset + OptionsPanel.LabelWidth;
             card.Controls.Add(Do(ref carryX, Inset + 152, 260, "Bring over from an older version…", delegate { CarryOver.Pick(this, store, Carried); },
-                "After an update: your settings and saves (data\\), shaders (cache\\: moved on the same drive, so the first start is fast) and your controls.ini from the older larp-dilih folder. Nothing in the old folder is deleted; what is replaced here is kept as a .before-carry-over copy."));
-            Fit(card, Inset + 152 + 32);
+                "After an update: your settings and saves (data\\), shaders (cache\\: moved on the same drive, so the first start is fast) and your controls.ini from the older larp-dilih folder. Old shaders are safe to bring over: a shader an update changed is made again, the rest are reused; delete cache\\ only to troubleshoot (a crash or missing objects right after updating). Nothing in the old folder is deleted; what is replaced here is kept as a .before-carry-over copy."));
+            // The cache's size and its cleaning (CacheClean.cs; a run's start cleans it too, LARP_CACHE_PRUNE).
+            int cleanX = Inset + OptionsPanel.LabelWidth;
+            card.Controls.Add(Do(ref cleanX, Inset + 192, 260, "Clean old cache", CleanCache,
+                "Deletes what this version cannot use from the cache folder: shaders of older versions and of other switch combinations, pipelines of other graphics drivers, pipelines not used for two months and leftovers of a crash. The shaders and pipelines you played with last stay; over the size cap (LARP_CACHE_MAX_GB in Further switches, 24 GB) the pipelines not used for a week go, least recently used first. Every start of the game does the same a few minutes in, in the background (LARP_CACHE_PRUNE=0 turns that off). Your saves, settings and the game's files are never touched."));
+            cacheSize = Theme.Label("", Theme.Small, Theme.Dim);
+            cacheSize.Location = new Point(cleanX, Inset + 192 + 8);
+            card.Controls.Add(cacheSize);
+            Fit(card, Inset + 192 + 32);
 
             card = Page("Advanced", "Settings few players change, further switches, add-ons you own and the steps Play takes by itself");
             OptionsPanel advanced = Rows(card, Group.Advanced, Inset);
@@ -1213,10 +1420,20 @@ namespace Larp
             FieldBox extraField = new FieldBox(true);
             extraBox = extraField.Box;
             extraBox.ScrollBars = ScrollBars.Vertical;
+            // Enter makes a new line here, not Play (the window's AcceptButton): #283.
+            extraBox.AcceptsReturn = true;
             extraBox.Font = Theme.Mono;
             extraField.SetBounds(Inset + OptionsPanel.LabelWidth, y, InnerW - OptionsPanel.LabelWidth, 56);
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-            extraBox.TextChanged += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); };
+            extraBox.TextChanged += delegate
+            {
+                store.Set("extra", extraBox.Text.Replace("\r", ""));
+                // DEV=1 typed or taken out: the held rows (Ray tracing) offered or held at their value again.
+                bool was = Array.Exists(opts, o => o.Held != null && o.Disabled == null);
+                Settings.Hold(opts, store);
+                if (was != Settings.Dev(store)) { foreach (OptionsPanel p in panels) p.Grey(); Fill(); }
+                DevShown();
+            };
             extraBox.Leave += delegate { store.Save(); };
             extraBox.Enter += delegate { help.Set("Further switches", "One NAME=value a line, for example REFLEX=boost (LARP_ is put in front). They override the lists. A setting given here is fixed for the run: the F10 menu cannot change it."); };
             card.Controls.AddRange(new Control[] { extraLabel, extraField });
@@ -1239,14 +1456,32 @@ namespace Larp
                 help.Set("Owned add-ons", dropped.Length == 0 ? ownedHelp : "Not store IDs (12 letters and digits), dropped: " + dropped + ". " + ownedHelp);
             };
             card.Controls.AddRange(new Control[] { ownedLabel, ownedField });
-            y += OptionsPanel.RowHeight + 16;
+            y += OptionsPanel.RowPitch;
+            // Developer mode: DEV=1 in Further switches (Settings.WithDev), shown as a box; turning it on asks first.
+            Label devLabel = Theme.RowLabel("Developer mode", Inset, y, OptionsPanel.RowHeight);
+            devBox = new CheckBox();
+            devBox.Text = "On: LARP_DEV=1, every locked setting unlocked (testing only)";
+            devBox.Font = Theme.Body; devBox.ForeColor = Theme.Text; devBox.BackColor = Theme.Surface; devBox.UseMnemonic = false;
+            devBox.FlatStyle = FlatStyle.Flat; devBox.FlatAppearance.BorderColor = Theme.BorderHot;
+            devBox.AutoCheck = false;
+            devBox.Checked = Settings.Dev(store);
+            devBox.SetBounds(Inset + OptionsPanel.LabelWidth, y, InnerW - OptionsPanel.LabelWidth, OptionsPanel.RowHeight);
+            devBox.Click += delegate { DevMode(!Settings.Dev(store)); };
+            const string devHelp = "Gives the game LARP_DEV=1 (the same as DEV=1 in Further switches): every guard is off, so hidden test settings and switches known to break the game show and take effect. Shadows and ray tracing are not locked any more: F10 marks the values the consoles don't use. For testing only; bug reports from Developer mode may not be looked at. Turning it on asks first.";
+            devBox.Enter += delegate { help.Set("Developer mode", devHelp); };
+            devBox.MouseEnter += delegate { help.Set("Developer mode", devHelp); };
+            card.Controls.AddRange(new Control[] { devLabel, devBox });
+            // (8, not 16, under it: with the second row of buttons the card still leaves the help card its room)
+            y += OptionsPanel.RowHeight + 8;
             int x = Inset + OptionsPanel.LabelWidth;
             card.Controls.Add(Do(ref x, y, 152, "Prepare shaders", delegate { Precompile(false, null); },
                 "Translates the game's shaders and makes the pipelines now, with a progress bar, checking every one. Play does this by itself when something changed."));
-            card.Controls.Add(Do(ref x, y, 108, "Shader heap", ShaderHeap,
-                "NVIDIA cards: larp puts the driver's larger shader heap into its driver profile, which needs administrator rights once. The first Play does this; here it can be done again."));
             card.Controls.Add(Do(ref x, y, 84, "Low-end", LowEnd,
                 "For a PC with 16 GB of RAM, a card with 8 GB or a 6-core processor: sets DLSS (RTX cards) or FSR at Performance, textures one level down, 30 fps and no frame generation. Each can be changed again in the lists."));
+            y += 40;
+            x = Inset + OptionsPanel.LabelWidth;
+            card.Controls.Add(Do(ref x, y, 240, "Set NVIDIA shader heap (admin)", ShaderHeap,
+                "NVIDIA cards: the driver's shader heap is 512 MB by default, at which the game can crash (device removed). larp puts a larger one into its driver profile, which needs administrator rights once (Windows asks). Play checks it before every start and asks once; after a No, a mark above Play says so until it is set here."));
             Fit(card, y + 32);
 
             for (int n = 0; n < pages.Count; n++)
@@ -1261,7 +1496,7 @@ namespace Larp
             // Play and, under it, the logs a player looks at after a run that went wrong.
             play = Theme.Button("Play", true);
             ((FlatButton)play).PlayMark = true;
-            play.SetBounds(12, H - 16 - 32 - 8 - 40, Side - 24, 40);
+            play.SetBounds(12, H - 16 - 32 - 8 - 32 - 8 - 40, Side - 24, 40);
             play.Click += delegate { Play(); };
             Button logs = Theme.Button("Open logs folder", ButtonKind.Ghost);
             logs.SetBounds(12, H - 16 - 32, Side - 24, 32);
@@ -1272,7 +1507,40 @@ namespace Larp
             };
             logs.Enter += delegate { help.Set("Open logs folder", "Opens the folder of larp's logs in Explorer: one file a run, the last 8 kept. Send the newest with a bug report."); };
             logs.MouseEnter += delegate { help.Set("Open logs folder", "Opens the folder of larp's logs in Explorer: one file a run, the last 8 kept. Send the newest with a bug report."); };
-            sidebar.Controls.AddRange(new Control[] { play, logs });
+            Button report = Theme.Button("Save a bug report", ButtonKind.Ghost);
+            report.SetBounds(12, H - 16 - 32 - 8 - 32, Side - 24, 32);
+            report.Click += delegate
+            {
+                try
+                {
+                    store.Save();
+                    string zip = BugReport.Save(store, Settings.LarpExe());
+                    status.Text = "Bug report saved: " + zip;
+                    Process.Start("explorer.exe", "/select,\"" + zip + "\"");
+                }
+                catch (Exception e) { status.Text = "The bug report could not be made: " + e.Message; }
+            };
+            report.Enter += delegate { help.Set("Save a bug report", BugReport.Help); };
+            report.MouseEnter += delegate { help.Set("Save a bug report", BugReport.Help); };
+            // While Developer mode is on (DEV=1 in Further switches), said in red above Play.
+            devMark = Theme.Label("DEVELOPER MODE", Theme.Strong, DevRed);
+            devMark.AutoSize = false;
+            devMark.TextAlign = ContentAlignment.MiddleCenter;
+            devMark.SetBounds(12, play.Top - 26, Side - 24, 22);
+            devMark.Click += delegate { ShowPage(pages.Count - 1); };
+            devMark.MouseEnter += delegate { help.Set("Developer mode", "On: every locked setting is unlocked (LARP_DEV=1). Advanced > Developer mode turns it off."); };
+            // While the NVIDIA shader heap is not set (a No to Play's question, or a failure), said above that
+            // until it is; a click shows the Advanced page with its button.
+            heapMark = Theme.Label("NVIDIA shader heap not set", Theme.Small, Theme.Accent);
+            heapMark.AutoSize = false;
+            heapMark.TextAlign = ContentAlignment.MiddleCenter;
+            heapMark.SetBounds(12, play.Top - 48, Side - 24, 20);
+            heapMark.Cursor = Cursors.Hand;
+            heapMark.Click += delegate { ShowPage(pages.Count - 1); };
+            heapMark.MouseEnter += delegate { help.Set("NVIDIA shader heap", "The driver's shader heap is at its 512 MB default, at which the game can crash (device removed): Play's question was answered No, or setting it failed. Advanced > Set NVIDIA shader heap (admin) sets it (Windows asks for administrator rights once)."); };
+            sidebar.Controls.AddRange(new Control[] { play, report, logs, devMark, heapMark });
+            DevShown();
+            HeapShown();
 
             help.Place(Pad, CardTop, RowsW, HelpH);
             status = new Label();
@@ -1302,11 +1570,13 @@ namespace Larp
             };
             ShowGame();
             ShowPaths();
+            ShowCacheSize();
             Shown += delegate
             {
                 if (Settings.LarpExe() != null) CarryOver.FirstStart(this, store, Carried);
                 if (Settings.LarpExe() == null) status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it).";
                 else if (!File.Exists(store.Get("game_exe", ""))) PickGame();
+                if (askTier && store.Get(Tiers.Key, "").Length == 0) PickTier(true);
                 string warning = Machine.Warning();
                 if (status.Text.Length == 0) status.Text = set != null && warning.Length > 0 ? set + " " + warning : set ?? warning;
                 FindPads();
@@ -1366,11 +1636,11 @@ namespace Larp
             body.Controls.Add(Theme.RowLabel("Key bindings", Inset, y, 32));
             int x = Inset + OptionsPanel.LabelWidth;
             body.Controls.Add(Do(ref x, y, 120, "Show bindings", ShowBindings,
-                "The keys and mouse buttons of every situation (on foot, aiming, driving, flying, menus...): larp's built-in keymap with your controls.ini over it, as larp reads them. Read-only: change them in controls.ini. They are for the game's Classic control scheme: set the game's control scheme to Classic (Settings > Controls > Control scheme)."));
+                "The keys and mouse buttons larp is given, read-only: the keys of every situation (on foot, aiming, driving, flying, menus...), larp's built-in keymap with your controls.ini over it (the default), or the bindings.ini in use as it is (Folders > Mouse and keys: the simple controller layout or your own). They are for the game's default control scheme: use the game's default control scheme (Settings > Controls > Control scheme)."));
             body.Controls.Add(Do(ref x, y, 140, "Open controls.ini", OpenControls,
-                "Opens the controls.ini larp reads in your text editor (made from the built-in keymap first if there is none). One line an action: action = keys | how, under its [situation]. Read at the game's start."));
+                "Opens the controls.ini larp reads in your text editor (made from the built-in keymap first if there is none). One line an action: action = keys | how, under its [situation]. Read at the game's start; not used while Folders > Mouse and keys gives a bindings.ini (the simple controller layout or your own)."));
             body.Controls.Add(Do(ref x, y, 118, "Reset controls", ResetControls,
-                "Puts controls.ini back to the built-in keymap, after asking; the file it replaces is kept as controls.ini.bak beside it."));
+                "Puts keyboard and mouse back to the defaults, after asking: controls.ini becomes the built-in keymap (the file it replaces is kept as controls.ini.bak), Folders > Mouse and keys goes back to it, every setting in this section to its default, and a changed simple controller layout (bin\\bindings.ini) is put back (kept as bindings.ini.bak)."));
             int natural = y + 32;
             card.Height = Math.Min(natural + 2 * Inset, Room);
             // As wide as the card inside its border, so the rows and the scroll bar fit (no sideways scrolling).
@@ -1388,11 +1658,23 @@ namespace Larp
         {
             string path = ControlsIni();
             if (path == null) return;
-            string user = File.Exists(path) ? File.ReadAllText(path) : "";
-            string text = KeyBindings.Text(KeyBindings.Merged(KeyBindings.Default(), user, KeyBindings.SeparateMelee(Settings.Value(store, opts, "melee_on_mouse1"), user)));
+            // The bindings.ini larp is given, else controls.ini's keymap.
+            string file = Settings.BindingsFile(store, opts, Settings.LarpExe()), text, title;
+            if (file != null)
+            {
+                try { text = KeyBindings.BindingsText(file, File.ReadAllText(file)); }
+                catch (Exception e) { status.Text = "bindings.ini could not be read: " + e.Message; return; }
+                title = file;
+            }
+            else
+            {
+                string user = File.Exists(path) ? File.ReadAllText(path) : "";
+                text = KeyBindings.Text(KeyBindings.Merged(KeyBindings.Default(), user));
+                title = File.Exists(path) ? path : "the built-in keymap (no controls.ini)";
+            }
             using (Form f = new Form())
             {
-                f.Text = "Key bindings - " + (File.Exists(path) ? path : "the built-in keymap (no controls.ini)");
+                f.Text = "Key bindings - " + title;
                 f.StartPosition = FormStartPosition.CenterParent;
                 f.BackColor = Theme.Base;
                 f.ClientSize = new Size(Theme.S(640), Theme.S(520));
@@ -1427,9 +1709,19 @@ namespace Larp
         {
             string path = ControlsIni();
             if (path == null) return;
-            if (MessageBox.Show(this, "Put controls.ini back to larp's built-in keymap?\n\n" + path + "\n\nYour file is kept as controls.ini.bak.", "Reset controls", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            string shipped = Settings.ShippedBindings(Settings.LarpExe());
+            if (MessageBox.Show(this, "Put keyboard and mouse back to the defaults?\n\ncontrols.ini becomes larp's built-in keymap (your file is kept as controls.ini.bak) and Folders > Mouse and keys goes back to it, every setting in this section goes back to its default, and a changed simple controller layout is put back (kept as bindings.ini.bak).\n\n" + path + "\n" + shipped, "Reset controls", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
-            try { KeyBindings.Reset(path); status.Text = "controls.ini is the built-in keymap again (your file: controls.ini.bak)."; }
+            try
+            {
+                KeyBindings.Reset(path);
+                bool bindings = KeyBindings.ResetBindings(shipped);
+                KeyBindings.ResetRows(store, opts);
+                store.Save();
+                Fill();
+                ShowPaths();
+                status.Text = "Keyboard and mouse are back to the defaults (your controls.ini is kept as controls.ini.bak" + (bindings ? ", your bindings.ini as bindings.ini.bak" : "") + ").";
+            }
             catch (Exception e) { status.Text = "controls.ini could not be reset: " + e.Message; }
         }
 
@@ -1441,6 +1733,16 @@ namespace Larp
             rows.Location = new Point(Inset, y);
             card.Controls.Add(rows);
             panels.Add(rows);
+            // A locked row shown or hidden (Developer mode turned on or off): what is under the rows moves with them,
+            // the card grows or shrinks, and the help card under the shown page's card follows.
+            rows.HeightChanged += delegate(int by)
+            {
+                int below = rows.Bottom - by;
+                foreach (Control c in card.Controls) if (c != rows && c.Top >= below) c.Top += by;
+                card.Height += by;
+                int at = cards.IndexOf(card as Card);
+                if (at >= 0 && pages[at].Visible) help.Top = card.Bottom + (fitted ? Theme.S(12) : 12);
+            };
             return rows;
         }
 
@@ -1513,6 +1815,11 @@ namespace Larp
                     string f = Settings.Value(store, opts, "framegen");
                     return f == "off" ? "Off" : f;
                 }
+                case "Picture":
+                {
+                    string tier = Tiers.Current(store, opts, cardName);
+                    return tier == null ? "" : Tiers.Name(tier);
+                }
                 case "Controls":
                     return padSummary;
                 default:
@@ -1553,7 +1860,8 @@ namespace Larp
             string larp = Settings.LarpExe();
             if (larp != null) Settings.Push(store, opts, Settings.IniFile(store, larp));
         }
-        void Fill() { foreach (OptionsPanel p in panels) p.Fill(); Values(); }
+        // (The Folders page's Mouse and keys follows the Keys reach row: the default is controls.ini with native input.)
+        void Fill() { foreach (OptionsPanel p in panels) p.Fill(); Values(); if (bindingsBox != null) ShowPaths(); }
 
         // While larp runs (the game or a precompile) nothing is changed here: the game's F10 menu owns settings.ini.
         // The pages can still be looked through.
@@ -1580,9 +1888,43 @@ namespace Larp
             dataBox.Text = Settings.Folder(store, "data_dir", "(default: " + Path.Combine(root, "data") + ")");
             streamlineBox.Text = Settings.Folder(store, "streamline_dir", "(default: streamline beside larp.exe)");
             string bindings = store.Get("bindings", "");
-            // A path that is gone (carried over from another build) is cleared, not kept hidden (#231).
-            if (bindings.Length > 0 && !File.Exists(bindings)) { store.Set("bindings", ""); store.Save(); bindings = ""; }
-            bindingsBox.Text = bindings.Length > 0 ? bindings : "(not set: controls.ini)";
+            // A picked file that is gone (carried over from another build) is cleared, not kept hidden (#231): the
+            // default (controls.ini) is used then, and shown.
+            if (bindings.Length > 0 && bindings != Settings.ControlsKeys && bindings != Settings.SimpleKeys && !File.Exists(bindings)) { store.Set("bindings", ""); store.Save(); }
+            bindingsBox.Text = Settings.BindingsShown(store, opts, larp);
+        }
+
+        // The cache folder's size beside Clean old cache, counted off this thread (a cache has many files): at the
+        // start, after the cache folder or a carry-over changed, and after a cleaning.
+        void ShowCacheSize()
+        {
+            string larp = Settings.LarpExe();
+            if (larp == null || cacheSize == null) return;
+            string dir = Settings.Environment_(store, opts, larp)["LARP_CACHE_DIR"];
+            cacheSize.Text = "Cache: counting\u2026";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string text = CacheClean.SizeText(dir);
+                try { BeginInvoke((MethodInvoker)delegate { cacheSize.Text = text; }); }
+                catch (InvalidOperationException) { }   // the window closed meanwhile
+            });
+        }
+
+        // The Clean old cache button: `larp clean-cache` off this thread, its line in the status, then the new size.
+        void CleanCache()
+        {
+            string larp = Settings.LarpExe();
+            if (larp == null) { status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it)."; return; }
+            if (game != null || precompiling != null) { status.Text = "Clean old cache: after the game (or Prepare shaders) has closed."; return; }
+            Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
+            Busy(true);
+            status.Text = "Cleaning the cache\u2026";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string said = CacheClean.Run(larp, env, false);
+                try { BeginInvoke((MethodInvoker)delegate { Busy(false); status.Text = said; ShowCacheSize(); }); }
+                catch (InvalidOperationException) { }   // the window closed meanwhile
+            });
         }
 
         // Cancel: back to the default. The data folder holds settings.ini: its values come in.
@@ -1595,6 +1937,7 @@ namespace Larp
                 store.Set(key, d.ShowDialog(this) == DialogResult.OK ? Path.GetFullPath(d.SelectedPath) : "");
                 store.Save();
                 ShowPaths();
+                if (key == "cache_dir") ShowCacheSize();
                 if (key == "data_dir") { Pull(); Fill(); }
             }
         }
@@ -1642,21 +1985,42 @@ namespace Larp
             }
         }
 
-        // larp's bindings.ini (keys and mouse as a pad; mouse sensitivity and inverted Y are lines of it). Cancel: none.
+        // Mouse and keys: the default (controls.ini, larp's keymap by situation), the simple controller layout (the
+        // bindings.ini beside larp.exe: the same keys everywhere, as a pad; its mouse sensitivity and inverted Y are
+        // lines of it), or a bindings.ini of the player's own. Closing the menu, or Cancel in the file dialog, changes nothing.
+        ContextMenuStrip bindingsMenu;
         void PickBindings()
+        {
+            if (bindingsMenu == null)
+            {
+                bindingsMenu = new ContextMenuStrip();
+                bindingsMenu.Items.Add("Default: controls.ini (larp's keymap)", null, delegate { SetBindings(""); });
+                bindingsMenu.Items.Add("Simple controller layout (bindings.ini)", null, delegate { SetBindings(Settings.SimpleKeys); });
+                bindingsMenu.Items.Add("A bindings.ini of my own...", null, delegate { PickBindingsFile(); });
+            }
+            string set = store.Get("bindings", "");
+            bool keymap = set.Length == 0 || set == Settings.ControlsKeys;
+            ((ToolStripMenuItem)bindingsMenu.Items[0]).Checked = keymap;
+            ((ToolStripMenuItem)bindingsMenu.Items[1]).Checked = set == Settings.SimpleKeys;
+            ((ToolStripMenuItem)bindingsMenu.Items[2]).Checked = !keymap && set != Settings.SimpleKeys;
+            bindingsMenu.Show(bindingsBox, new Point(0, bindingsBox.Height));
+        }
+
+        void SetBindings(string value) { store.Set("bindings", value); store.Save(); ShowPaths(); }
+
+        void PickBindingsFile()
         {
             using (OpenFileDialog d = new OpenFileDialog())
             {
-                d.Title = "larp's mouse and keyboard bindings (bindings.ini). Cancel: controls.ini.";
+                d.Title = "Your mouse and keyboard bindings (a bindings.ini). Cancel: no change.";
                 d.Filter = "Bindings (*.ini)|*.ini|All files (*.*)|*.*";
-                store.Set("bindings", d.ShowDialog(this) == DialogResult.OK ? d.FileName : "");
-                store.Save();
-                ShowPaths();
+                if (d.ShowDialog(this) == DialogResult.OK) SetBindings(d.FileName);
             }
         }
 
         // After a carry-over: the carried settings.ini into the rows, the folders, and what came over.
-        void Carried(string said) { Pull(); store.Save(); Fill(); ShowPaths(); status.Text = said; }
+        // Settings brought over from an older version are the player's own: no tier is asked for at the first start.
+        void Carried(string said) { if (store.Get(Tiers.Key, "").Length == 0) store.Set(Tiers.Key, Tiers.Kept); Pull(); store.Save(); Fill(); ShowPaths(); ShowCacheSize(); status.Text = said; }
 
         void ShowGame()
         {
@@ -1685,9 +2049,32 @@ namespace Larp
 
         public void LowEnd() { status.Text = Settings.LowEnd(store); Push(); Fill(); }
 
+        // The settings tier picker (Tiers): at the first start (`first`: Keep my settings) or from the Picture page.
+        // Kept or closed, nothing changes; a tier sets its rows and they are written to settings.ini as a pick is.
+        void PickTier(bool first)
+        {
+            string recommended = Tiers.Recommend(cardName, cardGb), current = Tiers.Current(store, opts, cardName), picked;
+            using (TierForm f = new TierForm(cardName, cardGb, recommended, current ?? recommended, current, first))
+            {
+                f.ShowDialog(this);
+                picked = f.Picked;
+            }
+            if (picked == null)
+            {
+                if (store.Get(Tiers.Key, "").Length == 0) store.Set(Tiers.Key, Tiers.Kept);
+                store.Save();
+                return;
+            }
+            status.Text = Tiers.Apply(store, picked, cardName);
+            store.Save();
+            Push();
+            Fill();
+        }
+
         // `larp nvprofile` (exit 0 set, 1 failed, 2 needs administrator rights, 3 nothing to do here; -1 not run,
-        // also when Windows' question about the rights was cancelled), off this thread so the window stays
-        // alive (it can take a minute); then `then` with the code, on this thread.
+        // also when Windows' question about the rights was cancelled; -2 no end within 60 s, left running), off
+        // this thread so the window stays alive; then `then` with the code, on this thread. It reads larp.exe's
+        // own path only (not the working folder), which is still set to larp.exe's folder for both ways of starting.
         void Nvprofile(string larp, bool elevated, Action<int> then)
         {
             Busy(true);
@@ -1699,10 +2086,12 @@ namespace Larp
                 {
                     ProcessStartInfo i = new ProcessStartInfo(larp, "nvprofile");
                     i.UseShellExecute = elevated; i.CreateNoWindow = true; i.WindowStyle = ProcessWindowStyle.Hidden;
+                    i.WorkingDirectory = Path.GetDirectoryName(larp);
                     if (elevated) i.Verb = "runas";
-                    using (Process p = Process.Start(i)) { p.WaitForExit(60000); if (p.HasExited) code = p.ExitCode; }
+                    // With runas, Start returns once Windows' question is answered: the 60 s are larp's own.
+                    using (Process p = Process.Start(i)) { if (p != null) code = p.WaitForExit(60000) ? p.ExitCode : -2; }
                 }
-                catch (System.ComponentModel.Win32Exception) { }   // 1223: the rights were refused
+                catch (Exception) { }   // Win32Exception 1223: the rights were refused; any other: not started
                 try { BeginInvoke((MethodInvoker)delegate { Busy(false); status.Text = ""; then(code); }); }
                 catch (InvalidOperationException) { }   // the window closed meanwhile
             });
@@ -1715,41 +2104,178 @@ namespace Larp
             Nvprofile(larp, false, delegate(int code)
             {
                 if (code != 2) { then(code, false); return; }
-                if (MessageBox.Show(this, ask, "Shader heap", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { then(code, true); return; }
+                if (MessageBox.Show(this, ask, "NVIDIA shader heap", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) { then(code, true); return; }
                 Nvprofile(larp, true, delegate(int with) { then(with, true); });
             });
         }
 
-        // The Shader heap button.
+        CheckBox devBox;
+        Label devMark;
+        static readonly Color DevRed = Color.FromArgb(240, 80, 80);
+
+        // The box and the red mark above Play, as Further switches say (Settings.Dev).
+        void DevShown()
+        {
+            bool on = Settings.Dev(store);
+            if (devBox != null && devBox.Checked != on) devBox.Checked = on;
+            if (devMark != null) devMark.Visible = on;
+        }
+
+        // The Developer mode box clicked: `on` written into Further switches (asked first when turning it on).
+        void DevMode(bool on)
+        {
+            if (Settings.DevWarns(Settings.Dev(store), on)
+                && MessageBox.Show(this, Settings.DevWarning, "Developer mode", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK)
+                return;
+            extraBox.Text = Settings.WithDev(store.Get("extra", ""), on).Replace("\n", "\r\n");
+            store.Save();
+            status.Text = on ? "Developer mode on: every locked setting is unlocked (testing only)." : "Developer mode off.";
+        }
+
+        const string HeapAsk = "NVIDIA shader heap is at the driver's default, which can crash the game (device removed). Set it now? Windows will ask for administrator rights once.";
+
+        // The Set NVIDIA shader heap (admin) button: asks again whatever was answered before.
         public void ShaderHeap()
         {
             string larp = Settings.LarpExe();
             if (larp == null) { status.Text = "larp.exe is not beside this launcher."; return; }
-            NvprofileAsking(larp, "Writing larp's NVIDIA driver profile (the larger shader heap) needs administrator rights once. Windows will ask for them. Go on?", delegate(int code, bool asked)
+            NvprofileAsking(larp, HeapAsk, delegate(int code, bool asked)
             {
-                status.Text = code == 0 ? "Shader heap: larp's driver profile is set (from the next start of the game)."
-                    : code == 3 ? "Shader heap: nothing to do here (not an NVIDIA driver)."
-                    : "Shader heap: not set (code " + code + ").";
+                Heap(code, asked);
+                status.Text = code == 0 && !asked ? "NVIDIA shader heap: set already." : code == 3 ? "NVIDIA shader heap: nothing to set here (not an NVIDIA driver)." : HeapSaid(code, asked);
+                if (asked && code != 0) MessageBox.Show(this, HeapSaid(code, asked), "NVIDIA shader heap", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             });
         }
 
-        // Whether the first Play's shader heap step is over for good: the profile is set (0), there is nothing to
-        // do on this card (3), or the player was asked for the rights, whatever the answer: No, Windows'
-        // own question cancelled (-1) or a failure after Yes are not asked again at every Play (the Shader heap
-        // button on the Advanced page stays). A failure before any question (1, -1) is tried again, silently.
-        public static bool HeapSettled(int code, bool asked) { return asked || code == 0 || code == 3; }
+        // Whether Play runs `larp nvprofile` first: on an NVIDIA card, or when no card was found (larp then says 3,
+        // nothing to do). It is quick (one line) and run before every Play: a driver's clean install or a profile
+        // reset takes the setting away, and larp's own try at each start cannot write it without the rights.
+        public static bool HeapCheck(string card)
+        {
+            if (card == null) return true;
+            foreach (string n in new string[] { "NVIDIA", "GeForce", "RTX", "GTX", "Quadro", "TITAN" })
+                if (card.IndexOf(n, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
 
-        // Once per PC, at the first Play: larp's NVIDIA profile (the larger shader heap) is set without asking
-        // where it can be; where it needs administrator rights the player is asked once (a 3090 without it lost
-        // its device, 2026-12-06). Then `then`.
+        // After `larp nvprofile` before Play (exit 0 set, 1 failed, 2 needs administrator rights, 3 nothing to do
+        // here, -1 not run, -2 no end within 60 s): whether the player is asked for the rights. Asked once: after a
+        // No (or Windows' own question cancelled, or a failure after Yes) `heap` is "declined <code>" and Play goes
+        // on without asking; the button on the Advanced page asks again.
+        public static bool HeapAskNow(int code, string heap) { return code == 2 && !HeapDeclined(heap); }
+
+        // Whether `heap` keeps a No: "declined <code>", or "declined" as the 1.3 pre launcher wrote it.
+        public static bool HeapDeclined(string heap) { return heap != null && heap.StartsWith("declined", StringComparison.Ordinal); }
+
+        // The `heap` value kept after the code `code`, the player asked or not. Done only on 0 ("set") and 3
+        // ("none": no NVIDIA driver settings). Otherwise not done, with the code: "declined <code>" after a
+        // question that did not set it (No, Windows' question cancelled, a failure after Yes), kept as it is
+        // while Play's check fails without asking; "failed <code>" for a failure before any question, which
+        // Play's next check tries again (silently, or asking where it is 2). "set" is never kept while it fails.
+        public static string HeapKept(string heap, int code, bool asked)
+        {
+            if (code == 0) return "set";
+            if (code == 3) return "none";
+            if (asked) return "declined " + code;
+            if (HeapDeclined(heap)) return heap;
+            return "failed " + code;
+        }
+
+        // Whether `heap` says the setting is not there (declined or failed): the mark above Play shows.
+        public static bool HeapUnset(string heap) { return HeapDeclined(heap) || (heap != null && heap.StartsWith("failed", StringComparison.Ordinal)); }
+
+        // `heap` in words, for the run's log and the bug report's system.txt (`nvidia`: Play checks on this card).
+        public static string HeapWord(string heap, bool nvidia)
+        {
+            if (!nvidia) return "not an NVIDIA card (not checked)";
+            if (string.IsNullOrEmpty(heap)) return "not checked yet (Play checks it)";
+            if (heap == "set") return "set";
+            if (heap == "none") return "nothing to set (no NVIDIA driver settings)";
+            string code = heap.IndexOf(' ') > 0 ? heap.Substring(heap.IndexOf(' ') + 1) : "?";
+            if (HeapDeclined(heap)) return "NOT set, declined (larp nvprofile code " + code + ")";
+            if (heap.StartsWith("failed", StringComparison.Ordinal)) return "NOT set, failed (larp nvprofile code " + code + ")";
+            return heap;
+        }
+
+        // The run log's line for Play's shader heap step: larp nvprofile's code, whether the player was asked, and
+        // the state kept.
+        public static string HeapLog(int code, bool asked, string kept)
+        {
+            return "# NVIDIA shader heap: larp nvprofile code " + code + (asked ? ", the player was asked" : "") + "; " + HeapWord(kept, true);
+        }
+
+        // What the status line says after the shader heap step.
+        public static string HeapSaid(int code, bool asked)
+        {
+            if (code == 0) return asked ? "NVIDIA shader heap set: the game gets the larger heap from this start on." : "";
+            if (code == 3) return asked ? "NVIDIA shader heap: nothing to set here (not an NVIDIA driver)." : "";
+            if (asked && (code == -1 || code == 2)) return "NVIDIA shader heap left at the driver's default (administrator rights not given). Advanced > Set NVIDIA shader heap (admin) sets it.";
+            if (code == 2) return "NVIDIA shader heap left at the driver's default (can crash the game). Advanced > Set NVIDIA shader heap (admin) sets it.";
+            if (code == -2) return "NVIDIA shader heap: larp nvprofile did not end within 60 s (precompile and play go on). Advanced > Set NVIDIA shader heap (admin) tries again.";
+            return "NVIDIA shader heap: not set (larp nvprofile code " + code + "; precompile and play go on). Advanced > Set NVIDIA shader heap (admin) tries again.";
+        }
+
+        // The run log's shader heap line, written by Launch (null: Play did not check).
+        string heapLine;
+
+        void Heap(int code, bool asked)
+        {
+            string kept = HeapKept(store.Get("heap", ""), code, asked);
+            if (kept != store.Get("heap", "")) { store.Set("heap", kept); store.Save(); }
+            heapLine = HeapLog(code, asked, kept);
+            HeapShown();
+        }
+
+        Label heapMark;
+
+        // The mark above Play while the shader heap is not set (declined or failed), until it is.
+        void HeapShown()
+        {
+            if (heapMark != null) heapMark.Visible = HeapUnset(store.Get("heap", ""));
+        }
+
+        // Before every Play on an NVIDIA card: `larp nvprofile`, which sets larp's driver profile (the larger
+        // shader heap; at the driver's 512 MB the game is reported to lose its device, 0x887A0005; a 3090 did,
+        // 2026-12-06) where it can without asking. Where it needs administrator rights the player is asked once
+        // (HeapAskNow); the answer and any failure never hold Play back. Then `then`.
         void HeapOnce(Action then)
         {
             string larp = Settings.LarpExe();
-            if (larp == null || store.Get("heap_checked", "") == "1") { then(); return; }
-            NvprofileAsking(larp, "larp works best on NVIDIA cards with its driver profile (a larger shader heap). Setting it needs administrator rights once; Windows will ask. Set it now?", delegate(int code, bool asked)
+            double vram;
+            string card = Machine.Card(out vram);
+            if (larp == null || !HeapCheck(card))
             {
-                if (HeapSettled(code, asked)) { store.Set("heap_checked", "1"); store.Save(); }
+                heapLine = "# NVIDIA shader heap: " + HeapWord("", false) + "; card: " + card;
+                // A No or failure kept from an NVIDIA card this PC no longer uses: no mark.
+                if (larp != null && HeapUnset(store.Get("heap", ""))) { store.Set("heap", ""); store.Save(); HeapShown(); }
                 then();
+                return;
+            }
+            Nvprofile(larp, false, delegate(int code)
+            {
+                bool ask = HeapAskNow(code, store.Get("heap", ""));
+                if (!ask)
+                {
+                    Heap(code, false);
+                    string said = HeapSaid(code, false);
+                    if (said.Length > 0) status.Text = said;
+                    then();
+                    return;
+                }
+                if (MessageBox.Show(this, HeapAsk, "NVIDIA shader heap", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                {
+                    Heap(code, true);
+                    status.Text = HeapSaid(code, true);
+                    then();
+                    return;
+                }
+                Nvprofile(larp, true, delegate(int with)
+                {
+                    Heap(with, true);
+                    status.Text = HeapSaid(with, true);
+                    MessageBox.Show(this, HeapSaid(with, true), "NVIDIA shader heap", MessageBoxButtons.OK, with == 0 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                    then();
+                });
             });
         }
 
@@ -1826,6 +2352,19 @@ namespace Larp
             });
         }
 
+        // Once (1.3), at the first Play: the controls.ini larp reads brought up to 1.3's keymap (KeyBindings.TopUp),
+        // unless Further switches say LARP_KEYMAP_TOPUP=0. What it did, for the run's log ("" for nothing).
+        string KeymapTopUp(string larp)
+        {
+            if (store.Get("keymap_topup_13", "") == "1" || Settings.KeymapTopUpOff(store)) return "";
+            string said;
+            try { said = KeyBindings.TopUp(KeyBindings.IniPath(larp)); }
+            catch (Exception e) { said = "not done: " + e.Message; }
+            store.Set("keymap_topup_13", "1");
+            store.Save();
+            return said;
+        }
+
         void Launch()
         {
             if (game != null) return;
@@ -1852,6 +2391,11 @@ namespace Larp
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher " + Application.ProductVersion + "; display=" + Settings.Value(store, opts, "display") + " " + Settings.Value(store, opts, "window") + "; " + string.Join(" ", parts.ToArray()));
                 log.WriteLine("> larp.exe " + arguments);
+                if (Settings.Dev(store)) log.WriteLine("# DEVELOPER MODE on (LARP_DEV=1): every settings guard is off; this run's problems may come from settings locked for players");
+                string topped = KeymapTopUp(larp);
+                if (topped.Length > 0) log.WriteLine("# controls.ini brought up to 1.3's keymap: " + topped);
+                if (heapLine != null) log.WriteLine(heapLine);
+                heapLine = null;
                 Process p2 = new Process();
                 ProcessStartInfo i = Start(larp, arguments, env);
                 i.CreateNoWindow = true;

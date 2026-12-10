@@ -345,7 +345,7 @@ pub fn kv_fields(msg: &str) -> Vec<(String, f64)> {
 /// leaves it out") rather than the value in force.
 pub fn switch_mentions(msg: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let mut rest: &str = &msg;
+    let mut rest: &str = msg;
     while let Some(i) = rest.find("DILIH_") {
         let tail = &rest[i..];
         let name_len = tail

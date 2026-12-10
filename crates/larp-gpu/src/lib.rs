@@ -15,7 +15,11 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+mod submitahead;
 mod submitzones;
+mod hitch;
+/// The heartbeat line every 5 minutes and the shader cache's counts (1.3).
+pub mod heartbeat;
 pub mod framewaits;
 pub mod monitor;
 pub mod mfg_unlock;
@@ -24,6 +28,11 @@ pub mod tonemap;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+/// `LARP_NAN_COUNT`: which programs store NaNs (DILIH port, 1.3; off by default).
+mod nancount;
+/// `LARP_AMBIENT_BAND`: the bounce light band (DILIH port, 1.3; off by default).
+mod ambient;
+mod gametaa;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -42,14 +51,24 @@ mod memwatch;
 #[cfg(not(feature = "diagnostics"))]
 mod heapcount;
 mod poolheap;
+// Host copies of memory the GPU owns placed in shared heaps (`LARP_OWNED_SLABS`; LarpCity 1.2.6-rc.1).
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
+mod periodic_reset;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+/// The Atlas mid-layer: `LARP_TEX_LINKS=1` (streamed textures handed out),
+/// `LARP_MIDLAYER_BUDGET=1` (kept textures leave by place), and the shared
+/// place service they read the player's position from.
+mod texlinks;
+mod texplaces;
+mod texatlas;
+mod place;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -59,10 +78,18 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+/// `LARP_D3D12_BACKGROUND`: the runtime's background shader work off unless `=1` (since 1.3 RC4).
+mod background;
+/// `LARP_VIEW_PASS_AHEAD` (on unless `=0`): the view heap's buffer-view pass made ahead of the frame.
+mod viewpass;
 pub mod dlss;
 pub mod dlssfg;
+mod fgresume;
 mod gbuffer;
 mod rrdecode;
+mod rrhold;
+mod rrfixes;
+mod rrspec;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
@@ -84,9 +111,11 @@ mod draw;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
+mod fedlead;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+mod gpuprof;
 // cnf-extras (GPL-3.0-or-later): `LARP_COPY_SLABS=0|report|verify|1` (on by default),
 // `LARP_ONE_MAKER=0|report|1` (on by default) (small host copies from standing heaps; one maker
 // per new copy), `LARP_BUFFER_AHEAD=report|1` (buffer host copies made by a
@@ -104,6 +133,18 @@ mod mvfg;
 mod hostcaps;
 pub mod nvapi;
 mod indirect;
+
+/// Enables or disables indirect dispatch splitting for GI Ultra (Q3) full-res
+/// stochastic reflection and ScreenProbes shaders (`indirect::OVER_Q3`). Off by
+/// default so Q0-Q2 incurs zero extra indirect clamps or GPU barriers.
+pub fn set_q3_indirect_split(on: bool) {
+    indirect::set_q3_split(on);
+}
+
+/// Whether [`set_q3_indirect_split`] armed the split (for the log and tests).
+pub fn q3_indirect_split() -> bool {
+    indirect::q3_split()
+}
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
@@ -112,6 +153,7 @@ pub mod overlay;
 mod output_mode;
 pub mod pipeline;
 mod primitive;
+mod raytiles; // the sort of the volumetric ray tiles (CS_SortRayTiles)
 pub mod query;
 pub mod queue;
 mod queues;
@@ -120,12 +162,16 @@ pub mod skodar;
 pub mod streamline;
 pub mod vendor;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+mod rtbuilds;
 mod sampler;
 pub mod shader_cache;
+/// Cleaning the cache folder at the start of a run (`LARP_CACHE_PRUNE`, `LARP_CACHE_MAX_GB`).
+pub mod cache_prune;
 pub mod shader_replace;
 pub mod sharpen;
 mod postfx;
@@ -139,6 +185,8 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+mod texearly;
+mod aniso16;
 /// The title's culling chain waits for its pipelines (`LARP_CULL_FIRST`, DILIH's port).
 mod cullfirst;
 #[cfg(feature = "diagnostics")]
@@ -155,13 +203,14 @@ pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
 mod watch;
+mod watermask;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
 pub use stall::our_wait_open;
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
+pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, variable_refresh, window_input};
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

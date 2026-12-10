@@ -696,9 +696,12 @@ pub(super) fn frame_thread_class() -> Class {
     match current.name() {
         Some("larp-relay") => Class::Relay,
         Some("larp-land") => Class::Lander,
+        // (`LARP_SUBMIT_AHEAD`: the title's submissions prepared on the layer's thread.)
+        Some("larp-submit-ahead") => Class::Submit,
         Some("larp-late-wait" | "larp-value-wait" | "larp-textures" | "larp-frame-pacer") => Class::Helper,
         Some(name) if name.starts_with("larp-wide-") => Class::Helper,
-        // (`LARP_URGENT_THREADS=1`: the urgent pipeline threads bind as frame threads.)
+        // (Upstream's `LARP_URGENT_THREADS=1`, not read in this port, bound the urgent
+        // pipeline threads as frame threads.)
         Some(name) if name.starts_with("larp-pipelines-urgent-") => Class::Helper,
         _ => Class::LayerUnknown,
     }
@@ -772,6 +775,12 @@ pub(super) fn register(thread: *mut c_void, class: Class, detail: usize, creatio
     if let Some(old) = old.filter(|old| old.handle != 0) {
         host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(old.handle as *mut c_void);
     }
+}
+
+/// Whether the calling thread is sorted into a frame class ([`Class::frame`]).
+pub(super) fn frame_thread_now() -> bool {
+    let id = host!("kernel32.dll", "GetCurrentThreadId": extern "system" fn() -> u32)();
+    THREADS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.get(&id)).is_some_and(|k| k.class.frame())
 }
 
 /// The mask `1` binds a thread of `class` to, if `reserve` is live and

@@ -5,6 +5,13 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+#[cfg(test)]
+thread_local! {
+    /// `(sampler, nonuniform)` of each view-heap handle made on this thread
+    /// ([`Shader::heap_handle`]), for tests.
+    pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -52,7 +59,21 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// offset the console finds outside the view stays outside it), and takes
 /// it from the bytes a size query reports. Root views have their own
 /// dword for it ([`USER_VIEW_BIAS`]).
+///
+/// A slot that shows a host ray-tracing structure has [`SHIFT_STRUCTURE`]
+/// there instead.
 pub const SLOT_SHIFTS: u8 = 253;
+
+/// The [`SLOT_SHIFTS`] dword of a host view heap slot that shows a host
+/// ray-tracing structure (`larp_gpu::rt::show`), and of no other slot. A
+/// replacement that picks a structure from the view heap by a slot it reads
+/// from memory (a light record's) traces only a slot with it
+/// (`shaders/replace/trace_shadow_rays.hlsli` `shows_structure`): any other
+/// descriptor read as a structure is undefined, and on AMD RDNA 2 the walk
+/// took its bytes as a node address, page-faulted in the descriptor range
+/// and removed the device, or never ended and hung the GPU, at the world's
+/// first frames. No raw read goes through such a slot, so no offset takes it.
+pub const SHIFT_STRUCTURE: u32 = 0x80;
 
 /// `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is a raw buffer of host view
 /// slots the host binds for the stage: a view table's user-data dword is
@@ -284,6 +305,17 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `LARP_SHADER_FLAGS_EXACT=1` (off; part of the translation, in
+/// [`crate::SWITCHES`]): after the clean-up, the rasterizer-ordered-views
+/// flag is cleared when no ordered view is left in the code, and the wave
+/// operations flag is set when the code has one, so the flags match what
+/// the code uses (the validator's rule). From LarpCeption (f23fa82, from
+/// NoxVI; GPL-3.0).
+fn flags_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADER_FLAGS_EXACT").is_ok_and(|v| v.trim() == "1"))
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -440,6 +472,8 @@ impl Shader {
         if let Some(g) = self.lds {
             return g;
         }
+        #[cfg(test)]
+        record(|| format!("lds: {} dwords", self.lds_dwords));
         let arr = self.m.array(self.lds_dwords, self.t.i32);
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
@@ -456,6 +490,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -467,7 +503,8 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
-        let bounded: Vec<V>;
+        let mut bounded_stack = [V::Const(0); 16];
+        let bounded_heap: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
@@ -479,25 +516,36 @@ impl Shader {
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    let mut all = args.to_vec();
-                    all[at] = v;
-                    bounded = all;
-                    &bounded[..]
+                    if args.len() <= bounded_stack.len() {
+                        bounded_stack[..args.len()].copy_from_slice(args);
+                        bounded_stack[at] = v;
+                        &bounded_stack[..args.len()]
+                    } else {
+                        let mut all = args.to_vec();
+                        all[at] = v;
+                        bounded_heap = all;
+                        &bounded_heap[..]
+                    }
                 } else {
                     args
                 }
             }
             _ => args,
         };
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
+            f
+        } else {
+            let mut params = Vec::with_capacity(1 + args.len());
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            self.m
+                .function(&format!("dx.op.{name}"), fty, Some(attr), false)
+        };
+        let mut all = Vec::with_capacity(1 + args.len());
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
     }
 
@@ -651,6 +699,8 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        #[cfg(test)]
+        record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -697,6 +747,8 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
+        #[cfg(test)]
+        HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -783,6 +835,14 @@ impl Shader {
             ] {
                 if !used {
                     self.flags &= !flag;
+                }
+            }
+            if flags_exact() {
+                if !used.rovs {
+                    self.flags &= !flags::ROVS;
+                }
+                if used.wave_ops {
+                    self.flags |= flags::WAVE_OPS;
                 }
             }
         }
@@ -1080,7 +1140,7 @@ impl Shader {
             .m
             .md_node(vec![Some(main), Some(name), sigs, resources, props]);
 
-        let ident = self.m.md_str("larp");
+        let ident = self.m.md_str(dxil_ident());
         let ident = self.m.md_node(vec![Some(ident)]);
         self.m.named_md("llvm.ident", vec![ident]);
         let one = i32c(&mut self, 1);
@@ -1234,5 +1294,137 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::bitcode::{Bin, Term};
+
+    fn slow_op(
+        s: &mut Shader,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
+        let mut params = vec![s.t.i32];
+        params.extend(args.iter().map(|&a| s.m.type_of(a)));
+        let fty = s.m.func_ty(ret, params);
+        s.m.ptr(fty);
+        let f = s.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+        let mut all = vec![s.m.i32(opcode)];
+        all.extend(args);
+        s.m.call(block, f, all)
+    }
+
+    fn build_shader(use_fast: bool) -> Vec<u8> {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let undef = s.m.undef(s.t.i32);
+        let four = s.m.i32(4);
+        let mask = s.m.i8(15);
+        let i32t = s.t.i32;
+        let res_ret = s.t.res_ret;
+        let voidt = s.t.void;
+        let mut acc = zero;
+        for step in 0..16u32 {
+            let off = s.m.i32(step * 4);
+            let loaded = if use_fast {
+                s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
+            } else {
+                let last = s.m.i32(0x7fff_ffc0);
+                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
+                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
+            };
+            let v0 = s.m.extract(b, loaded, 0);
+            let sum = if use_fast {
+                s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+            } else {
+                slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+            };
+            acc = s.m.bin(b, Bin::Add, sum, one);
+        }
+        let store_off = s.m.i32(64);
+        if use_fast {
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
+        } else {
+            let last = s.m.i32(0x7fff_ffc0);
+            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
+            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.finish()
+    }
+
+    #[test]
+    fn shader_op_fast_path_matches_slow_path_bit_exact() {
+        assert_eq!(build_shader(true), build_shader(false));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`recording`]): the `dx.op` calls a translation on this
+    /// thread emits, by name, and its handles' properties, in order.
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record(what: impl FnOnce() -> String) {
+    RECORDED.with(|r| {
+        if let Some(all) = r.borrow_mut().as_mut() {
+            all.push(what());
+        }
+    });
+}
+
+/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
+#[cfg(test)]
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
+}
+
+/// The program's `llvm.ident`: `larp`, or with `LARP_DXIL_SALT=<text>` set
+/// (a developer switch, off unless set; for uwutaube's cold-start bench of
+/// PR #261) `larp salt <text>`. The salt makes every translated program's
+/// DXIL bytes, and so its hash, new without changing what it does: the host
+/// driver's own shader cache (NVIDIA's DXCache) and larp's pipeline blobs
+/// (named by the translated code) have nothing for it, and every pipeline
+/// is compiled cold, as on a first start after a translator change. The
+/// switch is in [`crate::SWITCHES`], so a salted translation is cached apart.
+/// A new salt for each cold run; unset again for normal play.
+fn dxil_ident() -> &'static str {
+    static IDENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IDENT.get_or_init(|| salted_ident(std::env::var("LARP_DXIL_SALT").ok().as_deref()))
+}
+
+/// [`dxil_ident`] for a value of `LARP_DXIL_SALT` (unset, empty or `0`: none).
+fn salted_ident(salt: Option<&str>) -> String {
+    match salt.map(str::trim) {
+        Some(s) if !s.is_empty() && s != "0" => format!("larp salt {s}"),
+        _ => "larp".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod salt_tests {
+    #[test]
+    fn the_salt_names_itself_only_when_set() {
+        assert_eq!(super::salted_ident(None), "larp");
+        assert_eq!(super::salted_ident(Some("")), "larp");
+        assert_eq!(super::salted_ident(Some(" 0 ")), "larp");
+        assert_eq!(super::salted_ident(Some(" run7 ")), "larp salt run7");
     }
 }

@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// The window's state changes in the log (minimized, resized, its monitor, the display's mode).
+mod events;
+
 /// A bit of a key message's flags no keyboard sets (25 to 28 are
 /// reserved): on a posted Alt+Enter it asks for a borderless window, not a
 /// toggle. Older builds ignore it and toggle, as before.
@@ -101,6 +104,10 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     // The key was already down: a repeat.
     const REPEAT: isize = 1 << 30;
     const VK_RETURN: usize = 0x0D;
+    let shown = hwnd as usize == super::SHOWN_IN.load(Ordering::Acquire);
+    if shown {
+        events::message(HWND(hwnd), message, wparam);
+    }
     let enter = match message {
         WM_SYSKEYDOWN => wparam == VK_RETURN,
         // The character the key makes, which the default procedure would
@@ -108,7 +115,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         WM_SYSCHAR => wparam == usize::from(b'\r'),
         _ => false,
     };
-    if !enter || lparam & ALT == 0 || hwnd as usize != super::SHOWN_IN.load(Ordering::Acquire) {
+    if !enter || lparam & ALT == 0 || !shown {
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {

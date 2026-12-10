@@ -2,9 +2,10 @@
 //! with `LARP_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. The target dumps, the operations, cells and bytes are in builds
-//! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
-//! `LARP_DUMP_TARGETS` set, and for a frame asked for on demand
-//! ([`key`], F7; or a file named `now` in the folder).
+//! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists
+//! (comma-separated frame numbers) with `LARP_DUMP_TARGETS` set, and for a
+//! frame asked for on demand ([`key`], F7; or a file named `now` in the
+//! folder), with `LARP_CAPTURE_RUN=<n>` frames from there.
 
 use std::path::PathBuf;
 
@@ -23,15 +24,15 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
 static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// Whether `frame` is one asked for on demand: the frame of [`NOW`] and,
-/// with `LARP_CAPTURE_FRAMES=<n>`, the `n - 1` after it. For an event
+/// with `LARP_CAPTURE_RUN=<n>`, the `n - 1` after it. For an event
 /// no key press can be timed to (the first frames after a screen closes):
 /// the key is pressed ahead of it and the event falls inside the run of
-/// frames.
+/// frames. (Read from `LARP_CAPTURE_FRAMES` before PR #289, Nipeno: that
+/// is [`listed`]'s list of frame numbers, so `=5` meant both "frame 5" and
+/// "a run of 5".)
 fn on_demand(frame: u64) -> bool {
     static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let frames = *FRAMES.get_or_init(|| {
-        std::env::var("LARP_CAPTURE_FRAMES").ok().and_then(|n| n.parse().ok()).filter(|&n| n != 0).unwrap_or(1)
-    });
+    let frames = *FRAMES.get_or_init(|| run_length(std::env::var("LARP_CAPTURE_RUN").ok().as_deref()));
     let now = NOW.load(std::sync::atomic::Ordering::Relaxed);
     now != u64::MAX && frame >= now && frame - now < frames
 }
@@ -68,6 +69,12 @@ fn recorded(window: u64) -> Option<u64> {
     } else {
         (NOW.load(std::sync::atomic::Ordering::Relaxed) == window + 1).then_some(window + 1)
     }
+}
+
+/// `LARP_CAPTURE_RUN`'s value: the frames an on-demand capture takes (1
+/// unset, unreadable or 0).
+fn run_length(value: Option<&str>) -> u64 {
+    value.and_then(|n| n.trim().parse().ok()).filter(|&n| n != 0).unwrap_or(1)
 }
 
 /// Frames listed in `LARP_CAPTURE_FRAMES` (comma-separated): saved
@@ -217,13 +224,27 @@ fn world_on() -> bool {
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// Whether a frame of 500 draws or more has been presented: the player is in
+/// the game world (logos, menus and loading screens draw far fewer).
+static IN_WORLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the player has been in the game world this run (a frame of 500
+/// draws or more; works whatever the pipeline chunks do).
+pub fn in_world() -> bool {
+    IN_WORLD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    let world = drawn.saturating_sub(before) >= 500;
+    if world {
+        IN_WORLD.store(true, Relaxed);
+    }
     if world_on()
-        && drawn.saturating_sub(before) >= 500
+        && world
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
     {
         tracing::debug!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
@@ -325,7 +346,110 @@ fn photo_due(n: u64) -> bool {
 
 /// Whether frame `n` is saved: a photo ([`photo`]) or for the capture folder.
 pub(crate) fn wanted(n: u64) -> bool {
-    photo_due(n) || folder_wants(n)
+    photo_due(n) || folder_wants(n) || snapshot_due(n)
+}
+
+/// The frame of the last DualSense snapshot ([`snapshot`]).
+static SNAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Whether snapshots are wanted without `LARP_CAPTURE` (`ds_debug_pictures`, off by default): then they go
+/// to `ds-shots` in the data folder.
+static SNAPSHOTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_snapshots(on: bool) {
+    SNAPSHOTS_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Where snapshots go: `LARP_CAPTURE`'s folder, else (with `ds_debug_pictures` on) `<data folder>/ds-shots`.
+fn snapshot_folder() -> Option<&'static PathBuf> {
+    if let Some(f) = folder() {
+        return Some(f);
+    }
+    if !SNAPSHOTS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    static DATA: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| larp_core::config::Config::load().ok().map(|c| c.data_dir.join("ds-shots"))).as_ref()
+}
+
+fn snapshot_due(n: u64) -> bool {
+    SNAP.load(std::sync::atomic::Ordering::Relaxed) == n && snapshot_folder().is_some()
+}
+
+/// A small picture of what is on screen for the DualSense diagnosis (`ds_debug_log` with
+/// `ds_debug_pictures` or `LARP_CAPTURE=<folder>`; StrangerIX): the frame three presents on is saved as
+/// `ds-<frame>.png` at a quarter size, stamped with the time and frame; its frame number, `None` without a
+/// folder.
+pub fn snapshot() -> Option<u64> {
+    let folder = snapshot_folder()?;
+    let _ = std::fs::create_dir_all(folder);
+    let frame = crate::queue::presented() + 3;
+    SNAP.store(frame, std::sync::atomic::Ordering::Relaxed);
+    Some(frame)
+}
+
+/// A 3x5 font for the snapshot's stamp (rows top first, bit 2 left).
+fn glyph(c: char) -> [u8; 5] {
+    match c {
+        '0' => [7, 5, 5, 5, 7],
+        '1' => [2, 6, 2, 2, 7],
+        '2' => [7, 1, 7, 4, 7],
+        '3' => [7, 1, 7, 1, 7],
+        '4' => [5, 5, 7, 1, 1],
+        '5' => [7, 4, 7, 1, 7],
+        '6' => [7, 4, 7, 5, 7],
+        '7' => [7, 1, 1, 2, 2],
+        '8' => [7, 5, 7, 5, 7],
+        '9' => [7, 5, 7, 1, 7],
+        ':' => [0, 2, 0, 2, 0],
+        '.' => [0, 0, 0, 0, 2],
+        '#' => [5, 7, 5, 7, 5],
+        'U' => [5, 5, 5, 5, 7],
+        'T' => [7, 2, 2, 2, 2],
+        'C' => [7, 4, 4, 4, 7],
+        _ => [0; 5],
+    }
+}
+
+/// Writes `text` into the top left of PNG rows `raw` (a filter byte, then RGB, per row of `w` pixels):
+/// white at 3 pixels a font dot on black.
+fn stamp(raw: &mut [u8], w: u32, h: u32, text: &str) {
+    const DOT: usize = 3;
+    let (w, h) = (w as usize, h as usize);
+    let cols = text.chars().count() * 4 + 1;
+    let (box_w, box_h) = ((cols * DOT).min(w), (7 * DOT).min(h));
+    let row = w * 3 + 1;
+    let mut put = |x: usize, y: usize, v: u8| {
+        if x < w && y < h {
+            let at = y * row + 1 + x * 3;
+            raw[at..at + 3].fill(v);
+        }
+    };
+    for y in 0..box_h {
+        for x in 0..box_w {
+            put(x, y, 0);
+        }
+    }
+    for (i, c) in text.chars().enumerate() {
+        for (gy, bits) in glyph(c).iter().enumerate() {
+            for gx in 0..3 {
+                if bits & (4 >> gx) != 0 {
+                    for dy in 0..DOT {
+                        for dx in 0..DOT {
+                            put((1 + i * 4 + gx) * DOT + dx, (1 + gy) * DOT + dy, 255);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The time now as the log writes it (UTC), `HH:MM:SS.mmm`.
+fn utc_now() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let s = t.as_secs() % 86_400;
+    format!("{:02}:{:02}:{:02}.{:03}", s / 3600, s / 60 % 60, s % 60, t.subsec_millis())
 }
 
 /// Whether frame `n` is saved in the capture folder.
@@ -350,6 +474,14 @@ fn folder_wants(n: u64) -> bool {
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    if snapshot_due(n)
+        && let Some(dir) = snapshot_folder()
+    {
+        save_in(dir, &format!("ds-{n}"), 4, Some(n), width, height, pitch, bgra, rows);
+        if !folder_wants(n) {
+            return;
+        }
+    }
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
@@ -359,20 +491,41 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
 /// 8th frame saved: a run's profile).
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    save_in(folder, name, 2, None, width, height, pitch, bgra, rows);
+}
+
+/// [`save_as`] in `folder` at 1/`div` size, stamped with the time and frame `stamped`.
+#[allow(clippy::too_many_arguments)]
+fn save_in(
+    folder: &std::path::Path,
+    name: &str,
+    div: u32,
+    stamped: Option<u64>,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bgra: bool,
+    rows: &[u8],
+) {
+    let d = div.max(1);
+    let (w, h) = ((width / d).max(1), (height / d).max(1));
+    let d = d as usize;
+    // Filter byte 0 per row, then RGB of every `d`th pixel of every `d`th row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(d * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(d * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
                 raw.extend_from_slice(p);
             }
         }
+    }
+    if let Some(n) = stamped {
+        stamp(&mut raw, w, h, &format!("{} UTC #{n}", utc_now()));
     }
     let path = folder.join(format!("{name}.png"));
     let write = move || match std::fs::write(&path, png(w, h, &raw)) {
@@ -625,8 +778,8 @@ pub(crate) fn save_read_back(
             save_photo(f.Width, f.Height, f.RowPitch as usize, f.Format, rows);
             buffer.Unmap(0, None);
         }
-        // A frame the capture folder wants as well is saved there too.
-        if !folder_wants(frame) {
+        // A frame the capture folder (or a DualSense snapshot) wants as well is saved there too.
+        if !folder_wants(frame) && !snapshot_due(frame) {
             return;
         }
     }
@@ -1697,6 +1850,19 @@ const GRID: u32 = 4;
 const SLOT: u64 = 512;
 
 #[cfg(feature = "diagnostics")]
+/// Whether [`probe`] may copy from a resource: a single-sampled, non-degenerate TEXTURE2D of one of the
+/// 8-bit colour formats the grid's 256-byte footprints name. A multisampled, 3D or volume resource, or one
+/// under 64 pixels on a side, is a validation error (device removal on strict drivers) at
+/// `CopyTextureRegion` (larpcity #2154, by way of StrangerIX).
+fn probeable(format: i32, samples: u32, dimension: i32, width: u64, height: u64) -> bool {
+    matches!(format, 27..=29 | 87 | 90 | 91)
+        && samples == 1
+        && dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+        && width >= 64
+        && height >= 64
+}
+
+#[cfg(feature = "diagnostics")]
 /// Records copies of a grid of pixels of `texture` (8-bit color, in the
 /// copy-source state) into a readback buffer, to tell black frames.
 pub(crate) fn probe(
@@ -1706,7 +1872,7 @@ pub(crate) fn probe(
 ) -> Option<ID3D12Resource> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
+    if !probeable(d.Format.0, d.SampleDesc.Count, d.Dimension.0, d.Width, u64::from(d.Height)) {
         return None;
     }
     let desc = D3D12_RESOURCE_DESC {
@@ -1858,5 +2024,54 @@ mod tests {
         assert_eq!(&file[12..16], b"IHDR");
         assert_eq!(file[16..24], [0, 0, 0, 2, 0, 0, 0, 1]);
         assert_eq!(&file[file.len() - 8..file.len() - 4], b"IEND");
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod probe_shape_tests {
+    use super::probeable;
+
+    const TEXTURE2D: i32 = 3;
+
+    #[test]
+    fn probe_rejects_shapes_copy_texture_region_cannot_read() {
+        assert!(!probeable(27, 4, TEXTURE2D, 1920, 1080), "4x MSAA target");
+        assert!(!probeable(27, 1, 2, 1920, 1080), "1D texture");
+        assert!(!probeable(27, 1, 4, 1920, 1080), "3D texture");
+        assert!(!probeable(27, 1, TEXTURE2D, 63, 1080), "width 63");
+        assert!(!probeable(0, 1, TEXTURE2D, 1920, 1080), "not 8-bit colour");
+        for format in [27i32, 28, 29, 87, 90, 91] {
+            assert!(probeable(format, 1, TEXTURE2D, 64, 64), "format {format}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    #[test]
+    fn the_stamp_writes_white_dots_on_black_in_the_corner() {
+        let (w, h) = (40u32, 30u32);
+        let mut raw = vec![7u8; (w as usize * 3 + 1) * h as usize];
+        super::stamp(&mut raw, w, h, "1");
+        let px = |x: usize, y: usize| raw[y * (w as usize * 3 + 1) + 1 + x * 3];
+        // The box is black, the "1"'s top middle dot (font column 1, row 0) white, outside untouched.
+        assert_eq!(px(0, 0), 0);
+        assert_eq!(px(2 * 3, 3), 255);
+        assert_eq!(px(39, 29), 7);
+    }
+}
+
+
+#[cfg(test)]
+mod run_tests {
+    #[test]
+    fn the_run_length_is_its_own_switch() {
+        use super::run_length;
+        assert_eq!(run_length(None), 1);
+        assert_eq!(run_length(Some("5")), 5);
+        assert_eq!(run_length(Some(" 3 ")), 3);
+        assert_eq!(run_length(Some("0")), 1);
+        // A list of frames (LARP_CAPTURE_FRAMES' form) is no length.
+        assert_eq!(run_length(Some("5,9")), 1);
     }
 }

@@ -685,6 +685,14 @@ pub const RESULT_ADAPTER_NOT_SUPPORTED: i32 = 7;
 pub const RESULT_FEATURE_NOT_SUPPORTED: i32 = 32;
 pub const RESULT_WARN_OUT_OF_VRAM: i32 = 39;
 
+/// A call that reads a state filled it: `RESULT_OK`, or Streamline's one
+/// warning, out of VRAM (the card's use passed its budget; the state is
+/// still filled and frame generation goes on). Every other `sl::Result`
+/// is an error; the SDK has no other warnings and no range of them.
+pub fn state_filled(code: i32) -> bool {
+    code == RESULT_OK || code == RESULT_WARN_OUT_OF_VRAM
+}
+
 /// The name of an `sl::Result`, for the log.
 pub fn result_name(code: i32) -> &'static str {
     const NAMES: [&str; 40] = [
@@ -784,6 +792,18 @@ mod tests {
         assert_eq!(size_of::<ReflexState>(), 12848);
         assert_eq!(size_of::<Resource>(), 112);
         assert_eq!(size_of::<ResourceTag>(), 64);
+    }
+
+    #[test]
+    fn the_out_of_vram_warning_fills_the_state() {
+        assert!(state_filled(RESULT_OK));
+        assert!(state_filled(RESULT_WARN_OUT_OF_VRAM));
+        assert_eq!(result_name(RESULT_WARN_OUT_OF_VRAM), "warning: out of VRAM");
+        for error in 1..RESULT_WARN_OUT_OF_VRAM {
+            assert!(!state_filled(error), "{error}");
+        }
+        assert!(!state_filled(-1));
+        assert!(!state_filled(40));
     }
 
     #[test]

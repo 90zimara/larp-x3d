@@ -109,6 +109,8 @@ enum Place {
 const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 
 /// What a place shows.
+// One per place (three in all), so the menu's larger size costs nothing worth a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 enum Content {
     Menu(Menu),
@@ -465,6 +467,9 @@ fn corner_place(position: u32, out: (u32, u32), size: (u32, u32), inset: u32) ->
 
 pub(crate) use draw_on::record;
 
+/// `LARP_OVERLAY_THREAD=1`: the small panels drawn on a thread of their own.
+mod thread;
+
 /// The panels laid over the back buffer (D3D12).
 mod draw_on {
     use std::sync::Mutex;
@@ -544,24 +549,19 @@ mod draw_on {
         }
         let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0 });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        let draw = |content: &Content| {
-            let (picture, inset) = match (place, content) {
-                (Place::Middle, Content::Menu(m)) => (menu::raster(m, width, height)?, 0),
-                (Place::Corner | Place::Top, Content::Grid(panel)) => {
-                    let (scale, opacity) = match place {
-                        Place::Corner => (corner_scale(height, style.size()), style.opacity()),
-                        _ => (corner_scale(height, 1.0), TOP_OPACITY),
-                    };
-                    let look = Look::small(scale, opacity);
-                    let (w, h) = size(panel, &look);
-                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
-                    (raster(panel, look)?, look.px(CORNER_INSET))
-                }
-                _ => return None,
-            };
-            Some((squeeze(picture, fx, fy), inset))
+        // The small panels' scale, read here (the window's DPI) for either thread.
+        let small = match place {
+            Place::Middle => (0.0, 0.0),
+            Place::Corner => (corner_scale(height, style.size()), style.opacity()),
+            Place::Top => (corner_scale(height, 1.0), TOP_OPACITY),
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, draw) {
+        let draw = move |content: &Content| draw_content(place, content, (width, height), (fx, fy), small);
+        let made = if place != Place::Middle && super::thread::on() {
+            super::thread::made(place, d.number, output, draw)
+        } else {
+            picture(place, d.number, draw)
+        };
+        if let Some((number, picture, inset)) = made {
             let bytes = u64::from(picture.width) * u64::from(picture.height) * 4;
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
             // SAFETY: the new buffer, mapped, holds `bytes`; nothing reads it yet.
@@ -579,11 +579,29 @@ mod draw_on {
         blend::record(host, list, back, format, buffer, [x, y, *w, *h]).then(|| buffer.clone())
     }
 
+    /// The picture of `content` at `place` on an output `out`, made `fx`,
+    /// `fy` as wide and high, and its inset; `small`: a small panel's scale
+    /// and opacity. None if it does not fit.
+    pub(super) fn draw_content(place: Place, content: &Content, out: (u32, u32), (fx, fy): (f32, f32), small: (f32, f32)) -> Option<(Picture, u32)> {
+        let (width, height) = out;
+        let (picture, inset) = match (place, content) {
+            (Place::Middle, Content::Menu(m)) => (menu::raster(m, width, height)?, 0),
+            (Place::Corner | Place::Top, Content::Grid(panel)) => {
+                let look = Look::small(small.0, small.1);
+                let (w, h) = size(panel, &look);
+                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                (raster(panel, look)?, look.px(CORNER_INSET))
+            }
+            _ => return None,
+        };
+        Some((squeeze(picture, fx, fy), inset))
+    }
+
     /// The panel to draw at `place`: its number, its picture and its inset
     /// (`draw` gives them, or none if the panel does not fit), unless it is
     /// the one numbered `drawn`. Drawn outside the place's lock, which the
     /// shows take.
-    fn picture(place: Place, drawn: u64, draw: impl FnOnce(&Content) -> Option<(Picture, u32)>) -> Option<(u64, Picture, u32)> {
+    pub(super) fn picture(place: Place, drawn: u64, draw: impl FnOnce(&Content) -> Option<(Picture, u32)>) -> Option<(u64, Picture, u32)> {
         let (number, content) = {
             let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
             let (number, content) = panel.as_ref()?;

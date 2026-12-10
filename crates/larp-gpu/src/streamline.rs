@@ -40,7 +40,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
@@ -817,11 +817,21 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
     // SAFETY: options of the SDK's layout, alive for the call.
     let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
     said("slDLSSGSetOptions", result);
+    SET_RESULT.store(result, Relaxed);
     if result == 0 {
         GIVEN.store(key, Relaxed);
         tracing::debug!(on, count, "Streamline: DLSS-G options given");
     }
     result == 0
+}
+
+/// The results of the last `slDLSSGSetOptions` and `slDLSSGGetState` (0:
+/// success): why DLSS-G shows no generated frames (`crate::fgresume`).
+static SET_RESULT: AtomicI32 = AtomicI32::new(0);
+static STATE_RESULT: AtomicI32 = AtomicI32::new(0);
+
+pub(crate) fn dlssg_results() -> (i32, i32) {
+    (SET_RESULT.load(Relaxed), STATE_RESULT.load(Relaxed))
 }
 
 /// DLSS-G's state: its status bits (`DLSSGStatus`, 0 fine), the frames it
@@ -846,7 +856,11 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     // SAFETY: a state of the SDK's layout for it to write; no options.
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
     said("slDLSSGGetState", result);
-    (result == 0).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+    STATE_RESULT.store(result, Relaxed);
+    // Out of memory is a warning: the state is still written (its most is
+    // never 0 when it is), and without it every present looks like one frame.
+    let filled = result == crate::fgresume::OUT_OF_VRAM && state.num_frames_to_generate_max != 0 && crate::fgresume::on();
+    (result == 0 || filled).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
 }
 
 #[cfg(test)]

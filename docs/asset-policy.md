@@ -40,6 +40,12 @@ Outside the repository, configured in `dilih.toml`: `game_dir` (the
 user's dump), `test_titles`, and `cache_dir` for everything derived
 (default `%LOCALAPPDATA%\dilih\cache`).
 
+The Atlas tables (`atlas-effects.txt`, `atlas-cells.txt`, made from the
+game's files) live outside it too, in the folder `LARP_ATLAS_DIR` names
+at build time; they go into larp.exe only, compressed (owner's decision,
+2026-12-08), never into the repository or a package as files. The policy
+check refuses `atlas-*.txt` by name.
+
 ## Enforcement
 
 1. `.gitignore` keeps common data types out of `git status`.

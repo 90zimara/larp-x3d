@@ -1,10 +1,12 @@
-//! DualSense haptics (`ds_haptics` in settings.ini, `LARP_DS_HAPTICS`; off
-//! by default, `on` turns them on): the PS5 build's haptic sounds, played on
-//! the controller's actuators. Ported from lobomfz/VIctory-xmem#273
-//! (`crates/victory-loader/src/haptics.rs`, f9b5585), Windows only, by way of
-//! larp 1.2.0 and larp-frontier RC1 (GPL-3.0-or-later); here off by default,
-//! since it hooks the title's mixer and only a DualSense on USB has the
-//! endpoint.
+//! DualSense haptics (`ds_haptics` in settings.ini, `LARP_DS_HAPTICS`; on
+//! by default since 1.3, `off` / `0` turns them off): the PS5 build's haptic
+//! sounds, played on the controller's actuators. Ported from
+//! lobomfz/VIctory-xmem#273 (`crates/victory-loader/src/haptics.rs`, f9b5585),
+//! Windows only, by way of larp 1.2.0 and larp-frontier RC1
+//! (GPL-3.0-or-later). It hooks the title's mixer; without a DualSense on USB
+//! (or one on Bluetooth with `ds_bt_haptics`) the hook copies nothing, and the
+//! player lists the audio endpoints only while a DualSense's HID device is on
+//! USB, looking again when a HID device comes or goes ([`super::hidwatch`]).
 //!
 //! Sounds meant for the pad's actuators carry effect route 7, which both
 //! builds' mixers send to the `PadHaptics` mix group. A mix group is one of
@@ -21,7 +23,9 @@
 //! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
 //! shared mode. Channels 1 and 2 (the pad's speaker) stay silent. When the
 //! group has nothing to play the title skips it, and the endpoint plays
-//! silence.
+//! silence. Bluetooth gives the pad no audio endpoint: there the same stream,
+//! shaped the same way ([`Shaper`]), goes to the pad in HID reports with
+//! `ds_bt_haptics` ([`super::bt_haptics`], on by default since 1.3, a test).
 //!
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
@@ -64,9 +68,259 @@ const FRAME: usize = 256;
 const RATE: u32 = 48_000;
 /// Ring capacity in stereo frames (~85 ms); older audio is dropped beyond it.
 const RING: usize = 4096;
-/// Most frames kept waiting for the player (~43 ms).
-const BACKLOG: usize = 2048;
 const DEFAULT_GAIN_DB: f32 = 8.0;
+
+/// How far ahead of the pad the player keeps the endpoint, in frames (`LARP_HAPTICS_MS`, 4 to 40, default
+/// 10; StrangerIX: the player kept 25 ms and up to 43 ms more waiting, so a haptic sound came up to ~70 ms
+/// late). The ring keeps this and two mixer frames more waiting.
+fn latency_frames() -> u32 {
+    static MS: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_HAPTICS_MS").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(10, |v| v.clamp(4, 40))
+    });
+    RATE / 1000 * *MS
+}
+
+/// The F10 DualSense page gave the gain (`ds_haptics_volume`): the variable's is then not read at the hook.
+static GAIN_GIVEN: AtomicBool = AtomicBool::new(false);
+
+/// The haptics' gain in dB, live; `None`: `LARP_HAPTICS_GAIN_DB`, else +8 dB.
+pub(super) fn set_gain_db(db: Option<f32>) {
+    GAIN_GIVEN.store(db.is_some(), Ordering::Relaxed);
+    let gain = db.filter(|db| db.is_finite()).map_or_else(gain_from_env, |db| 10f32.powf(db.clamp(-20.0, 20.0) / 20.0));
+    GAIN.store(gain.to_bits(), Ordering::Relaxed);
+}
+
+/// The DualSense page's haptics knobs (StrangerIX), as f32 bits: the quiet-sound boost's scale (0 to 2), the
+/// plane turbulence's level (0 to 2), the hit softening (0 off, 1 on). All off by default, as the console.
+static LIFT_KNOB: AtomicU32 = AtomicU32::new(0);
+static TURBULENCE_KNOB: AtomicU32 = AtomicU32::new(0);
+static TAME_KNOB: AtomicBool = AtomicBool::new(false);
+
+fn knob(cell: &AtomicU32) -> f32 {
+    f32::from_bits(cell.load(Ordering::Relaxed))
+}
+
+pub(super) fn set_lift(scale: f32) {
+    LIFT_KNOB.store(scale.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+}
+
+pub(super) fn set_turbulence(level: f32) {
+    TURBULENCE_KNOB.store(level.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+}
+
+pub(super) fn set_tame(on: bool) {
+    TAME_KNOB.store(on, Ordering::Relaxed);
+}
+
+/// Whether the haptics log: `LARP_HAPTICS_LOG=1`, or `ds_debug_log` now.
+pub(super) fn logging() -> bool {
+    LOG.load(Ordering::Relaxed) || super::playstation::diag()
+}
+
+/// An upward compressor for the haptics (StrangerIX, `ds_haptics_boost`). The quiet, steady sounds (an
+/// engine, the road, the hull on water) come at -45 to -25 dB and are hardly felt, while shots and hits come
+/// near 0 dB: a level under `TARGET_DB` is lifted by `amount` of its distance to it, at most `max` dB;
+/// nothing under -62 dB (silence, the mixer's noise) is lifted, and the lift fades in over the 10 dB above
+/// that. The level follows the louder channel (3 ms up, 250 ms down); the gain moves over ~10 ms. In a
+/// vehicle more.
+struct Lift {
+    env: f32,
+    gain_db: f32,
+    attack: f32,
+    release: f32,
+    glide: f32,
+}
+
+impl Lift {
+    const TARGET_DB: f32 = -16.0;
+    const FLOOR_DB: f32 = -62.0;
+
+    fn new(rate: f32) -> Self {
+        let coef = |seconds: f32| 1.0 - (-1.0 / (seconds * rate.max(1.0))).exp();
+        Self { env: 0.0, gain_db: 0.0, attack: coef(0.003), release: coef(0.25), glide: coef(0.01) }
+    }
+
+    fn process(&mut self, frames: &mut [[f32; 2]], in_vehicle: bool, scale: f32) {
+        let (amount, max) = if in_vehicle { (0.35, 8.0) } else { (0.2, 5.0) };
+        let (amount, max) = ((amount * scale).min(1.0), max * scale);
+        if max <= 0.0 {
+            return;
+        }
+        for f in frames {
+            let x = f[0].abs().max(f[1].abs());
+            let k = if x > self.env { self.attack } else { self.release };
+            self.env += (x - self.env) * k;
+            let level = 20.0 * self.env.max(1e-9).log10();
+            let fade = ((level - Self::FLOOR_DB) / 10.0).clamp(0.0, 1.0);
+            let want = ((Self::TARGET_DB - level) * amount).clamp(0.0, max) * fade;
+            self.gain_db += (want - self.gain_db) * self.glide;
+            let g = 10f32.powf(self.gain_db / 20.0);
+            f[0] *= g;
+            f[1] *= g;
+        }
+    }
+}
+
+/// The air in a plane (StrangerIX, `ds_turbulence`). The title's haptics in a plane come and go with its
+/// sounds: while the left stick is held off centre (a bank, a climb, a dive) a low rumble of noise (~60 Hz),
+/// slowly swelling and easing, is laid under them, stronger the further the stick is held, on the side the
+/// plane banks to, and it eases out over a second when the stick comes back.
+struct Turbulence {
+    held: f32,
+    low: [f32; 2],
+    swell: f32,
+    swell_to: f32,
+    seed: u32,
+    rate: f32,
+    countdown: u32,
+}
+
+impl Turbulence {
+    /// The vehicle producer's class of a plane.
+    const PLANE: u8 = 1;
+
+    fn new(rate: f32) -> Self {
+        Self { held: 0.0, low: [0.0; 2], swell: 0.5, swell_to: 0.5, seed: 0x9e37_79b9, rate: rate.max(1.0), countdown: 0 }
+    }
+
+    fn noise(&mut self) -> f32 {
+        let mut x = self.seed;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.seed = x;
+        (x as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+
+    /// Adds the air to `frames` at `level`: `stick` the left stick, `air` in a plane.
+    fn process(&mut self, frames: &mut [[f32; 2]], air: bool, stick: (f32, f32), level: f32) {
+        let want = if air && level > 0.0 { stick.0.abs().max(stick.1.abs()).clamp(0.0, 1.0) } else { 0.0 };
+        if want == 0.0 && self.held < 1e-4 {
+            self.held = 0.0;
+            return;
+        }
+        let up = 1.0 - (-1.0 / (0.15 * self.rate)).exp();
+        let down = 1.0 - (-1.0 / (0.8 * self.rate)).exp();
+        let lowpass = 1.0 - (-2.0 * std::f32::consts::PI * 60.0 / self.rate).exp();
+        let swell_rate = 1.0 - (-1.0 / (0.3 * self.rate)).exp();
+        // At full stick about -29 dB before the gain (a plane's own haptics run at -30 to -18 dB): the
+        // low-passed noise is about 0.036 RMS.
+        let level = 0.05 / 0.036 * level;
+        let side = stick.0.clamp(-1.0, 1.0) * 0.5;
+        for f in frames {
+            self.held += (want - self.held) * if want > self.held { up } else { down };
+            if self.countdown == 0 {
+                // A new swell target 2 to 4 times a second.
+                self.swell_to = 0.35 + 0.65 * (self.noise() * 0.5 + 0.5);
+                self.countdown = (self.rate * (0.25 + 0.25 * (self.noise() * 0.5 + 0.5))) as u32;
+            }
+            self.countdown -= 1;
+            self.swell += (self.swell_to - self.swell) * swell_rate;
+            let a = self.held * self.swell * level;
+            for (ch, weight) in [(0usize, 1.0 - side), (1, 1.0 + side)] {
+                let n = self.noise();
+                self.low[ch] += (n - self.low[ch]) * lowpass;
+                f[ch] += self.low[ch] * a * weight;
+            }
+        }
+    }
+}
+
+/// What tires the hand taken out of the haptics, last before the gain (StrangerIX, `ds_haptics_softening`):
+/// below 30 Hz cut (thumps the actuators give as weight more than texture), and the loud hits (shots,
+/// crashes, landings) held down, 3 to 1 above -14 dB (1 ms to bite, 150 ms to let go), so the strongest
+/// events come 6-9 dB lower and the quiet texture stays.
+struct Tame {
+    hp: [f32; 2],
+    last: [f32; 2],
+    a: f32,
+    env: f32,
+    attack: f32,
+    release: f32,
+}
+
+impl Tame {
+    const THRESHOLD_DB: f32 = -14.0;
+    const RATIO: f32 = 3.0;
+
+    fn new(rate: f32) -> Self {
+        let rate = rate.max(1.0);
+        let coef = |seconds: f32| 1.0 - (-1.0 / (seconds * rate)).exp();
+        let rc = 1.0 / (2.0 * std::f32::consts::PI * 30.0);
+        Self { hp: [0.0; 2], last: [0.0; 2], a: rc / (rc + 1.0 / rate), env: 0.0, attack: coef(0.001), release: coef(0.15) }
+    }
+
+    fn process(&mut self, frames: &mut [[f32; 2]], on: bool) {
+        if !on {
+            return;
+        }
+        for f in frames {
+            for ch in 0..2 {
+                let x = f[ch];
+                self.hp[ch] = self.a * (self.hp[ch] + x - self.last[ch]);
+                self.last[ch] = x;
+                f[ch] = self.hp[ch];
+            }
+            let x = f[0].abs().max(f[1].abs());
+            let k = if x > self.env { self.attack } else { self.release };
+            self.env += (x - self.env) * k;
+            let level = 20.0 * self.env.max(1e-9).log10();
+            if level > Self::THRESHOLD_DB {
+                let over = level - Self::THRESHOLD_DB;
+                let g = 10f32.powf(-(over - over / Self::RATIO) / 20.0);
+                f[0] *= g;
+                f[1] *= g;
+            }
+        }
+    }
+}
+
+/// What the DualSense page does to the haptics before they reach the pad, the same over USB and Bluetooth
+/// ([`super::bt_haptics`]): the boost, the plane turbulence and the softening on the frames, then the gain to
+/// play them at (the volume times the strength, the comfort share and the menu quiet's fade), which the player
+/// applies with [`soft_clip`].
+pub(super) struct Shaper {
+    lift: Lift,
+    air: Turbulence,
+    tame: Tame,
+    /// 0 on the title's menus (`ds_menu_quiet`), faded over ~20 ms (no click).
+    menu_gate: f32,
+}
+
+impl Shaper {
+    pub(super) fn new(rate: f32) -> Self {
+        Self { lift: Lift::new(rate), air: Turbulence::new(rate), tame: Tame::new(rate), menu_gate: 1.0 }
+    }
+
+    /// Shapes `frames` (stereo, at the rate given to [`Shaper::new`]) in place; returns the gain to play them at.
+    pub(super) fn process(&mut self, frames: &mut [[f32; 2]]) -> f32 {
+        let open = if super::playstation::menu_quiet() { 0.0 } else { 1.0 };
+        self.menu_gate += (open - self.menu_gate).clamp(-0.25, 0.25);
+        // Times the PS5's Vibration & Haptics Strength and the comfort share (DualSense page).
+        let gain = f32::from_bits(GAIN.load(Ordering::Relaxed))
+            * super::playstation::vibration_strength()
+            * super::ps5_trigger::comfort()
+            * self.menu_gate;
+        let class = larp_loader::vehicle_notch::vehicle();
+        self.lift.process(frames, class.is_some(), knob(&LIFT_KNOB));
+        let stick = super::playstation::left_stick();
+        self.air.process(frames, class == Some(Turbulence::PLANE), stick, knob(&TURBULENCE_KNOB));
+        self.tame.process(frames, TAME_KNOB.load(Ordering::Relaxed));
+        gain
+    }
+}
+
+/// Up to 0.8 as it is, above that bent smoothly towards 1 (StrangerIX), so a gain that lifts the quiet events
+/// does not square off the loud ones (a hard clip feels as a harsh buzz on the actuators).
+pub(super) fn soft_clip(x: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    let a = x.abs();
+    if a <= KNEE {
+        return x;
+    }
+    let over = (a - KNEE) / (1.0 - KNEE);
+    (KNEE + (1.0 - KNEE) * over.tanh()).copysign(x)
+}
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -75,6 +329,9 @@ static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
+/// The USB player has the controller's audio endpoint and plays on it now: the Bluetooth sender then sends
+/// nothing (a pad on both, while it switches over, does not get the haptics twice).
+static USB_PLAYING: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
@@ -84,6 +341,11 @@ enum HapticsSetting {
     Off,
     Auto,
     ForceOn,
+}
+
+/// Whether the haptics are on: unless turned off (on by default since 1.3).
+fn haptics_on(raw: Option<&str>) -> bool {
+    parse_haptics_setting(raw) != HapticsSetting::Off
 }
 
 fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
@@ -110,8 +372,18 @@ fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
     HapticsSetting::Auto
 }
 
-/// Stereo frames from the mixer to the player.
-struct Ring {
+/// Whether the USB player plays on the controller's audio endpoint now.
+pub(super) fn usb_playing() -> bool {
+    USB_PLAYING.load(Ordering::Acquire)
+}
+
+/// Whether the haptics are stopping (the process ends).
+pub(super) fn stopping() -> bool {
+    STOPPING.load(Ordering::Acquire)
+}
+
+/// Stereo frames from the mixer to a player.
+pub(super) struct Ring {
     data: Box<[[f32; 2]]>,
     start: usize,
     len: usize,
@@ -122,7 +394,7 @@ struct Ring {
 }
 
 impl Ring {
-    fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         Self {
             data: vec![[0.0; 2]; capacity].into_boxed_slice(),
             start: 0,
@@ -133,7 +405,7 @@ impl Ring {
         }
     }
 
-    fn push(&mut self, left: &[f32], right: &[f32]) {
+    pub(super) fn push(&mut self, left: &[f32], right: &[f32]) {
         let cap = self.data.len();
         for (&l, &r) in left.iter().zip(right) {
             if self.len == cap {
@@ -148,8 +420,18 @@ impl Ring {
         self.frames += 1;
     }
 
+    /// Frames waiting.
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Frames dropped (the ring was full, or trimmed) since the last [`Ring::take_dropped`].
+    pub(super) fn take_dropped(&mut self) -> u64 {
+        std::mem::take(&mut self.dropped)
+    }
+
     /// Takes up to `out.len()` frames; returns how many.
-    fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
+    pub(super) fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
         let n = out.len().min(self.len);
         let cap = self.data.len();
         for (i, o) in out[..n].iter_mut().enumerate() {
@@ -162,7 +444,7 @@ impl Ring {
 
     /// Drops the oldest frames beyond `max`, so latency stays bounded when
     /// the mixer runs a little faster than the controller.
-    fn trim(&mut self, max: usize) {
+    pub(super) fn trim(&mut self, max: usize) {
         if self.len > max {
             let extra = self.len - max;
             self.start = (self.start + extra) % self.data.len();
@@ -171,7 +453,7 @@ impl Ring {
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.start = 0;
         self.len = 0;
     }
@@ -191,8 +473,8 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
         return;
     }
     for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
-        o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
-        o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
+        o[2] = soft_clip(frame[0] * gain);
+        o[3] = soft_clip(frame[1] * gain);
     }
 }
 
@@ -225,9 +507,19 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
     }
 }
 
+/// Whether the mixer's hook copies anything: only while a player plays (the USB one on the controller's
+/// endpoint, the Bluetooth sender to a pad); with no DualSense the hook is two loads and the title's own step.
+fn mixer_work(active: bool, usb_playing: bool, bt_feeding: bool) -> bool {
+    active && (usb_playing || bt_feeding)
+}
+
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    if ACTIVE.load(Ordering::Relaxed) {
+    if mixer_work(
+        ACTIVE.load(Ordering::Relaxed),
+        USB_PLAYING.load(Ordering::Relaxed),
+        super::bt_haptics::feeding(),
+    ) {
         let base = IMAGE.load(Ordering::Relaxed);
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
@@ -252,7 +544,7 @@ unsafe fn take(group: usize) {
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
         let buffers = (group + GROUP_BUFFERS) as *const *const f32;
-        if LOG.load(Ordering::Relaxed) && !DESCRIBED.swap(true, Ordering::Relaxed) {
+        if logging() && !DESCRIBED.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 group = format_args!("{group:#x}"),
                 channels,
@@ -274,9 +566,25 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
-            ring.push(left, right);
+        // The USB player's copy while it plays; never waits on the mixer's thread (a frame is dropped while the
+        // player holds the ring, a few microseconds).
+        if USB_PLAYING.load(Ordering::Relaxed) {
+            match RING_STATE.try_lock() {
+                Ok(mut guard) => {
+                    if let Some(ring) = guard.as_mut() {
+                        ring.push(left, right);
+                    }
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    if let Some(ring) = e.into_inner().as_mut() {
+                        ring.push(left, right);
+                    }
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
         }
+        // The Bluetooth sender's copy, when it streams to a pad (never waits for it).
+        super::bt_haptics::feed(left, right);
     }
 }
 
@@ -305,6 +613,8 @@ fn start_player() {
         log = LOG.load(Ordering::Relaxed),
         "haptics: the PadHaptics submix goes to the DualSense's actuators (LARP_DS_HAPTICS, LARP_HAPTICS_GAIN_DB, LARP_HAPTICS_LOG)"
     );
+    // Over Bluetooth: idle unless `ds_bt_haptics` is on and a DualSense is on Bluetooth.
+    super::bt_haptics::start();
 }
 
 /// Stops ring capture and signals the WASAPI player thread to stop on exit.
@@ -319,8 +629,9 @@ pub(super) fn stop() {
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
-/// when enabled (on by default when a PlayStation controller is detected or
-/// connects later; `LARP_DS_HAPTICS=0` disables it).
+/// unless turned off (on by default since 1.3; the player waits for a
+/// DualSense's endpoint, one connected later too; `ds_haptics = off` or
+/// `LARP_DS_HAPTICS=0` turns it off).
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
@@ -332,8 +643,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     let given = std::env::var("LARP_DS_HAPTICS")
         .ok()
         .or_else(|| crate::settings::chosen("ds_haptics").map(str::to_owned));
-    if parse_haptics_setting(given.as_deref()) != HapticsSetting::ForceOn {
-        tracing::debug!("haptics: off (ds_haptics = on or LARP_DS_HAPTICS=1 turns them on)");
+    if !haptics_on(given.as_deref()) {
+        tracing::info!("haptics: off (ds_haptics = off or LARP_DS_HAPTICS=0)");
         return;
     }
     LOG.store(
@@ -380,7 +691,9 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             back.len(),
         );
     }
-    GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
+    if !GAIN_GIVEN.load(Ordering::Relaxed) {
+        GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
+    }
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
     let mut patch = [0x90u8; OUTPUT_PROLOGUE.len()];
@@ -411,7 +724,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{FRAME, RATE, STOPPING, Shaper, USB_PLAYING, interleave, latency_frames, lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -434,8 +747,8 @@ mod player {
         pid: 14,
     };
     /// Buffer asked of WASAPI and how full we keep it (100 ns units / frames).
-    const BUFFER_HNS: i64 = 400_000;
-    const TARGET_FRAMES: u32 = RATE / 1000 * 25;
+    /// (StrangerIX: 20 ms asked; the player keeps [`latency_frames`] of it filled.)
+    const BUFFER_HNS: i64 = 200_000;
     /// `WAVE_FORMAT_IEEE_FLOAT` and `WAVE_FORMAT_EXTENSIBLE`.
     const FLOAT_TAG: u16 = 3;
     const EXTENSIBLE_TAG: u16 = 0xfffe;
@@ -449,9 +762,17 @@ mod player {
             return;
         }
         let mut announced = false;
+        // Since the start or a HID device's last coming or going: the pace of the search.
+        let mut since = Instant::now();
         while !STOPPING.load(Ordering::Acquire) {
+            let seen = super::super::hidwatch::changes();
+            // The audio endpoints are listed only while a DualSense is on USB (its HID device is there):
+            // never with no pad, where listing them every few seconds cost long frames (1.3 RC).
+            let usb_pad = super::super::hidwatch::paths(Duration::from_secs(1))
+                .iter()
+                .any(|path| usb_dualsense(&String::from_utf16_lossy(path)));
             // SAFETY: COM calls with parameters built here.
-            match unsafe { find() } {
+            match if usb_pad { unsafe { find() } } else { Ok(None) } {
                 Ok(Some((device, name))) => {
                     announced = false;
                     // SAFETY: as above.
@@ -462,8 +783,9 @@ mod player {
                     }
                 }
                 Ok(None) if !announced => {
-                    tracing::warn!(
-                        "haptics: no 4-channel DualSense audio endpoint (connect it by USB); looking again every few seconds"
+                    tracing::info!(
+                        usb_pad,
+                        "haptics: no 4-channel DualSense audio endpoint (a DualSense on USB has one); looking again when a HID device comes or goes"
                     );
                     announced = true;
                 }
@@ -476,8 +798,18 @@ mod player {
             if STOPPING.load(Ordering::Acquire) {
                 break;
             }
-            std::thread::sleep(Duration::from_secs(3));
+            let wait = super::super::hidwatch::pace(Duration::from_secs(3), since.elapsed());
+            if super::super::hidwatch::wait(seen, wait) {
+                since = Instant::now();
+            }
         }
+    }
+
+    /// Whether a HID device path is a DualSense (or Edge) on USB, which has the 4-channel audio endpoint.
+    pub(super) fn usb_dualsense(path: &str) -> bool {
+        let lower = path.to_ascii_lowercase();
+        !lower.contains("{00001124-")
+            && super::super::playstation::in_path(&lower) == Some(super::super::playstation::Sony::DualSense)
     }
 
     /// Whether an endpoint name is the controller's.
@@ -571,11 +903,24 @@ mod player {
                 buffer = size,
                 "haptics: playing on the controller's channels 3 and 4"
             );
-            let target = TARGET_FRAMES.min(size);
+            let target = latency_frames().min(size);
+            let backlog = target as usize + 2 * FRAME;
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
+            // Every second with `ds_debug_log`.
+            let every = || if super::super::playstation::diag() { Duration::from_secs(1) } else { Duration::from_secs(5) };
             let (mut played, mut starved) = (0u64, 0u64);
+            let mut shaper = Shaper::new(rate as f32);
+            // The Bluetooth sender stands down while this plays.
+            struct Playing;
+            impl Drop for Playing {
+                fn drop(&mut self) {
+                    USB_PLAYING.store(false, Ordering::Release);
+                }
+            }
+            USB_PLAYING.store(true, Ordering::Release);
+            let _playing = Playing;
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
                 if STOPPING.load(Ordering::Acquire) {
@@ -591,10 +936,10 @@ mod player {
                     let Some(ring) = guard.as_mut() else {
                         return Ok(());
                     };
-                    ring.trim(BACKLOG);
+                    ring.trim(backlog);
                     let got = ring.pop_into(&mut frames[..want]);
                     let stats = (ring.frames, ring.dropped, ring.peak);
-                    if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
+                    if super::logging() && logged.elapsed() >= every() {
                         ring.frames = 0;
                         ring.dropped = 0;
                         ring.peak = 0.0;
@@ -605,9 +950,10 @@ mod player {
                 // rather than add latency ahead of the next haptic sound.
                 if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
-                    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    let frames = &mut frames[..got];
+                    let gain = shaper.process(frames);
                     let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    interleave(frames, gain, channels, out);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -621,7 +967,7 @@ mod player {
                 } else if padding == 0 {
                     starved += 1;
                 }
-                if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
+                if super::logging() && logged.elapsed() >= every() {
                     let secs = logged.elapsed().as_secs_f32();
                     tracing::info!(
                         mixer_frames_per_s = stats.0 as f32 / secs,
@@ -661,6 +1007,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_mixer_hook_works_only_while_a_player_plays() {
+        assert!(!mixer_work(true, false, false), "no DualSense: nothing on the mixer's thread");
+        assert!(mixer_work(true, true, false));
+        assert!(mixer_work(true, false, true));
+        assert!(!mixer_work(false, true, true), "stopping");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_dualsense_on_usb_has_the_audio_endpoint() {
+        use player::usb_dualsense;
+        assert!(usb_dualsense(r"\\?\hid#vid_054c&pid_0ce6&mi_03#8&1a2b&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"));
+        assert!(!usb_dualsense(
+            r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#9&2b&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        ));
+        assert!(!usb_dualsense(r"\\?\hid#vid_045e&pid_028e&ig_00#..."), "an Xbox pad");
+        assert!(!usb_dualsense(r"\\?\hid#vid_054c&pid_05c4#..."), "a DualShock 4 has none");
+    }
+
+    #[test]
     fn ring_keeps_order_and_drops_oldest() {
         let mut r = Ring::new(4);
         r.push(&[1.0, 2.0, 3.0], &[-1.0, -2.0, -3.0]);
@@ -682,10 +1048,44 @@ mod tests {
     }
 
     #[test]
+    fn lift_raises_quiet_steady_sound_and_leaves_loud_and_silence() {
+        let run = |amp: f32, in_vehicle: bool| {
+            let mut lift = Lift::new(48_000.0);
+            let mut frames = vec![[amp, -amp]; 48_000];
+            lift.process(&mut frames, in_vehicle, 1.0);
+            frames[47_999][0] / amp.max(1e-12)
+        };
+        // An engine at -36 dB in a vehicle: lifted 7 dB (0.35 of 20); on foot 0.2 of 20, 4 dB.
+        let engine = run(10f32.powf(-36.0 / 20.0), true);
+        assert!((20.0 * engine.log10() - 7.0).abs() < 0.5, "{engine}");
+        let foot = run(10f32.powf(-36.0 / 20.0), false);
+        assert!((20.0 * foot.log10() - 4.0).abs() < 0.5, "{foot}");
+        // A shot near 0 dB and the noise floor stay as they are.
+        assert!((run(0.9, true) - 1.0).abs() < 1e-3);
+        assert!((run(1e-4, true) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn softening_holds_down_loud_hits() {
+        let mut tame = Tame::new(48_000.0);
+        let mut frames = vec![[0.9f32, 0.9]; 4_800];
+        // Off: untouched.
+        tame.process(&mut frames, false);
+        assert_eq!(frames[4_799], [0.9, 0.9]);
+        // On, a steady loud level (after the 30 Hz high-pass lets a step through) comes down.
+        let mut frames: Vec<[f32; 2]> = (0..4_800).map(|i| if i % 200 < 100 { [0.9, 0.9] } else { [-0.9, -0.9] }).collect();
+        tame.process(&mut frames, true);
+        let peak = frames[2_400..].iter().map(|f| f[0].abs()).fold(0.0, f32::max);
+        assert!(peak < 0.75, "{peak}");
+    }
+
+    #[test]
     fn interleaves_on_channels_3_and_4() {
         let mut out = [9.0f32; 8];
         interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 4, &mut out);
-        assert_eq!(out, [0.0, 0.0, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(&out[..6], &[0.0, 0.0, 0.2, -0.4, 0.0, 0.0]);
+        // Past the knee: bent towards 1, never over it, the order kept.
+        assert!(out[6] > 0.9 && out[6] < out[7] && out[7] <= 1.0);
         // Fewer than 4 channels: nothing is played.
         let mut out = [9.0f32; 4];
         interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
@@ -718,5 +1118,14 @@ mod tests {
             parse_haptics_setting(Some(" true ")),
             HapticsSetting::ForceOn
         );
+    }
+
+    #[test]
+    fn haptics_on_by_default_off_when_asked() {
+        assert!(haptics_on(None));
+        assert!(haptics_on(Some("default")));
+        assert!(haptics_on(Some("on")));
+        assert!(!haptics_on(Some("off")));
+        assert!(!haptics_on(Some("0 ")));
     }
 }

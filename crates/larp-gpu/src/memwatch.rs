@@ -19,8 +19,9 @@
 //! - The trim: while the card's use is over `LARP_MEM_TRIM_PCT` of the budget,
 //!   the budget `crate::cardmem` goes by is held at the use (`cardmem::press`),
 //!   so its own logic gives up what can be made again: kept mip textures are
-//!   dropped, empty texture heaps past two go back to the driver, and no new heap
-//!   or card copy is made past it. At most one trim per [`TRIM_EVERY`] seconds,
+//!   dropped, empty texture heaps past two go back to the driver, the empty
+//!   geometry and ray-tracing heaps go too (`crate::heaps::trim_for_watch`,
+//!   `LARP_HEAPS_GIVE_BACK`), and no new heap or card copy is made past it. At most one trim per [`TRIM_EVERY`] seconds,
 //!   released once the use is [`RELEASE_BELOW`] points under the limit.
 //! - The notice: the use still over [`NOTICE_PCT`] after a trim, or the commit
 //!   over [`NOTICE_COMMIT_PCT`] of its limit, at [`NOTICE_LOOKS`] looks in a
@@ -128,12 +129,13 @@ struct Sample {
 /// What the layer did against the card's memory, for the lines: the kept
 /// textures' cap (`None`: none), then since the start the kept textures'
 /// bytes dropped by it and for the budget (`crate::mips`), the times the
-/// texture heaps' spares were cut (`crate::texheap::spare_cuts`) and the
-/// watch's trims.
+/// texture heaps' spares were cut (`crate::texheap::spare_cuts`), the
+/// watch's trims and the empty geometry and ray-tracing heaps released near
+/// the budget (`crate::heaps::given_back`).
 #[derive(Debug, Clone, Copy, Default)]
 struct Acted {
     cap: Option<u64>,
-    totals: [u64; 4],
+    totals: [u64; 5],
 }
 
 /// What acted from `from` to `to`, said in the info line and at a trim.
@@ -141,13 +143,15 @@ fn acted(from: &Acted, to: &Acted) -> String {
     let d = |i: usize| to.totals[i].saturating_sub(from.totals[i]);
     format!(
         "kept textures dropped by their cap ({}) {} MB, for the budget {} MB; empty texture heaps cut to {} {} times; \
-         trims {}",
+         trims {}; geometry heaps released {} ({} MB)",
         to.cap.map_or("none".to_owned(), |c| format!("{} MB", c >> 20)),
         d(0) >> 20,
         d(1) >> 20,
         crate::cardmem::SPARES_TIGHT,
         d(2),
         d(3),
+        d(4),
+        crate::heaps::heap_bytes(d(4)) >> 20,
     )
 }
 
@@ -393,7 +397,23 @@ const L_NOTICES: usize = 11;
 static LAST: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// The memory in one line, from the last look: at exit and in crash reports.
+/// The card's use, its budget and the private bytes at the last look; `None` before one.
+pub(crate) fn last() -> Option<[u64; 3]> {
+    (LAST[L_MINUTES].load(Relaxed) > 0).then(|| [L_USED, L_BUDGET, L_PRIVATE].map(|i| LAST[i].load(Relaxed)))
+}
+
+/// The private bytes, the commit and its limit at the last look; `None`
+/// before one (the pipelines' release under memory pressure).
+pub(crate) fn commit_figures() -> Option<[u64; 3]> {
+    (LAST[L_MINUTES].load(Relaxed) > 0).then(|| [L_PRIVATE, L_COMMIT, L_LIMIT].map(|i| LAST[i].load(Relaxed)))
+}
+
+/// The summary with the pipelines' releases after it.
 fn summary() -> String {
+    format!("{}; {}", summary_memory(), crate::pipeline::release_note())
+}
+
+fn summary_memory() -> String {
     let l: [u64; 12] = std::array::from_fn(|i| LAST[i].load(Relaxed));
     if l[L_MINUTES] == 0 {
         return "memory watch: no look yet".to_owned();
@@ -418,7 +438,13 @@ fn summary() -> String {
         l[L_NOTICES],
         {
             let (cap, [by_cap, for_budget]) = crate::mips::cap_and_dropped();
-            acted(&Acted::default(), &Acted { cap, totals: [by_cap, for_budget, crate::texheap::spare_cuts(), l[L_TRIMS]] })
+            acted(
+                &Acted::default(),
+                &Acted {
+                    cap,
+                    totals: [by_cap, for_budget, crate::texheap::spare_cuts(), l[L_TRIMS], crate::heaps::given_back()],
+                },
+            )
         },
     )
 }
@@ -459,6 +485,11 @@ fn run(mut w: Watch) {
         w.push(s);
         let recent = w.since(s.at.saturating_sub(WINDOW));
         let [card, private] = Watch::slopes(&recent);
+        // The budget Windows gives moves with other programs' use of the card: said when it moves 5% or more.
+        let was = LAST[L_BUDGET].load(Relaxed);
+        if was > 0 && s.card[0] > 0 && s.card[0].abs_diff(was) >= was / 20 {
+            tracing::info!("memory watch: the card's budget changed: {} -> {} MB", was >> 20, s.card[0] >> 20);
+        }
         for (i, v) in [
             (L_BUDGET, s.card[0]),
             (L_USED, s.card[1]),
@@ -486,16 +517,20 @@ fn run(mut w: Watch) {
             Press::Hold(used) => {
                 LAST[L_TRIMS].fetch_add(1, Relaxed);
                 crate::cardmem::press(used);
+                let geometry = crate::heaps::trim_for_watch();
                 tracing::info!(
                     "memory watch: trim: the card's use {} of a budget of {} MB ({}%) is at or over LARP_MEM_TRIM_PCT {}%: \
                      the layer's budget is held at {} MB until the use is under {}% (kept mip textures dropped, empty \
-                     texture heaps past two given back, no new heap or card copy past it); in the last minute: {}",
+                     texture heaps past two given back, empty geometry heaps given back, no new heap or card copy past \
+                     it); geometry heaps released now {} ({} MB); in the last minute: {}",
                     mb(used),
                     mb(s.card[0]),
                     pct(used, s.card[0]),
                     w.trim_pct,
                     mb(used),
                     w.trim_pct.saturating_sub(RELEASE_BELOW),
+                    geometry,
+                    mb(crate::heaps::heap_bytes(geometry)),
                     acted(&before, &s.acted)
                 );
             }
@@ -560,7 +595,13 @@ fn read(at: u64, kept: &mut u64) -> Sample {
     let (cap, [by_cap, for_budget]) = crate::mips::cap_and_dropped();
     s.acted = Acted {
         cap,
-        totals: [by_cap, for_budget, crate::texheap::spare_cuts(), LAST[L_TRIMS].load(Relaxed)],
+        totals: [
+            by_cap,
+            for_budget,
+            crate::texheap::spare_cuts(),
+            LAST[L_TRIMS].load(Relaxed),
+            crate::heaps::given_back(),
+        ],
     };
     s.spares = crate::texheap::blocks().map_or(0, |b| b[3]);
     let a = crate::hostmem::now();
@@ -777,7 +818,7 @@ mod tests {
         let mut last = None;
         for m in 1..=10 {
             let mut s = sample(m * 60, 9000, 16000);
-            s.acted = Acted { cap: Some(640 * MB), totals: [m * 30 * MB, m * MB, m / 5, 0] };
+            s.acted = Acted { cap: Some(640 * MB), totals: [m * 30 * MB, m * MB, m / 5, 0, m / 2] };
             s.spares = 2;
             w.push(s);
             last = w.line(&s).or(last);
@@ -786,7 +827,7 @@ mod tests {
         assert!(
             line.contains(
                 "acted: kept textures dropped by their cap (640 MB) 270 MB, for the budget 9 MB; empty texture heaps \
-                 cut to 2 2 times; trims 0; empty texture heaps kept 2"
+                 cut to 2 2 times; trims 0; geometry heaps released 5 (640 MB); empty texture heaps kept 2"
             ),
             "{line}"
         );

@@ -22,7 +22,13 @@
 //! - DirectStorage's workers: half the logical processors, 2 to 8 (one per
 //!   processor before: 16 on an 8-core, 16-thread PC);
 //! - pipeline workers: three quarters of the logical processors, 2 to 24,
-//!   as before (one-off work at the menu, below normal priority).
+//!   as before (below normal priority); while the title is held at its menu
+//!   for its pipelines, one per logical processor, 2 to 32 (`MenuPipelines`,
+//!   uwutaube's PR #261: on an 8-core, 16-thread PC, 500 compute pipelines
+//!   the driver had never seen were made in 141-150 s by 8 threads, 114 s by
+//!   12, 93-101 s by 16 and 96 s by 24 or 32: the second thread of a core
+//!   pays, more than one a processor does not). Once the hold is over the
+//!   three quarters make them again, so play keeps its headroom.
 //!
 //! `LARP_THREADS_AUTO=0` gives each pool its size from before (by
 //! [`usable`]); a pool's own switch (`LARP_SUBRENDER_WORKERS`) wins either
@@ -155,6 +161,9 @@ pub fn this_pc() -> &'static Topology {
 pub enum Pool {
     /// `larp-pipelines-N`: host pipelines made.
     Pipelines,
+    /// `larp-pipelines-N` making at once while the title is held at its
+    /// menu for its pipelines (`pipeline::make::holding_input`).
+    MenuPipelines,
     /// `larp-wide-N`: a submission's refreshes spread out.
     Wide,
     /// `dstorage N`: streamed data read and unpacked.
@@ -164,11 +173,12 @@ pub enum Pool {
 }
 
 impl Pool {
-    pub const ALL: [Pool; 4] = [Pool::Pipelines, Pool::Wide, Pool::Storage, Pool::Recording];
+    pub const ALL: [Pool; 5] = [Pool::Pipelines, Pool::MenuPipelines, Pool::Wide, Pool::Storage, Pool::Recording];
 
     fn name(self) -> &'static str {
         match self {
             Pool::Pipelines => "pipelines",
+            Pool::MenuPipelines => "pipelines at the menu",
             Pool::Wide => "wide",
             Pool::Storage => "storage",
             Pool::Recording => "recording",
@@ -202,6 +212,8 @@ impl Budget {
         let logical = self.pc.logical.max(1);
         match pool {
             Pool::Pipelines => (logical * 3 / 4).clamp(2, 24),
+            // One per logical processor (the module's text).
+            Pool::MenuPipelines => logical.clamp(2, 32),
             Pool::Wide => (self.spare + 1).clamp(2, 6),
             Pool::Storage => (logical / 2).clamp(2, 8),
             Pool::Recording => match logical {
@@ -216,7 +228,8 @@ impl Budget {
 /// The pool's size before the rule, from `usable` processors.
 fn before(pool: Pool, usable: usize) -> usize {
     match pool {
-        Pool::Pipelines => (usable * 3 / 4).clamp(2, 24),
+        // (No more at the menu than in play before the rule.)
+        Pool::Pipelines | Pool::MenuPipelines => (usable * 3 / 4).clamp(2, 24),
         Pool::Wide => (usable / 4).clamp(2, 6),
         Pool::Storage => usable.max(1),
         Pool::Recording => 8,
@@ -469,22 +482,25 @@ mod tests {
         assert_eq!(in_mask(None, 0), 1);
     }
 
-    fn sizes(pc: Topology) -> [usize; 4] {
+    fn sizes(pc: Topology) -> [usize; 5] {
         let b = Budget::of(&pc);
         Pool::ALL.map(|p| b.threads(p))
     }
 
-    /// What the rule picks on testers' PCs: pipelines, wide, storage, recording.
+    /// What the rule picks on testers' PCs: pipelines, pipelines at the
+    /// menu, wide, storage, recording.
     #[test]
     fn the_rule_on_testers_pcs() {
         let cases = [
-            (Topology::of(4, 0, true), [6, 2, 4, 5]),
-            (Topology::of(6, 0, false), [4, 3, 3, 5]),
-            (Topology::of(6, 0, true), [9, 3, 6, 6]),
-            (Topology::of(8, 0, true), [12, 4, 8, 8]),
-            (Topology::of(16, 0, true), [24, 6, 8, 8]),
-            (Topology::of(6, 8, true), [15, 3, 8, 8]),
-            (Topology::of(3, 0, true), [4, 2, 3, 5]),
+            (Topology::of(4, 0, true), [6, 8, 2, 4, 5]),
+            (Topology::of(6, 0, false), [4, 6, 3, 3, 5]),
+            (Topology::of(6, 0, true), [9, 12, 3, 6, 6]),
+            (Topology::of(8, 0, true), [12, 16, 4, 8, 8]),
+            (Topology::of(16, 0, true), [24, 32, 6, 8, 8]),
+            (Topology::of(6, 8, true), [15, 20, 3, 8, 8]),
+            (Topology::of(3, 0, true), [4, 6, 2, 3, 5]),
+            (Topology::of(1, 0, false), [2, 2, 2, 2, 5]),
+            (Topology::of(32, 0, true), [24, 32, 6, 8, 8]),
         ];
         for (pc, want) in cases {
             assert_eq!(sizes(pc), want, "{}", pc.describe());
@@ -492,7 +508,8 @@ mod tests {
     }
 
     /// The PC the sizes were tuned on (8 cores, 16 threads) keeps them, but
-    /// for storage (16 there before).
+    /// for storage (16 there before) and the pipeline makers at the menu (12
+    /// before, as in play: one a core; 16 now, one a thread).
     #[test]
     fn the_tuned_pc_keeps_its_sizes() {
         let pc = Topology::of(8, 0, true);
@@ -500,6 +517,18 @@ mod tests {
             assert_eq!(Budget::of(&pc).threads(pool), before(pool, 16), "{pool:?}");
         }
         assert_eq!(Budget::of(&pc).threads(Pool::Storage), 8);
+        assert_eq!(before(Pool::MenuPipelines, 16), 12);
+        assert_eq!(Budget::of(&pc).threads(Pool::MenuPipelines), 16);
+    }
+
+    /// The menu's makers are never fewer than play's.
+    #[test]
+    fn the_menu_has_at_least_plays_makers() {
+        for logical in 1..80 {
+            let b = Budget::of(&Topology { fast_cores: logical, slow_cores: 0, logical, smt: false });
+            assert!(b.threads(Pool::MenuPipelines) >= b.threads(Pool::Pipelines), "{logical}");
+            assert!(before(Pool::MenuPipelines, logical) >= before(Pool::Pipelines, logical));
+        }
     }
 
     #[test]

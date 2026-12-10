@@ -4,7 +4,9 @@
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
 //! once. Off unless asked for: `1` skips the movies that do not loop (logos,
 //! intros), `all` those that loop too (menu backgrounds, which then stay
-//! dark). `LARP_SKIP_INTRO=1` skips only the intro, straight to the menu:
+//! dark); both only movies opened before the game world
+//! (`larp_gpu::capture::in_world`), so videos in the world (TV screens,
+//! green when skipped) play. `LARP_SKIP_INTRO=1` skips only the intro, straight to the menu:
 //! the title opens its movies from memory, so no name reaches the DLL, and
 //! the intro is the first movie, skipped only when its size and length are
 //! the intro's ([`INTRO`]); no later movie is skipped.
@@ -134,6 +136,18 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
         if mode == Mode::Off && std::env::var("LARP_SKIP_INTRO").is_ok_and(|v| v.trim() == "1") {
             mode = Mode::Intro;
         }
+        // Owner 2026-12-08: skipping movies gave players green in-world TV screens, so it is a
+        // developer's switch only; a player's launcher or Further switches cannot turn it on.
+        if mode != Mode::Off
+            && larp_core::sense::refuse(
+                "LARP_SKIP_BINK / LARP_SKIP_INTRO",
+                format!("{mode:?}"),
+                "in-world TV screens: green with movies skipped",
+                "movies play (LARP_DEV=1 lets a developer skip them)",
+            )
+        {
+            mode = Mode::Off;
+        }
         if mode != Mode::Off {
             tracing::info!(?mode, "Bink movies are skipped");
         }
@@ -176,6 +190,14 @@ fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether `LARP_SKIP_BINK` (`1` or `all`) skips a movie first seen now:
+/// only before the game world, where the title's own movies are logos, the
+/// intro and menu backgrounds; a movie in the world is a TV screen's or the
+/// like, and its texture stays empty (green) unless it is decoded.
+fn skip_wanted(mode: u8, looping: bool, in_world: bool) -> bool {
+    !in_world && (!looping || mode == Mode::All as u8)
+}
+
 /// Whether `movie` is skipped, deciding it the first time; a skipped movie
 /// is (kept) on its last frame.
 fn skipped(movie: *mut Movie) -> bool {
@@ -194,7 +216,12 @@ fn skipped(movie: *mut Movie) -> bool {
             let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
             first && (m.width, m.height, m.frames) == INTRO
         } else {
-            !looping || mode == Mode::All as u8
+            let in_world = larp_gpu::capture::in_world();
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if in_world && !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!("Bink movie in the world: played");
+            }
+            skip_wanted(mode, looping, in_world)
         };
         let skip = m.frames > 0 && wanted;
         tracing::info!(
@@ -289,6 +316,22 @@ mod tests {
         assert_eq!(mode("all"), Mode::All);
         assert_eq!(mode(" ALL "), Mode::All);
         assert_eq!(mode("yes"), Mode::Off);
+    }
+
+    #[test]
+    fn movies_in_the_world_are_never_skipped() {
+        let (once, all) = (Mode::NotLooping as u8, Mode::All as u8);
+        // Before the world: `1` skips those that play once, `all` every one.
+        assert!(skip_wanted(once, false, false));
+        assert!(!skip_wanted(once, true, false));
+        assert!(skip_wanted(all, false, false));
+        assert!(skip_wanted(all, true, false));
+        // In the world: none, looping or not.
+        for mode in [once, all] {
+            for looping in [false, true] {
+                assert!(!skip_wanted(mode, looping, true));
+            }
+        }
     }
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);

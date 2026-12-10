@@ -311,9 +311,7 @@ pub(crate) fn set_shading_rate(list: &HostList, base_rate: u32, combiners: Optio
     if !caps.tier2() {
         return;
     }
-    let Ok(list5) = list.list.cast::<ID3D12GraphicsCommandList5>() else {
-        return;
-    };
+    let list5 = &list.list7;
     let rate = decode_shading_rate(base_rate, caps.additional_rates);
     let decoded = decode_combiners(combiners, caps);
     #[cfg(feature = "diagnostics")]
@@ -345,9 +343,7 @@ pub(crate) fn rebind_shading_rate_image(list: &HostList, dst: &ID3D12Resource) {
     if !caps(host).tier2() {
         return;
     }
-    let Ok(list5) = list.list.cast::<ID3D12GraphicsCommandList5>() else {
-        return;
-    };
+    let list5 = &list.list7;
     list.keep(dst);
     // SAFETY: `dst` is a validated `R8_UINT` host shading-rate image kept alive until list finishes.
     unsafe { list5.RSSetShadingRateImage(Some(dst)) };
@@ -375,9 +371,7 @@ pub(crate) fn set_shading_rate_image(
     if !caps.tier2() {
         return (false, None);
     }
-    let Ok(list5) = list.list.cast::<ID3D12GraphicsCommandList5>() else {
-        return (false, None);
-    };
+    let list5 = &list.list7;
     let Some(tex) = image else {
         #[cfg(feature = "diagnostics")]
         crate::capture::op(std::ptr::from_ref(list) as usize, || {
@@ -443,7 +437,7 @@ pub(crate) fn set_shading_rate_image(
     match downsample_rate_image(
         host,
         list,
-        &list5,
+        list5,
         tex,
         img_w,
         img_h,

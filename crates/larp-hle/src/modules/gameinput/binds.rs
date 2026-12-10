@@ -10,7 +10,8 @@
 //! CapsLock, Up/Down/Left/Right, Insert, Delete, Home, End, PgUp, PgDn,
 //! `; = , - . / ` [ \ ] '` or their names Semicolon .. Quote), a mouse button
 //! (Mouse1-Mouse5), a wheel notch (WheelUp, WheelDown) or a combination with Shift,
-//! Ctrl or Alt (`Shift+WheelUp`); nothing leaves the action unbound. How: `held` (the
+//! Ctrl or Alt (`Shift+WheelUp`); nothing leaves the action unbound (F1, F2, F7, F9 and F10
+//! are larp's first: bound, they press nothing; Alt+Enter and Alt+Tab are Windows'). How: `held` (the
 //! pad input while the key is, the default), `tap` (a short press for each press of
 //! the key; where the same key also has a `long` action, on a release before
 //! `long_press_ms`), `long` (once held `long_press_ms`, 600, while it is) or `toggle`
@@ -24,6 +25,9 @@
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+/// F10's Controls page: rebinding while the game runs (#213).
+pub(crate) mod rebind;
 
 use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y};
 
@@ -159,12 +163,17 @@ const fn rs(d: Dir) -> Out {
 }
 use Dir::{Down as Dn, Left as Lf, Right as Rt, Up};
 
-// The pad side follows the game's Classic control scheme (Settings > Controls), as
-// larp-frontier's classic.ini: run A, jump X, crouch L3, melee B. Where a comment names
-// "the game's actions", the pad input is that action's in ShirkNeko1/larp's
-// `keymap_default.tsv` (made from the title's own control data, build 1.0.2.1; its
-// Default scheme, whose D-pad, shoulders, triggers and vehicle buttons this layout
-// shares). "Assumed": no source yet. `pad_*` and `dpad_*` ([`RAW`]) bind any pad input
+// The pad side follows the game's default control scheme (Settings > Controls > Control
+// scheme as the game starts; 1.3, the owner's choice: most players never change it): run L3,
+// jump A, crouch B (rest: B held), melee and reload X. Sources: ShirkNeko1/larp's
+// `keymap_default.tsv` (made from the title's own control data, build 1.0.2.1, its Default
+// scheme) and its controls page (Sprint L3, Jump A, Crouch B, Melee X), and a player's report
+// on 1.2.4.2 (on the default scheme Shift, then A, jumped; Ctrl, L3, ran; V, B, crouched; R and
+// Mouse1 held, B, rested; Space, X, did melee). Where a comment names "the game's actions",
+// the pad input is that action's in `keymap_default.tsv`. Up to 1.2.4.2 the tables followed
+// the Classic scheme (larp-frontier's classic.ini: run A, jump X, crouch L3, melee B); the
+// buttons that differ are [`CLASSIC`], kept for `control_scheme = classic`. The D-pad,
+// shoulders, triggers, Y and the vehicles' buttons are the same on both. "Assumed": no source yet. `pad_*` and `dpad_*` ([`RAW`]) bind any pad input
 // directly, in every section. [general]'s pad_a (Enter) and pad_b (Backspace) confirm and go
 // back on the phone and keypads, which are no situation of their own (#231).
 const GENERAL: &[Action] = &[
@@ -215,13 +224,13 @@ const FOOT: &[Action] = &[
     a(&["move_back", "move_down"], ls(Dn)),
     a(&["move_left"], ls(Lf)),
     a(&["move_right"], ls(Rt)),
-    a(&["run", "sprint"], P(A)),
-    a(&["jump"], P(X)),
-    a(&["crouch"], P(LEFT_STICK)),
-    a(&["rest"], P(LEFT_STICK)), // assumed: L3 held
+    a(&["run", "sprint"], P(LEFT_STICK)), // INPUT_SPRINT; seen in play (1.2.4.2's crouch key ran)
+    a(&["jump"], P(A)),                    // INPUT_JUMP; seen in play
+    a(&["crouch"], P(B)),                  // INPUT_DUCK; seen in play (tapped)
+    a(&["rest"], P(B)),                    // INPUT_DYNAMIC_REST_SCENARIO; seen in play (held)
     a(&["interact", "enter_exit", "enter_vehicle"], P(Y)),
-    a(&["melee"], P(B)),
-    a(&["reload"], P(B)),
+    a(&["melee"], P(X)),  // INPUT_MELEE_ATTACK; seen in play
+    a(&["reload"], P(X)), // INPUT_RELOAD; from the control data, not yet seen in play
     a(&["aim", "aim_key"], LT),
     a(&["shoot", "shoot_key"], RT),
     a(&["cover"], P(RIGHT_SHOULDER)),
@@ -250,15 +259,16 @@ const VEHICLE: &[Action] = &[
     a(&["enter_exit"], P(Y)),
     // GTA VI's vehicle layout: fire RB (larp-frontier's and Darner's vehicle keys).
     a(&["shoot"], P(RIGHT_SHOULDER)),
-    a(&["melee"], P(B)),
     a(&["look_behind"], P(RIGHT_STICK)),
     // B tapped: the game's VEH_HEADLIGHT_NEXT, held VEH_DUCK. Night6767's native-truekeys
     // found in play that VEH_HEADLIGHT (D-pad Right) does not switch the headlights.
     a(&["headlights"], P(B)),
     a(&["duck"], P(B)),
     // X: the petrol pump's refuel / repair (#230: its prompt named [foot]'s X key, Space,
-    // and no [vehicle] key pressed X).
+    // and no [vehicle] key pressed X). Before melee (X too on the default scheme), so an X
+    // prompt at the pump shows refuel's key.
     a(&["refuel"], P(X)),
+    a(&["melee"], P(X)), // INPUT_VEHICLE_MELEE (Classic: B)
 ];
 const PHONE: &[Action] = &[
     a(&["close"], P(B)),
@@ -319,11 +329,11 @@ const BICYCLE: &[Action] = &[
     a(&["lean_forward"], ls(Up)),
     a(&["lean_back"], ls(Dn)),
     a(&["sprint"], P(A)),
-    a(&["bunnyhop"], P(X)), // assumed (the game's Default scheme: B)
+    a(&["bunnyhop"], P(B)), // INPUT_VEH_PUSHBIKE_JUMP (Classic: X, assumed)
     a(&["bell"], P(LEFT_STICK)),
     a(&["dismount"], P(Y)),
     a(&["shoot"], P(RIGHT_SHOULDER)),
-    a(&["melee"], P(B)),
+    a(&["melee"], P(X)), // INPUT_VEHICLE_MELEE (Classic: B)
     a(&["look_behind"], P(RIGHT_STICK)),
 ];
 const SWIM: &[Action] = &[
@@ -331,12 +341,14 @@ const SWIM: &[Action] = &[
     a(&["move_back"], ls(Dn)),
     a(&["move_left"], ls(Lf)),
     a(&["move_right"], ls(Rt)),
-    a(&["swim_faster"], P(A)),
-    a(&["surface"], P(X)),
-    a(&["dive"], P(LEFT_STICK)),
+    // Assumed, as on foot: faster INPUT_SPRINT, surface the jump button, dive the crouch button
+    // ([swim] is not told apart from [foot] yet).
+    a(&["swim_faster"], P(LEFT_STICK)),
+    a(&["surface"], P(A)),
+    a(&["dive"], P(B)),
     a(&["aim"], LT),
     a(&["shoot"], RT),
-    a(&["melee"], P(B)),
+    a(&["melee"], P(X)),
     a(&["look_behind"], P(RIGHT_STICK)),
 ];
 const PARACHUTE: &[Action] = &[
@@ -399,6 +411,49 @@ const MENU_KEYS: &[Action] = &[
     a(&["view"], P(VIEW)),
     a(&["menu"], P(MENU)),
 ];
+
+/// The game's control scheme the stand-in pad is laid out for (`control_scheme` in controls.ini,
+/// `LARP_CONTROL_SCHEME`): larp can neither read nor set the game's own setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scheme {
+    /// The game's default scheme (the tables above), 1.3's default.
+    Default,
+    /// The game's Classic scheme, as up to 1.2.4.2 ([`CLASSIC`]).
+    Classic,
+}
+
+/// `control_scheme`: `default` (also `standard`, the default) or `classic`.
+pub(super) fn scheme(value: Option<&str>) -> Scheme {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "default" | "standard") => Scheme::Default,
+        Some("classic") => Scheme::Classic,
+        Some(other) => {
+            tracing::warn!("controls.ini: control_scheme = {other}: not default or classic; default");
+            Scheme::Default
+        }
+    }
+}
+
+/// The pad buttons that differ on the game's Classic scheme (the tables up to 1.2.4.2), for
+/// `control_scheme = classic`.
+const CLASSIC: &[(Ctx, &str, Out)] = {
+    use Ctx::*;
+    &[
+        (Foot, "run", P(A)),
+        (Foot, "jump", P(X)),
+        (Foot, "crouch", P(LEFT_STICK)),
+        (Foot, "rest", P(LEFT_STICK)), // assumed: L3 held
+        (Foot, "melee", P(B)),
+        (Foot, "reload", P(B)),
+        (Vehicle, "melee", P(B)),
+        (Bicycle, "bunnyhop", P(X)), // assumed
+        (Bicycle, "melee", P(B)),
+        (Swim, "swim_faster", P(A)),
+        (Swim, "surface", P(X)),
+        (Swim, "dive", P(LEFT_STICK)),
+        (Swim, "melee", P(B)),
+    ]
+};
 
 /// What a binding is to the native keyboard and mouse (`crate::native_input`, Night6767's
 /// native-truekeys, `LARP_NATIVE_INPUT=1`), in its bindings file's words: a pad line (the keys
@@ -499,9 +554,17 @@ fn native_key(k: Key) -> Option<String> {
     })
 }
 
+/// A key's name for the log (`Q`, `Shift+WheelUp`, `0xBE`).
+fn key_name(k: Key) -> String {
+    let plain = |vk: u8| native_key(Key { vk, with: 0 }).unwrap_or_default();
+    if k.with == 0 { plain(k.vk) } else { format!("{}+{}", plain(k.with), plain(k.vk)) }
+}
+
 /// Any pad input by its name, bindable in every section (#231); in a section that has no
-/// action of the name it joins the list only when the file binds it.
+/// action of the name it joins the list only when the file binds it. `none`: keys that press nothing in
+/// the section (they leave [general]'s there: Q fires no gun on a bicycle, 1.3 RC5).
 const RAW: &[Action] = &[
+    a(&["none"], Nothing),
     a(&["pad_a"], P(A)),
     a(&["pad_b"], P(B)),
     a(&["pad_x"], P(X)),
@@ -568,6 +631,8 @@ pub(super) struct Binds {
     mouse: HashMap<Ctx, MouseMode>,
     /// [mouse]'s `stick_speed`: the mouse as the right stick, times this.
     pub(super) stick_speed: f32,
+    /// The weapon wheel's keys [tab_menu]'s keep_open took (#280: the file's keep_open lacked them).
+    kept_open: Vec<Key>,
 }
 
 /// `controls.ini`'s `key = value` lines, of every section (keys lowercased; `;` and `#`
@@ -713,7 +778,9 @@ fn parse_value(text: &str) -> (Vec<Key>, Option<Mode>, Vec<String>) {
     (found, mode, bad)
 }
 
-/// `controls.ini` settings outside [mouse] that its readers take (`mouse.rs`, `vehicle.rs`).
+/// `controls.ini` settings outside [mouse] that its readers take (`mouse.rs`, `vehicle.rs`), and
+/// `melee_on_mouse1`, no longer read (1.3 RC4: melee is X everywhere), so an old file's line is not
+/// called unknown.
 const SETTINGS: &[&str] = &[
     "preset",
     "sensitivity",
@@ -725,24 +792,11 @@ const SETTINGS: &[&str] = &[
     "vehicle_auto_center",
     "keyboard_driving",
     "melee_on_mouse1",
+    "control_scheme",
     "aim_sensitivity",
     "vehicle_sensitivity",
     "aircraft_sensitivity",
 ];
-
-/// `melee_on_mouse1` (`LARP_MELEE_ON_MOUSE1`): `separate` (true), the default since 1.2.4 (the
-/// owner's choice: a left click on foot shoots, melee is V), or `with_shoot` (the keymap as
-/// written: a left click is melee and shoot together).
-pub(super) fn melee_separate(value: Option<&str>) -> bool {
-    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("with_shoot") => false,
-        None | Some("" | "separate") => true,
-        Some(other) => {
-            tracing::warn!("controls.ini: melee_on_mouse1 = {other}: not with_shoot or separate; separate");
-            true
-        }
-    }
-}
 
 impl Binds {
     /// The keymap's bindings, with `controls.ini`'s text `custom` over them (`""`:
@@ -751,6 +805,10 @@ impl Binds {
         let (binds, problems) = Self::parse(custom);
         for p in problems {
             tracing::warn!("controls.ini: {p}");
+        }
+        if !binds.kept_open.is_empty() {
+            let names: Vec<String> = binds.kept_open.iter().map(|&k| key_name(k)).collect();
+            tracing::info!("controls: weapon wheel keys kept open in tab_menu ({})", names.join(", "));
         }
         binds
     }
@@ -783,6 +841,7 @@ impl Binds {
             }
         }
         let mut list = Vec::new();
+        let mut kept_open = Vec::new();
         for (ctx, _) in SECTIONS {
             let mut table = Vec::new();
             // Keys the file binds in this section, which leave the defaults they had there.
@@ -804,7 +863,9 @@ impl Binds {
                     default_mode = default_mode.or(m);
                 }
                 let values = value(&user, ctx, action.names);
-                if values.is_empty() && i >= own {
+                // A pad input the section has no action for (`pad_*`, `dpad_*`): only where a file binds it,
+                // the keymap's own lines too ([general]'s D-pad arrows, 1.3).
+                if values.is_empty() && i >= own && default_keys.is_empty() {
                     continue;
                 }
                 if values.is_empty() {
@@ -832,9 +893,28 @@ impl Binds {
                 }
                 table.push((Bind { ctx, name: action.names[0], keys, mode: mode.or(default_mode).unwrap_or(Mode::Held), out: action.out }, true));
             }
+            // #280: the weapon wheel's keys ([general]'s weapon_menu) also hold it open ([tab_menu]'s
+            // keep_open): an older file has no keep_open line, a remapped wheel key (Q) is not Tab. As if
+            // the file bound them there: they leave the section's defaults.
+            let mut wheel_keys = Vec::new();
+            if ctx == Ctx::TabMenu {
+                // keep_open's keys as they end up: a default's less the keys the file gave elsewhere.
+                let mut keep: Vec<Key> = Vec::new();
+                for (b, from_file) in table.iter().filter(|(b, _)| b.name == "keep_open") {
+                    keep.extend(b.keys.iter().filter(|k| *from_file || !taken.contains(k)));
+                }
+                for b in list.iter().filter(|b: &&Bind| b.ctx == Ctx::General && b.name == "weapon_menu") {
+                    wheel_keys.extend(b.keys.iter().copied().filter(|k| !keep.contains(k)));
+                }
+                taken.extend(wheel_keys.iter().copied());
+            }
             for (mut bind, from_file) in table {
                 if !from_file {
                     bind.keys.retain(|k| !taken.contains(k));
+                }
+                if bind.name == "keep_open" && !wheel_keys.is_empty() {
+                    bind.keys.extend(wheel_keys.iter().copied());
+                    kept_open = wheel_keys.clone();
                 }
                 list.push(bind);
             }
@@ -861,17 +941,16 @@ impl Binds {
             };
             mouse.insert(ctx, mode);
         }
-        (Binds { list, long: Duration::from_millis(long), mouse, stick_speed }, problems)
+        (Binds { list, long: Duration::from_millis(long), mouse, stick_speed, kept_open }, problems)
     }
 
-    /// `melee_on_mouse1 = separate`: [foot]'s melee lets Mouse1 go (left to shoot), on its
-    /// other keys (the keymap's V), or on F if it had no other.
-    pub(super) fn separate_melee(&mut self) {
-        let mouse1 = Key { vk: 0x01, with: 0 };
-        for b in self.list.iter_mut().filter(|b| b.ctx == Ctx::Foot && b.name == "melee") {
-            b.keys.retain(|k| *k != mouse1);
-            if b.keys.is_empty() {
-                b.keys.push(Key { vk: b'F', with: 0 });
+    /// The pad buttons of the game's `scheme`: the tables' (the default scheme's) or [`CLASSIC`]'s.
+    pub(super) fn use_scheme(&mut self, scheme: Scheme) {
+        if scheme == Scheme::Classic {
+            for b in &mut self.list {
+                if let Some(&(_, _, out)) = CLASSIC.iter().find(|(c, n, _)| *c == b.ctx && *n == b.name) {
+                    b.out = out;
+                }
             }
         }
     }
@@ -984,17 +1063,42 @@ struct Each {
     on: bool,
 }
 
-/// Each binding's state between polls, whether [minigame] is on, the situations said.
+/// Keys Windows uses with Alt (Enter: borderless, Tab: switch windows): with Alt held they press no plain
+/// binding (`Alt+Enter` bound in the file still does).
+const SYSTEM_WITH_ALT: [u8; 2] = [0x0D, 0x09];
+
+/// A key held down and the bindings it pressed when it went down (indices in [`Binds::list`], all of
+/// one section, `ctx`: the section that had the key then; `None`: no binding yet).
+#[derive(Debug, Clone)]
+struct Hold {
+    key: Key,
+    ctx: Option<Ctx>,
+    binds: Vec<usize>,
+}
+
+/// Each binding's state between polls, whether [minigame] is on, the situations said, the keys held.
 #[derive(Debug, Default, Clone)]
 pub(super) struct State {
     each: Vec<Each>,
     minigame: bool,
     said: Vec<Ctx>,
+    /// Sticky holds (#280): a held key keeps the bindings it pressed (see [`State::step`]).
+    holds: Vec<Hold>,
+    /// The last poll was in [menu].
+    in_menu: bool,
+}
+
+/// A stick pushed by keys stays within the circle a real stick moves in: a diagonal (W+D, I+L) is as
+/// long as a straight push, not 1.41. The idea after DelusionalWizard/Delusion (GPL-3.0-or-later),
+/// written anew here.
+pub(super) fn within_circle([x, y]: [f32; 2]) -> [f32; 2] {
+    let len = x.hypot(y);
+    if len > 1.0 { [x / len, y / len] } else { [x, y] }
 }
 
 impl State {
     pub(super) const fn new() -> State {
-        State { each: Vec::new(), minigame: false, said: Vec::new() }
+        State { each: Vec::new(), minigame: false, said: Vec::new(), holds: Vec::new(), in_menu: false }
     }
 
     /// The situation to bind in: [minigame] while its toggle is on (menus stay menus).
@@ -1004,6 +1108,15 @@ impl State {
 
     /// A poll in situation `ctx`: `held(vk)` whether a key or mouse button is down,
     /// `notch(vk)` whether a wheel notch of `vk` came since the last poll.
+    ///
+    /// Sticky holds (#280): a key keeps the bindings it pressed when it went down until it is let go,
+    /// while their section is still in play: the weapon wheel's key (a [general] key) stays the wheel's
+    /// once [tab_menu] opens, even where [tab_menu] binds that key to something else. A situation change
+    /// gives a held key to the new situation only where its section is no longer in play (W held while
+    /// getting out of a car walks, it does not go on pressing the throttle, RT, which shoots on foot), and
+    /// on a menu opening or closing (a right click that backs out of the map does not go on pressing
+    /// [menu]'s B in the world). New presses always take the situation's bindings. A key let go (all of
+    /// them on a focus loss: `held` is then false) ends its hold.
     pub(super) fn step(&mut self, binds: &Binds, ctx: Ctx, held: impl Fn(u8) -> bool, notch: impl Fn(u8) -> bool, now: Instant) -> Pressed {
         let layers = ctx.layers();
         if !self.said.contains(&ctx) {
@@ -1023,22 +1136,80 @@ impl State {
                 }
             }
         }
-        let live = |b: &Bind, k: &Key| rank(b.ctx).is_some_and(|r| owner.get(k) == Some(&r));
-        // A plain key whose combination with a held modifier is bound is the combination's.
-        let combined: Vec<u8> = owner.keys().filter(|k| k.with != 0 && held(k.with)).map(|k| k.vk).collect();
-        let key_down = |k: &Key| held(k.vk) && if k.with == 0 { !combined.contains(&k.vk) } else { held(k.with) };
+        // The situation's own binding of a key (who a new press goes to).
+        let fresh = |b: &Bind, k: &Key| rank(b.ctx).is_some_and(|r| owner.get(k) == Some(&r));
+        // A key (with its modifier) is down.
+        let raw = |k: &Key| held(k.vk) && (k.with == 0 || held(k.with));
+        // Holds lose their bindings across a menu opening or closing, and where their section left play (the
+        // key stays held and takes the situation's bindings below). A key let go ends its hold after this poll
+        // (a tap at the release still goes to the binding pressed).
+        let in_menu = ctx == Ctx::Menu;
+        let menu_edge = self.in_menu != in_menu;
+        self.in_menu = in_menu;
+        for h in &mut self.holds {
+            if menu_edge || h.ctx.is_some_and(|c| rank(c).is_none()) {
+                h.ctx = None;
+                h.binds.clear();
+            }
+        }
+        // A plain key whose combination with a held modifier is bound (here, or held) is the combination's;
+        // Windows' Alt+Enter (borderless) and Alt+Tab are no plain Enter (pad_a, A: a jump) or Tab.
+        let mut combined: Vec<u8> = owner
+            .keys()
+            .chain(self.holds.iter().map(|h| &h.key))
+            .filter(|k| k.with != 0 && held(k.with))
+            .map(|k| k.vk)
+            .collect();
+        if held(0x12) {
+            combined.extend(SYSTEM_WITH_ALT);
+        }
+        let down_now = |k: &Key| raw(k) && (k.with != 0 || !combined.contains(&k.vk));
+        // A key pressed now: a new hold.
+        let before = self.holds.len();
+        for b in &binds.list {
+            for k in &b.keys {
+                if down_now(k) && !self.holds.iter().any(|h| h.key == *k) {
+                    self.holds.push(Hold { key: *k, ctx: None, binds: Vec::new() });
+                }
+            }
+        }
+        // Holds without bindings (new, or held over) take the situation's own (none: they wait for one).
+        let filling: Vec<bool> = self.holds.iter().map(|h| h.ctx.is_none() && raw(&h.key)).collect();
+        for (i, b) in binds.list.iter().enumerate() {
+            for k in b.keys.iter().filter(|k| fresh(b, k)) {
+                if let Some(n) = self.holds.iter().position(|h| h.key == *k).filter(|&n| filling[n]) {
+                    self.holds[n].ctx = Some(b.ctx);
+                    self.holds[n].binds.push(i);
+                }
+            }
+        }
+        // A key held over is no new press: the bindings it takes now count as down since now (a `tap` or
+        // `toggle` waits for the key's next press; `held` ones press at once).
+        for (_, h) in self.holds.iter().enumerate().filter(|&(n, _)| n < before && filling[n]) {
+            for &i in &h.binds {
+                self.each[i].down_since.get_or_insert(now);
+            }
+        }
+        let holds = &self.holds;
+        let hold = |k: &Key| holds.iter().find(|h| h.key == *k);
+        // A held key's bindings: those it pressed, and the situation's `held` ones of the same pad input (so
+        // [tab_menu]'s keep_open, LB, also has a wheel key whose own binding the stand-in pad no longer
+        // presses: native input's, or a tapped holster on the same key).
+        let live = |i: usize, b: &Bind, k: &Key| match hold(k) {
+            Some(h) => h.binds.contains(&i) || (b.mode == Mode::Held && fresh(b, k) && h.binds.iter().any(|&j| binds.list[j].out == b.out)),
+            None => fresh(b, k),
+        };
+        let key_down = |k: &Key| if hold(k).is_some() { raw(k) } else { down_now(k) };
         let key_notch = |k: &Key| notch(k.vk) && if k.with == 0 { !combined.contains(&k.vk) } else { held(k.with) };
         // Keys with a `long` action here: their `tap` actions wait for the release.
-        let long_keys: Vec<Key> = binds
-            .list
-            .iter()
-            .filter(|b| b.mode == Mode::Long)
-            .flat_map(|b| b.keys.iter().filter(|k| live(b, k)).copied())
-            .collect();
+        let mut long_keys: Vec<Key> = Vec::new();
+        for (i, b) in binds.list.iter().enumerate().filter(|(_, b)| b.mode == Mode::Long) {
+            long_keys.extend(b.keys.iter().filter(|k| live(i, b, k)).copied());
+        }
         let mut out = Pressed::default();
         let mut toggled_minigame = false;
-        for (bind, each) in binds.list.iter().zip(self.each.iter_mut()) {
-            let keys: Vec<&Key> = bind.keys.iter().filter(|k| live(bind, k)).collect();
+        for (i, (bind, each)) in binds.list.iter().zip(self.each.iter_mut()).enumerate() {
+            let keys: Vec<&Key> = bind.keys.iter().filter(|k| live(i, bind, k)).collect();
             let down = keys.iter().any(|k| key_down(k));
             let notched = keys.iter().any(|k| key_notch(k));
             let pressed = down && each.down_since.is_none();
@@ -1102,7 +1273,9 @@ impl State {
             for v in axes.iter_mut() {
                 *v = v.clamp(-1.0, 1.0);
             }
+            *axes = within_circle(*axes);
         }
+        self.holds.retain(|h| raw(&h.key));
         out
     }
 }
@@ -1160,13 +1333,60 @@ mod tests {
             assert_eq!((got.keys, got.mode), (want, mode.unwrap_or(Mode::Held)), "[{s}] {key}");
             n += 1;
         }
-        assert_eq!(n, 169);
+        assert_eq!(n, 178);
         assert_eq!(keys(&b, Ctx::Aim, "scope_in"), vec![Key { vk: WHEEL_UP, with: 0x10 }]);
         assert_eq!(keys(&b, Ctx::Vehicle, "accelerate"), ks(&["W"]));
         assert_eq!(b.mouse_mode(Ctx::TabMenu), MouseMode::Point);
-        assert_eq!(b.mouse_mode(Ctx::Minigame), MouseMode::Hold);
+        // 1.3 RC4 keymap: the mouse turns the camera in minigames too (was hold).
+        assert_eq!(b.mouse_mode(Ctx::Minigame), MouseMode::Camera);
         assert_eq!(b.mouse_mode(Ctx::Foot), MouseMode::Camera);
         assert_eq!((b.long, b.stick_speed), (Duration::from_millis(600), 1.0));
+    }
+
+    /// 1.3: the simple controller layout's keys of then (bindings.txt, Classic's) merged into the keymap where they pressed the
+    /// same pad input and take no situation's own key. 1.3 RC4: V left map (M alone), the look keys are I K J L.
+    #[test]
+    fn the_merged_keymap_has_the_simple_layouts_keys() {
+        let b = binds("");
+        assert_eq!(keys(&b, Ctx::General, "pad_y"), ks(&["F"]));
+        assert_eq!(keys(&b, Ctx::General, "pad_rb"), ks(&["Q"]));
+        assert_eq!(keys(&b, Ctx::General, "pad_ls"), ks(&["Ctrl"]));
+        assert_eq!(keys(&b, Ctx::General, "map"), ks(&["M"]));
+        for (name, key) in [("dpad_up", "Up"), ("dpad_down", "Down"), ("dpad_left", "Left"), ("dpad_right", "Right")] {
+            assert_eq!(keys(&b, Ctx::General, name), ks(&[key]), "{name}");
+        }
+        // 1.3 RC5 (owner): Shift leans forward on a bike, the handbrake is Space alone.
+        assert_eq!(keys(&b, Ctx::Vehicle, "handbrake"), ks(&["Space"]));
+        // Detonate J; the look keys (the right stick) I K J L as the shipped controls.ini binds them (its rs_* lines);
+        // the situations' own keys; melee X (1.3 RC4).
+        assert_eq!(keys(&b, Ctx::General, "detonate"), ks(&["J"]));
+        let shipped = binds(KEYMAP);
+        for (look, key) in [("look_up", "I"), ("look_down", "K")] {
+            assert_eq!(keys(&shipped, Ctx::General, look), ks(&[key]), "{look}");
+        }
+        // RC4 owner: no look left/right keys on mouse and keyboard (the mouse looks); J stays detonate alone.
+        assert!(keys(&shipped, Ctx::General, "look_left").is_empty() && keys(&shipped, Ctx::General, "look_right").is_empty());
+        assert_eq!(keys(&b, Ctx::Aircraft, "pitch_down"), ks(&["I"]));
+        assert_eq!(keys(&b, Ctx::Vehicle, "refuel"), ks(&["Q"]));
+        assert_eq!(keys(&b, Ctx::Foot, "melee"), ks(&["X"]));
+        // A 1.2 controls.ini (the keymap of then, whole) has no lines for the new [general] inputs: the
+        // keymap's come in; its own map and handbrake lines stay as they are.
+        let general = KEYMAP.find("[general]").unwrap();
+        let foot = KEYMAP.find("[foot]").unwrap();
+        let old_general: String = KEYMAP[general..foot]
+            .lines()
+            .filter(|l| !(l.starts_with("pad_y") || l.starts_with("pad_rb") || l.starts_with("pad_ls") || l.starts_with("dpad_") || l.starts_with("rs_")))
+            .map(|l| format!("{}\n", if l.starts_with("map =") { "map = M | held" } else { l }))
+            .collect();
+        let old = format!("{}{}{}", &KEYMAP[..general], old_general, &KEYMAP[foot..]).replace("handbrake = Space, Shift |", "handbrake = Space |");
+        let o = binds(&old);
+        assert_eq!(keys(&o, Ctx::General, "pad_y"), ks(&["F"]));
+        assert_eq!(keys(&o, Ctx::General, "dpad_left"), ks(&["Left"]));
+        assert_eq!(keys(&o, Ctx::General, "map"), ks(&["M"]));
+        assert_eq!(keys(&o, Ctx::Vehicle, "handbrake"), ks(&["Space"]));
+        // A key the file binds in [general] leaves the new line there: F as its phone.
+        let mine = binds("[general]\nphone = F | tap\n");
+        assert!(keys(&mine, Ctx::General, "pad_y").is_empty());
     }
 
     #[test]
@@ -1202,7 +1422,7 @@ mod tests {
         assert_eq!(at(&b, &mut s, Ctx::Foot, &["W"], t).left, [0.0, 1.0]);
         let p = at(&b, &mut s, Ctx::Vehicle, &["W"], t);
         assert_eq!((p.left, p.right_trigger), ([0.0, 0.0], 1.0));
-        assert_eq!(at(&b, &mut s, Ctx::Foot, &["R"], t).buttons, B);
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["R"], t).buttons, X);
         // R driving: the radio / vehicle menu (D-pad Left).
         assert_eq!(at(&b, &mut s, Ctx::Vehicle, &["R"], t).buttons, LEFT);
         // Mouse1: fire (RB) driving.
@@ -1236,20 +1456,24 @@ mod tests {
 
     #[test]
     fn tap_and_long_on_one_key() {
-        // Ctrl: crouch on a short press (at its release), rest once held 600 ms; both L3.
-        let b = binds("");
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + Duration::from_millis(n);
-        let mut s = State::new();
-        let l3 = |s: &mut State, down: &[&str], t| at(&b, s, Ctx::Foot, down, t).buttons & LEFT_STICK;
-        assert_eq!(l3(&mut s, &["Ctrl"], ms(0)), 0);
-        assert_eq!(l3(&mut s, &[], ms(100)), LEFT_STICK);
-        assert_eq!(l3(&mut s, &[], ms(250)), 0);
-        assert_eq!(l3(&mut s, &["Ctrl"], ms(1000)), 0);
-        assert_eq!(l3(&mut s, &["Ctrl"], ms(1500)), 0);
-        assert_eq!(l3(&mut s, &["Ctrl"], ms(1650)), LEFT_STICK);
-        // Released after the long press: no tap.
-        assert_eq!(l3(&mut s, &[], ms(1700)), 0);
+        // Ctrl: crouch on a short press (at its release), rest once held 600 ms; both B on the
+        // game's default scheme ([general]'s Ctrl, L3, is not [foot]'s), both L3 on Classic.
+        for (scheme, button) in [(Scheme::Default, B), (Scheme::Classic, LEFT_STICK)] {
+            let mut b = binds("");
+            b.use_scheme(scheme);
+            let t0 = Instant::now();
+            let ms = |n: u64| t0 + Duration::from_millis(n);
+            let mut s = State::new();
+            let pressed = |s: &mut State, down: &[&str], t| at(&b, s, Ctx::Foot, down, t).buttons;
+            assert_eq!(pressed(&mut s, &["Ctrl"], ms(0)), 0);
+            assert_eq!(pressed(&mut s, &[], ms(100)), button);
+            assert_eq!(pressed(&mut s, &[], ms(250)), 0);
+            assert_eq!(pressed(&mut s, &["Ctrl"], ms(1000)), 0);
+            assert_eq!(pressed(&mut s, &["Ctrl"], ms(1500)), 0);
+            assert_eq!(pressed(&mut s, &["Ctrl"], ms(1650)), button);
+            // Released after the long press: no tap.
+            assert_eq!(pressed(&mut s, &[], ms(1700)), 0);
+        }
     }
 
     #[test]
@@ -1305,9 +1529,250 @@ mod tests {
         let b = binds("[general]\nlook_left = J\n");
         let mut s = State::default();
         let p = s.step(&b, Ctx::Foot, |k| [b'W', b'D', b'J', 0x02].contains(&k), |_| false, Instant::now());
-        assert_eq!((p.left, p.right, p.left_trigger, p.right_trigger), ([1.0, 1.0], [-1.0, 0.0], 1.0, 0.0));
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!((p.left, p.right, p.left_trigger, p.right_trigger), ([d, d], [-1.0, 0.0], 1.0, 0.0));
         // J was detonate's: no longer.
         assert_eq!(keys(&b, Ctx::General, "detonate"), Vec::<Key>::new());
+    }
+
+    /// R5: a diagonal from keys is as long as a straight push (W+D walks no faster than W).
+    #[test]
+    fn a_diagonal_stays_within_the_circle() {
+        let b = binds("");
+        let t = Instant::now();
+        let len = |v: [f32; 2]| v[0].hypot(v[1]);
+        let straight = at(&b, &mut State::new(), Ctx::Foot, &["W"], t).left;
+        assert_eq!(straight, [0.0, 1.0]);
+        for down in [&["W", "D"][..], &["W", "A"], &["S", "D"], &["S", "A"]] {
+            let p = at(&b, &mut State::new(), Ctx::Foot, down, t);
+            assert!(len(p.left) <= 1.0 + 1e-6 && len(p.left) > 0.999, "{down:?}: {:?}", p.left);
+        }
+        // The look keys (I and L in [minigame]) too.
+        let p = at(&b, &mut State::new(), Ctx::Minigame, &["I", "L"], t);
+        assert!(len(p.right) <= 1.0 + 1e-6, "{:?}", p.right);
+        assert_eq!(within_circle([0.5, 0.5]), [0.5, 0.5], "inside the circle: as it is");
+        assert_eq!(within_circle([-1.0, 0.0]), [-1.0, 0.0]);
+    }
+
+    /// The weapon wheel's key held: the wheel opens ([tab_menu]) and the key stays the wheel's (LB) until let go,
+    /// even where [tab_menu] gives that key to something else (#280's file: Q long for the wheel, Q tab switch).
+    #[test]
+    fn a_held_key_survives_a_situation_change() {
+        let file = "[general]\nholster = Q | tap\nweapon_menu = Q | long\n[foot]\ncover = E\n[tab_menu]\nkeep_open = Tab | held\nswitch_tab = Q | held\n";
+        let b = binds(file);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut s = State::new();
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["Q"], ms(0)).buttons, 0, "holster waits for the release");
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["Q"], ms(650)).buttons, LEFT_SHOULDER, "long: the wheel opens");
+        // The wheel is open: [tab_menu]. Q stays LB (the wheel open), not RB (switch_tab).
+        for n in [660, 700, 1500, 3000] {
+            assert_eq!(at(&b, &mut s, Ctx::TabMenu, &["Q"], ms(n)).buttons, LEFT_SHOULDER, "{n} ms");
+        }
+        // Let go: no holster tap (held past the long press), the wheel closes.
+        assert_eq!(at(&b, &mut s, Ctx::TabMenu, &[], ms(3010)).buttons, 0);
+        // The keymap's Tab: LB on foot and in the wheel.
+        let b = binds("");
+        let mut s = State::new();
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["Tab"], ms(0)).buttons, LEFT_SHOULDER);
+        assert_eq!(at(&b, &mut s, Ctx::TabMenu, &["Tab"], ms(10)).buttons, LEFT_SHOULDER);
+        // W held from before the wheel: [foot] is not in play there, so W is [tab_menu]'s D-pad Up at once, as
+        // before; the [general] key (Tab) keeps its binding.
+        let mut s = State::new();
+        let p = at(&b, &mut s, Ctx::Foot, &["Tab", "W"], ms(0));
+        assert_eq!((p.buttons, p.left), (LEFT_SHOULDER, [0.0, 1.0]));
+        let p = at(&b, &mut s, Ctx::TabMenu, &["Tab", "W"], ms(10));
+        assert_eq!((p.buttons, p.left), (LEFT_SHOULDER | UP, [0.0, 0.0]));
+        // Mouse4, the keymap's other wheel key, the same.
+        let mut s = State::new();
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["Mouse4"], ms(0)).buttons, LEFT_SHOULDER);
+        assert_eq!(at(&b, &mut s, Ctx::TabMenu, &["Mouse4"], ms(10)).buttons, LEFT_SHOULDER);
+    }
+
+    /// After a situation change a new press takes the new situation's binding; a held key whose section left
+    /// play takes the new one's at once (W out of a car walks, it does not keep pressing the throttle, RT).
+    #[test]
+    fn a_new_press_after_the_change_uses_the_new_section() {
+        let file = "[general]\nweapon_menu = Q | held\n[foot]\ncover = E\n[tab_menu]\nswitch_tab = Q | held\n";
+        let b = binds(file);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut s = State::new();
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["Q"], ms(0)).buttons, LEFT_SHOULDER);
+        assert_eq!(at(&b, &mut s, Ctx::TabMenu, &["Q"], ms(10)).buttons & LEFT_SHOULDER, LEFT_SHOULDER);
+        // Let go: nothing held over.
+        assert_eq!(at(&b, &mut s, Ctx::TabMenu, &[], ms(20)).buttons, 0);
+        // A key let go in the poll the situation changed: its tap (at the release) still comes.
+        let t = binds("[general]\nholster = Q | tap\nweapon_menu = Q | long\n[foot]\ncover = E\n[tab_menu]\nswitch_tab = Q\n");
+        let mut h = State::new();
+        assert_eq!(at(&t, &mut h, Ctx::Foot, &["Q"], ms(0)).buttons, 0);
+        assert_eq!(at(&t, &mut h, Ctx::TabMenu, &[], ms(50)).buttons, LEFT_SHOULDER, "holster's tap");
+        // Pressed again in the wheel (opened by a pad): [tab_menu]'s Q, RB, and keep_open's LB (the wheel's key).
+        assert_eq!(at(&b, &mut s, Ctx::TabMenu, &["Q"], ms(30)).buttons, LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Out of a car with W held: the throttle stops, W walks.
+        let b = binds("");
+        let mut s = State::new();
+        assert_eq!(at(&b, &mut s, Ctx::Vehicle, &["W"], ms(0)).right_trigger, 1.0);
+        let p = at(&b, &mut s, Ctx::Foot, &["W"], ms(10));
+        assert_eq!((p.right_trigger, p.left), (0.0, [0.0, 1.0]));
+        // A menu opening or closing: held keys take the new situation's binding (a right click that closed the
+        // map does not go on pressing [menu]'s B, crouch, in the world: it aims).
+        let mut s = State::new();
+        assert_eq!(at(&b, &mut s, Ctx::Menu, &["Mouse2"], ms(0)).buttons, B);
+        let p = at(&b, &mut s, Ctx::Foot, &["Mouse2"], ms(10));
+        assert_eq!((p.buttons, p.left_trigger), (0, 1.0));
+        // Esc into the pause menu: [menu]'s back, as before.
+        let mut s = State::new();
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["Esc"], ms(0)).buttons, MENU);
+        assert_eq!(at(&b, &mut s, Ctx::Menu, &["Esc"], ms(10)).buttons, B);
+        // A focus loss lets every key go (nothing held reaches `step`); back, the situation's own binding.
+        let mut s = State::new();
+        at(&b, &mut s, Ctx::Foot, &["Q"], ms(0));
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &[], ms(10)), Pressed::default());
+        assert_eq!(at(&b, &mut s, Ctx::Vehicle, &["Q"], ms(20)).buttons, X, "refuel: Q in a car");
+    }
+
+    /// The minigame toggle held over several polls switches once (before 1.3 RC5 the [minigame] section's own
+    /// mini_game took the held key at the next poll and switched back).
+    #[test]
+    fn a_held_toggle_switches_once() {
+        let b = binds("");
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut s = State::new();
+        for n in [0, 8, 16, 24, 80] {
+            let ctx = s.ctx(Ctx::Foot);
+            at(&b, &mut s, ctx, &["U"], ms(n));
+            assert_eq!(s.ctx(Ctx::Foot), Ctx::Minigame, "{n} ms");
+        }
+        at(&b, &mut s, Ctx::Minigame, &[], ms(100));
+        at(&b, &mut s, Ctx::Minigame, &["U"], ms(200));
+        at(&b, &mut s, Ctx::Foot, &["U"], ms(208));
+        assert_eq!(s.ctx(Ctx::Foot), Ctx::Foot);
+    }
+
+    /// 1.3 RC5's added keys (after Delusion main's hardwired ones, bindable here): P pauses, CapsLock focuses, Mouse4
+    /// opens the wheel, Mouse5 takes cover; each the only binding of its key in its section and the situations over it.
+    #[test]
+    fn the_added_default_keys_clash_with_nothing() {
+        let b = binds(KEYMAP);
+        for (ctx, name, key, out) in [
+            (Ctx::General, "pause", "P", P(MENU)),
+            (Ctx::General, "focus", "CapsLock", P(LEFT_STICK | RIGHT_STICK)),
+            (Ctx::General, "weapon_menu", "Mouse4", P(LEFT_SHOULDER)),
+            (Ctx::TabMenu, "keep_open", "Mouse4", P(LEFT_SHOULDER)),
+            (Ctx::Foot, "cover", "Mouse5", P(RIGHT_SHOULDER)),
+        ] {
+            let k = ks(&[key])[0];
+            assert!(keys(&b, ctx, name).contains(&k), "[{}] {name}", ctx.name());
+            let with: Vec<(Ctx, &str)> = b.list.iter().filter(|x| x.keys.contains(&k)).map(|x| (x.ctx, x.name)).collect();
+            // [general]'s key: no situation binds it (but [menu], whose own tab keys are Mouse4 and Mouse5, and
+            // [tab_menu]'s keep_open: the wheel's); [foot]'s: nor [aim] over it.
+            for &(c, n) in &with {
+                let fine = (c, n) == (ctx, name) || c == Ctx::Menu || (c, n) == (Ctx::TabMenu, "keep_open") || (c, n) == (Ctx::General, "weapon_menu");
+                assert!(fine, "{key}: [{}] {n} too", c.name());
+            }
+            let pressed_in = if ctx == Ctx::General { Ctx::Foot } else { ctx };
+            let p = at(&b, &mut State::new(), pressed_in, &[key], Instant::now());
+            assert_eq!(p.buttons, if let P(bits) = out { bits } else { 0 }, "{key}");
+        }
+    }
+
+    /// No key does two things in one section of the keymap: one action a key, or one pad input by its hows (a tap
+    /// and its long press: crouch and rest on Ctrl, the phone and waink on Y).
+    #[test]
+    fn no_key_clashes_within_a_section() {
+        let b = binds(KEYMAP);
+        for (ctx, _) in SECTIONS {
+            let here: Vec<&Bind> = b.list.iter().filter(|x| x.ctx == ctx).collect();
+            for x in &here {
+                for k in &x.keys {
+                    for y in here.iter().filter(|y| y.name != x.name && y.keys.contains(k)) {
+                        assert!(x.out == y.out && x.mode != y.mode, "[{}] {}: {} and {}", ctx.name(), key_name(*k), x.name, y.name);
+                    }
+                }
+            }
+        }
+        // 1.3 RC5 (owner): Shift / Ctrl lean on bikes; G the landing gear and H the bell, Q and Ctrl nothing else there;
+        // F detaches the parachute, E brakes it.
+        let t = Instant::now();
+        let press = |ctx: Ctx, key: &str| at(&b, &mut State::new(), ctx, &[key], t);
+        for ctx in [Ctx::Vehicle, Ctx::Bicycle] {
+            assert_eq!(press(ctx, "Shift").left, [0.0, 1.0], "{ctx:?} Shift");
+            assert_eq!(press(ctx, "Ctrl").left, [0.0, -1.0], "{ctx:?} Ctrl");
+            assert_eq!(press(ctx, "Ctrl").buttons, 0, "{ctx:?} Ctrl: no L3");
+        }
+        assert_eq!((press(Ctx::Vehicle, "Space").buttons, press(Ctx::Vehicle, "Z").buttons, press(Ctx::Bicycle, "V").buttons), (A, B, A));
+        assert_eq!((press(Ctx::Aircraft, "G").buttons, press(Ctx::Bicycle, "H").buttons), (LEFT_STICK, LEFT_STICK));
+        for ctx in [Ctx::Aircraft, Ctx::Bicycle] {
+            assert_eq!(press(ctx, "Q"), Pressed::default(), "{ctx:?} Q fires nothing");
+        }
+        assert_eq!(press(Ctx::Aircraft, "Ctrl"), Pressed::default(), "no L3 (landing gear) on Ctrl");
+        assert_eq!((press(Ctx::Parachute, "F").buttons, press(Ctx::Parachute, "E").right_trigger), (Y, 1.0));
+        // Q is still RB where it was: cover on foot.
+        assert_eq!(press(Ctx::Foot, "Q").buttons, RIGHT_SHOULDER);
+    }
+
+    /// Windows' Alt+Enter (borderless) presses no pad_a (Enter, A: a jump); Alt+Tab no wheel. Enter alone does.
+    #[test]
+    fn alt_enter_is_windows_not_a_jump() {
+        let b = binds("");
+        let t = Instant::now();
+        assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["Enter"], t).buttons, A);
+        assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["Alt", "Enter"], t).buttons, 0);
+        assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["Alt", "Tab"], t).buttons, 0);
+        // Enter held first, then Alt: the hold stays (the key was pressed as itself).
+        let mut s = State::new();
+        at(&b, &mut s, Ctx::Foot, &["Enter"], t);
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["Enter", "Alt"], t + Duration::from_millis(10)).buttons, A);
+        // A file's own Alt+Enter binding still gets it.
+        let b = binds("[general]\npad_x = Alt+Enter\n");
+        assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["Alt", "Enter"], t).buttons, X);
+    }
+
+    /// #280: [tab_menu]'s keep_open has the wheel's keys: an older file's (no keep_open line), a remapped key.
+    #[test]
+    fn the_wheel_keys_keep_it_open() {
+        // The keymap: Tab and Mouse4 both, nothing added.
+        let b = binds("");
+        assert_eq!(keys(&b, Ctx::TabMenu, "keep_open"), ks(&["Tab", "Mouse4"]));
+        assert!(b.kept_open.is_empty());
+        // A 1.2 controls.ini: no sections, the wheel on Tab and Mouse3; no [tab_menu] lines.
+        let b = binds("weapon_wheel = Tab, Mouse3\n");
+        assert_eq!(keys(&b, Ctx::TabMenu, "keep_open"), ks(&["Tab", "Mouse4", "Mouse3"]));
+        assert_eq!(b.kept_open, ks(&["Mouse3"]));
+        // An RC4.1 controls.ini (keep_open = Tab) with the new wheel line: Mouse4 added.
+        let b = binds("[general]\nweapon_menu = Tab, Mouse4 | held\n[tab_menu]\nkeep_open = Tab | held\n");
+        assert_eq!(keys(&b, Ctx::TabMenu, "keep_open"), ks(&["Tab", "Mouse4"]));
+        assert_eq!(b.kept_open, ks(&["Mouse4"]));
+        // A file whose [tab_menu] gave Tab elsewhere and has no keep_open: Tab back on keep_open.
+        let b = binds("[tab_menu]\nback = Tab\n");
+        assert_eq!(keys(&b, Ctx::TabMenu, "keep_open"), ks(&["Mouse4", "Tab"]));
+        // Remapped to Q (#280's tester): keep_open Tab and Q; Q leaves no default of [tab_menu].
+        let b = binds("[general]\nweapon_menu = Q | long\n[tab_menu]\nkeep_open = Tab | held\n");
+        assert_eq!(keys(&b, Ctx::TabMenu, "keep_open"), ks(&["Tab", "Q"]));
+        assert_eq!(key_name(b.kept_open[0]), "Q");
+        assert!(b.list.iter().filter(|x| x.ctx == Ctx::TabMenu && x.name != "keep_open").all(|x| !x.keys.contains(&ks(&["Q"])[0])));
+        // The wheel prompt's LB shows Q too; a new press of Q in the wheel holds it open.
+        assert_eq!(b.keys_in(Ctx::TabMenu, P(LEFT_SHOULDER)), vec![0x09, b'Q']);
+        assert_eq!(at(&b, &mut State::new(), Ctx::TabMenu, &["Q"], Instant::now()).buttons, LEFT_SHOULDER);
+        // With native input the wheel's open key is the game's (INPUT_OPEN_WHEEL_MENU = Q) and keep_open, on the
+        // stand-in pad, keeps Q: held into the wheel it presses LB there (native's open key has no binding here).
+        let mut n = binds("[general]\nweapon_menu = Q\n[foot]\ncover = E\n");
+        let text = n.take_native();
+        assert!(text.contains("INPUT_OPEN_WHEEL_MENU = Q\n"), "{text}");
+        assert!(keys(&n, Ctx::General, "weapon_menu").is_empty());
+        assert_eq!(keys(&n, Ctx::TabMenu, "keep_open"), ks(&["Tab", "Mouse4", "Q"]));
+        let t0 = Instant::now();
+        let mut s = State::new();
+        assert_eq!(at(&n, &mut s, Ctx::Foot, &["Q"], t0).buttons, 0);
+        assert_eq!(at(&n, &mut s, Ctx::TabMenu, &["Q"], t0 + Duration::from_millis(10)).buttons, LEFT_SHOULDER);
+        // ... and where Q also holsters (a tap, held over): keep_open (LB, held) still joins.
+        let mut n = binds("[general]\nholster = Q | tap\nweapon_menu = Q | long\n[foot]\ncover = E\n");
+        n.take_native();
+        let mut s = State::new();
+        at(&n, &mut s, Ctx::Foot, &["Q"], t0);
+        assert_eq!(at(&n, &mut s, Ctx::TabMenu, &["Q"], t0 + Duration::from_millis(700)).buttons & LEFT_SHOULDER, LEFT_SHOULDER);
     }
 
     /// The pad inputs fixed in 1.2.4 against the game's actions (see the tables' comments).
@@ -1325,15 +1790,17 @@ mod tests {
         assert_eq!(out(Ctx::Vehicle, "headlights"), P(B));
         // #230: Q at the petrol pump presses X, and the car's prompt for X names it.
         assert_eq!(out(Ctx::Vehicle, "refuel"), P(X));
-        assert_eq!(b.keys_in(Ctx::Vehicle, P(X)), vec![b'Q']);
-        // #231: Q switches the wheel's tab (RB); Enter and Backspace are A and B everywhere.
+        assert_eq!(b.keys_in(Ctx::Vehicle, P(X)), vec![b'Q', b'X']);
+        // #231: the wheel's tab switches on RB (E since 1.3 RC4, Q before); Enter and Backspace are A and B everywhere.
         assert_eq!(out(Ctx::TabMenu, "switch_tab"), P(RIGHT_SHOULDER));
+        assert_eq!(at(&b, &mut State::new(), Ctx::TabMenu, &["E"], Instant::now()).buttons, RIGHT_SHOULDER);
         assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["Enter"], Instant::now()).buttons, A);
         assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["Backspace"], Instant::now()).buttons, B);
-        // pad_* and dpad_* read in every section, and only a bound one joins the list.
+        // pad_* and dpad_* read in every section, and only a bound one joins the list ([general]'s D-pad
+        // arrows are the keymap's own since 1.3).
         let (mine, problems) = Binds::parse("[bicycle]
 pad_rt = W
-[general]
+[foot]
 dpad_right = Right
 ");
         assert!(problems.is_empty(), "{problems:?}");
@@ -1344,43 +1811,117 @@ dpad_right = Right
         assert_eq!((out(Ctx::TabMenu, "category_prev"), out(Ctx::TabMenu, "category_next")), (LT, RT));
         assert_eq!((out(Ctx::Parachute, "open"), out(Ctx::Parachute, "shoot")), (P(A), P(RIGHT_SHOULDER)));
         assert_eq!((out(Ctx::Parachute, "brake_left"), out(Ctx::Parachute, "brake_right")), (LT, RT));
-        // X taps LB (holster); Tab held is LB too, and stays LB's first key cap.
+        // 1.3 RC4: holster (LB tapped) has no key, X is melee (X); Tab held is LB, and LB's only key cap.
         let t = Instant::now();
         let mut s = State::new();
-        assert_eq!(at(&b, &mut s, Ctx::Foot, &["X"], t).buttons, LEFT_SHOULDER);
-        assert_eq!(b.keys_in(Ctx::Foot, P(LEFT_SHOULDER))[0], 0x09);
-        // Ctrl in a car: duck (B); G: objective (D-pad Down); J: detonate (D-pad Right).
-        assert_eq!(at(&b, &mut s, Ctx::Vehicle, &["Ctrl"], t + Duration::from_secs(3)).buttons, B);
+        assert!(keys(&b, Ctx::General, "holster").is_empty());
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["X"], t).buttons, X);
+        assert_eq!(b.keys_in(Ctx::Foot, P(LEFT_SHOULDER)), vec![0x09, 0x05]);
+        // Z in a car: duck (B; Ctrl leans back since 1.3 RC5); G: objective (D-pad Down); J: detonate (D-pad Right).
+        assert_eq!(at(&b, &mut s, Ctx::Vehicle, &["Z"], t + Duration::from_secs(3)).buttons, B);
         assert_eq!(at(&b, &mut s, Ctx::Foot, &["G"], t + Duration::from_secs(1)).buttons, DOWN);
         assert_eq!(at(&b, &mut s, Ctx::Foot, &["J"], t + Duration::from_secs(2)).buttons, RIGHT);
-        // Every action presses something but quick_nav.
-        let none: Vec<&str> = b.list.iter().filter(|x| x.out == Nothing).map(|x| x.name).collect();
+        // Every action presses something but quick_nav (and `none`, which is for that).
+        let none: Vec<&str> = b.list.iter().filter(|x| x.out == Nothing && x.name != "none").map(|x| x.name).collect();
         assert_eq!(none, ["quick_nav"]);
     }
 
+    /// 1.3: the keys press the game's default control scheme's buttons (a player's report on 1.2.4.2
+    /// and the game's control data); `control_scheme = classic` the Classic scheme's, as up to 1.2.4.2.
     #[test]
-    fn melee_on_mouse1() {
-        // Separate unless with_shoot is asked for.
-        assert!(melee_separate(None));
-        assert!(!melee_separate(Some(" With_Shoot ")));
-        assert!(melee_separate(Some("separate")));
-        assert!(melee_separate(Some("sometimes")));
-        // The owner's keymap: a left click on foot is melee (B) and shoot (RT) together.
-        let mut b = binds("");
+    fn the_keys_press_the_game_schemes_buttons() {
+        assert_eq!(scheme(None), Scheme::Default);
+        assert_eq!(scheme(Some(" Standard ")), Scheme::Default);
+        assert_eq!(scheme(Some("default")), Scheme::Default);
+        assert_eq!(scheme(Some("CLASSIC")), Scheme::Classic);
+        assert_eq!(scheme(Some("modern")), Scheme::Default);
         let t = Instant::now();
+        let press = |b: &Binds, ctx: Ctx, key: &str| at(b, &mut State::new(), ctx, &[key], t).buttons;
+        // Default: Shift runs (L3), Space jumps (A), X is melee (V up to 1.3 RC3) and R reload (X), E interacts (Y),
+        // Q is cover (RB); C crouches and Z rests (B, at the release of a tap / once held).
+        let b = binds("");
+        for (key, button) in [("Shift", LEFT_STICK), ("Space", A), ("X", X), ("R", X), ("E", Y), ("Q", RIGHT_SHOULDER)] {
+            assert_eq!(press(&b, Ctx::Foot, key), button, "{key}");
+        }
+        // C shares crouch with Ctrl, whose long press is rest: the tap comes at the release.
+        let mut s = State::new();
+        at(&b, &mut s, Ctx::Foot, &["C"], t);
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &[], t + Duration::from_millis(50)).buttons, B);
+        let mut s = State::new();
+        at(&b, &mut s, Ctx::Foot, &["Z"], t);
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["Z"], t + Duration::from_millis(700)).buttons, B);
+        let out = |b: &Binds, ctx: Ctx, name: &str| bind(b, ctx, name).out;
+        assert_eq!(out(&b, Ctx::Foot, "rest"), P(B));
+        // The other sections: melee X (key X) in a car, on a bicycle and swimming; Space bunnyhops (B); swimming as on foot.
+        assert_eq!([press(&b, Ctx::Vehicle, "X"), press(&b, Ctx::Bicycle, "X"), press(&b, Ctx::Swim, "X")], [X, X, X]);
+        assert_eq!(press(&b, Ctx::Bicycle, "Space"), B);
+        assert_eq!([press(&b, Ctx::Swim, "Shift"), press(&b, Ctx::Swim, "Space"), press(&b, Ctx::Swim, "Ctrl")], [LEFT_STICK, A, B]);
+        // The same on both: the vehicles' handbrake (A), headlights (B), refuel (X, Q its prompt's key).
+        assert_eq!(press(&b, Ctx::Vehicle, "Space"), A);
+        assert_eq!(b.keys_in(Ctx::Vehicle, P(X)), vec![b'Q', b'X']);
+        // The prompts' key caps follow: A is Space on foot, L3 Shift, X X then R, B Ctrl.
+        assert_eq!(b.keys_in(Ctx::Foot, P(A))[0], 0x20);
+        assert_eq!(b.keys_in(Ctx::Foot, P(LEFT_STICK))[0], 0x10);
+        assert_eq!(b.keys_in(Ctx::Foot, P(X)), vec![b'X', b'R']);
+        assert_eq!(b.keys_in(Ctx::Foot, P(B))[0], 0x11);
+        // Classic: as up to 1.2.4.2.
+        let mut c = binds("");
+        c.use_scheme(Scheme::Classic);
+        for (key, button) in [("Shift", A), ("Space", X), ("X", B), ("R", B), ("E", Y), ("Q", RIGHT_SHOULDER)] {
+            assert_eq!(press(&c, Ctx::Foot, key), button, "{key}");
+        }
+        assert_eq!((out(&c, Ctx::Foot, "crouch"), out(&c, Ctx::Foot, "rest")), (P(LEFT_STICK), P(LEFT_STICK)));
+        assert_eq!((press(&c, Ctx::Vehicle, "X"), press(&c, Ctx::Bicycle, "Space"), press(&c, Ctx::Bicycle, "X")), (B, X, B));
+        assert_eq!([press(&c, Ctx::Swim, "Shift"), press(&c, Ctx::Swim, "Space")], [A, X]);
+        // Only those actions differ.
+        let differ: Vec<(Ctx, &str)> = b.list.iter().zip(&c.list).filter(|(d, k)| d.out != k.out).map(|(d, _)| (d.ctx, d.name)).collect();
+        assert_eq!(differ.len(), CLASSIC.len(), "{differ:?}");
+        // 1.2.4.2's controls.ini for the default scheme (its tables were Classic's): its lines give the keys
+        // to the actions whose Classic button does the wanted thing, and carry control_scheme = classic,
+        // so 1.3 reads it as 1.2.4.2 did; the keys then press what 1.3's default does with its keys for the same
+        // actions (melee: V then, X everywhere in 1.3 RC4's keymap).
+        let workaround = "[mouse]\ncontrol_scheme = classic\n[foot]\nrun = Space\njump = V, R\ncrouch = Shift\nrest =\n\
+                          melee = Ctrl, C | tap\nreload = Ctrl, Z | long\n[vehicle]\nmelee =\npad_x = V\n\
+                          [bicycle]\nbunnyhop = V\nmelee = Space\n";
+        let ini = parse_ini(workaround);
+        let mut w = binds(workaround);
+        w.use_scheme(scheme(ini.get("control_scheme").map(String::as_str)));
+        for (ctx, then, now) in [
+            (Ctx::Foot, "Shift", "Shift"),
+            (Ctx::Foot, "Space", "Space"),
+            (Ctx::Foot, "V", "X"),
+            (Ctx::Foot, "R", "R"),
+            (Ctx::Vehicle, "V", "X"),
+            (Ctx::Bicycle, "Space", "Space"),
+            (Ctx::Bicycle, "V", "X"),
+        ] {
+            assert_eq!(press(&w, ctx, then), press(&b, ctx, now), "{ctx:?} {then} / {now}");
+        }
+        let mut s = State::new();
+        at(&w, &mut s, Ctx::Foot, &["C"], t);
+        assert_eq!(at(&w, &mut s, Ctx::Foot, &[], t + Duration::from_millis(50)).buttons, B);
+        let mut s = State::new();
+        at(&w, &mut s, Ctx::Foot, &["Z"], t);
+        assert_eq!(at(&w, &mut s, Ctx::Foot, &["Z"], t + Duration::from_millis(700)).buttons, B);
+    }
+
+    #[test]
+    fn mouse1_melee_as_written() {
+        let t = Instant::now();
+        // The keymap (1.3 RC4): melee is X alone, so a left click on foot shoots (RT) alone.
+        let b = binds("");
         let p = at(&b, &mut State::new(), Ctx::Foot, &["Mouse1"], t);
-        assert_eq!((p.buttons & B, p.right_trigger), (B, 1.0));
-        // Separate: Mouse1 shoots alone, V is melee.
-        b.separate_melee();
-        assert_eq!(keys(&b, Ctx::Foot, "melee"), ks(&["V"]));
+        assert_eq!((p.buttons & X, p.right_trigger), (0, 1.0));
+        // A file with Mouse1 on melee and shoot (as the keymap had it up to 1.3 RC3, melee Mouse1 and V; shoot's line
+        // too, or the file's Mouse1 would leave [foot]'s shoot) does what it says: a left click is melee (X) and shoot (RT).
+        let b = binds("[foot]\nmelee = Mouse1, X\nshoot = Mouse1\n");
+        assert_eq!(keys(&b, Ctx::Foot, "melee"), ks(&["Mouse1", "X"]));
         let p = at(&b, &mut State::new(), Ctx::Foot, &["Mouse1"], t);
-        assert_eq!((p.buttons & B, p.right_trigger), (0, 1.0));
-        // A file whose melee is Mouse1 alone: melee goes to F.
-        let mut b = binds("[foot]\nmelee = Mouse1\n");
-        b.separate_melee();
-        assert_eq!(keys(&b, Ctx::Foot, "melee"), ks(&["F"]));
-        // Other sections keep theirs.
-        assert_eq!(keys(&b, Ctx::Vehicle, "melee"), ks(&["V"]));
+        assert_eq!((p.buttons & X, p.right_trigger), (X, 1.0));
+        // An old file's melee_on_mouse1 line is no longer read and is no unknown line.
+        let (b, problems) = Binds::parse("melee_on_mouse1 = separate\n[mouse]\nmelee_on_mouse1 = with_shoot\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(keys(&b, Ctx::Foot, "melee"), ks(&["X"]));
     }
 
     #[test]
@@ -1394,12 +1935,13 @@ dpad_right = Right
             "INPUT_JUMP = Space\n",
             "INPUT_SPRINT = Shift\n",
             "INPUT_ENTER = E, F\n",
-            "INPUT_MELEE_ATTACK = Mouse1, V\n",
+            "INPUT_MELEE_ATTACK = X\n",
+            "INPUT_MAP = M\n",
             "INPUT_PHONE = Y\n",
             "INPUT_VEH_ACCELERATE = none, W\n",
             "INPUT_VEH_ATTACK = none, Mouse1\n",
             "INPUT_VEH_HEADLIGHT_NEXT = L\n",
-            "INPUT_VEH_DUCK = Ctrl\n",
+            "INPUT_VEH_DUCK = Z\n",
             "Axis INPUT_VEH_FLY_PITCH_UD = K, I\n",
             "Axis INPUT_VEH_PLANE_ROLL_LR = L, J\n",
         ] {
@@ -1411,7 +1953,8 @@ dpad_right = Right
         assert!(keys(&b, Ctx::Foot, "jump").is_empty());
         assert!(keys(&b, Ctx::Aircraft, "pitch_up").is_empty());
         assert_eq!(keys(&b, Ctx::Foot, "crouch"), ks(&["Ctrl", "C"]));
-        assert_eq!(keys(&b, Ctx::General, "holster"), ks(&["X"]));
+        // 1.3 RC4 keymap: holster unbound (X melees).
+        assert!(keys(&b, Ctx::General, "holster").is_empty());
         // A combination has no native name: it stays the stand-in pad's.
         assert_eq!(keys(&b, Ctx::Aim, "scope_in"), vec![Key { vk: WHEEL_UP, with: 0x10 }]);
         assert_eq!(native_key(Key { vk: 0xBE, with: 0 }).as_deref(), Some("0xBE"));

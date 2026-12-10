@@ -1,6 +1,8 @@
 //! The pause menu's "Exit Game" (build 1.0.2.1; larpcity/larp #613 by
-//! muhammed-aksoy, GPL-3.0-or-later). Off by default: the settings'
-//! `exit_game` (its menu row, read at the start) or `LARP_EXIT_GAME=1`.
+//! muhammed-aksoy, GPL-3.0-or-later). On by default since 1.3 RC4.1 (owner):
+//! the settings' `exit_game = off` (its menu row, read at the start) or
+//! `LARP_EXIT_GAME=0` leaves it to the title. Build 1.0.2.1 only: on any other
+//! build the hook is never placed and the interface file never patched.
 //!
 //! The title's interface has a whole quit path: the Game page's Exit item, a
 //! "Quit Game" warning, then a `StateDispatchScriptEvent` that sends the
@@ -56,10 +58,32 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 type Enter = unsafe extern "system" fn(*mut u8);
 
-/// `LARP_EXIT_GAME` (`1`/`on`, `0`/`off`), else the settings' `exit_game`; off by default.
-fn wanted() -> bool {
+/// Whether Exit Game is wanted, and whether that was asked (`LARP_EXIT_GAME`, else the settings'
+/// `exit_game`) rather than the default.
+fn wanted() -> (bool, bool) {
     let text = std::env::var("LARP_EXIT_GAME").ok().or_else(|| crate::settings::chosen("exit_game").map(str::to_owned));
-    matches!(text.as_deref().map(|t| t.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
+    wanted_by(text.as_deref())
+}
+
+/// [`wanted`] from the text asked (`None`: default). On by default since 1.3 RC4.1 (owner: "have the
+/// exit game button on by default"); `0`, `off`, `false` or `no` turns it off.
+fn wanted_by(text: Option<&str>) -> (bool, bool) {
+    match text.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "default") => (true, false),
+        Some("0" | "off" | "false" | "no") => (false, true),
+        Some(_) => (true, true),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn exit_game_is_on_unless_turned_off() {
+    assert_eq!(wanted_by(None), (true, false));
+    assert_eq!(wanted_by(Some("default")), (true, false));
+    assert_eq!(wanted_by(Some("on")), (true, true));
+    assert_eq!(wanted_by(Some("1")), (true, true));
+    assert_eq!(wanted_by(Some(" OFF ")), (false, true));
+    assert_eq!(wanted_by(Some("0")), (false, true));
 }
 
 unsafe extern "system" fn entered(state: *mut u8) {
@@ -80,11 +104,17 @@ unsafe extern "system" fn entered(state: *mut u8) {
 /// # Safety
 /// `base` is the mapped, relocated title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    if !wanted() {
+    let (on, asked) = wanted();
+    if !on {
         return;
     }
     if blake3_hex != crate::mouselook::BUILD {
-        tracing::warn!("pause menu: Exit Game is for game build 1.0.2.1 only; left to the title");
+        // On by default: a warning only where it was asked for.
+        if asked {
+            tracing::warn!("pause menu: Exit Game is for game build 1.0.2.1 only; left to the title");
+        } else {
+            tracing::info!("pause menu: Exit Game (on by default) is for game build 1.0.2.1 only; left to the title");
+        }
         return;
     }
     let slot = (base + SLOT) as *mut usize;

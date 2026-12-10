@@ -34,6 +34,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
+Texture2D<float4> over : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float exposure_mul;
@@ -50,6 +51,22 @@ Corner corner(uint i : SV_VertexID) {
     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
     return c;
 }
+// (flags & 4, `LARP_PLANE_FILTER`) A plane larger than its place (the 4K UI plane on a
+// 1440p output: 1.5 texels a pixel) is averaged over each pixel's footprint: four bilinear
+// taps a quarter pixel from its centre, on each side that is shrunk. One tap at 1.5:1
+// weighs the texels 0.75, 0.5, 0.75 (thin strokes fade and smear); four weigh them about
+// evenly. At 2:1 the four taps give what one does, and at 1:1 or larger one tap is taken.
+float4 fetch(Texture2D<float4> t, float2 uv) {
+    float2 dx = ddx(uv), dy = ddy(uv);
+    float w, h;
+    t.GetDimensions(w, h);
+    float2 q = float2(abs(dx.x) * w > 1.001 ? 0.25 * dx.x : 0.0, abs(dy.y) * h > 1.001 ? 0.25 * dy.y : 0.0);
+    if ((flags & 4u) == 0u || (q.x == 0.0 && q.y == 0.0)) {
+        return t.SampleLevel(stretch, uv, 0.0);
+    }
+    return 0.25 * (t.SampleLevel(stretch, uv - q, 0.0) + t.SampleLevel(stretch, uv + float2(q.x, -q.y), 0.0)
+        + t.SampleLevel(stretch, uv + float2(-q.x, q.y), 0.0) + t.SampleLevel(stretch, uv + q, 0.0));
+}
 float3 pq_to_linear(float3 pq) {
     float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
     float3 num = max(p - 0.8359375, 0.0);
@@ -62,7 +79,7 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float4 col = fetch(plane, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
@@ -87,6 +104,16 @@ float4 texel(Corner c) : SV_Target {
     }
     return col;
 }
+// (`LARP_FUSED_COMPOSITE`) An SDR base plane as `texel` draws it, and one interface plane blended over it.
+float4 composite(Corner c) : SV_Target {
+    float4 col = fetch(plane, c.uv);
+    if (exposure_mul != 1.0) {
+        float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
+        col.rgb = pow(saturate(lin), 1.0 / 2.2);
+    }
+    float4 ui = fetch(over, c.uv);
+    return ui + col * (1.0 - ui.a);
+}
 "#;
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
@@ -101,6 +128,21 @@ pub fn ask_exposure(ev: f64) {
 /// Current exposure offset in EV.
 pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
+}
+
+/// `LARP_PLANE_FILTER` (on unless `0`): a plane larger than the window's picture is
+/// averaged over each pixel's footprint (the shader's `fetch`): the 4K UI plane on a
+/// 1440p output (1.5 texels a pixel) stays sharp. `0`: one bilinear tap, 1.2.4's way.
+pub(crate) fn area_filter() -> u32 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = crate::switch_on("LARP_PLANE_FILTER");
+        if !on {
+            tracing::info!("present planes: one bilinear tap for a plane larger than the picture (LARP_PLANE_FILTER=0)");
+        }
+        on
+    });
+    if on { 4 } else { 0 }
 }
 
 /// Whether a non-zero exposure offset is currently active.
@@ -118,12 +160,13 @@ pub fn exposure_status() -> String {
     }
 }
 
-/// Views of planes, in a heap of ours used as a ring: a view lasts until
-/// its list has run, and a present records one for each plane it draws.
-const VIEWS: u32 = 64;
+/// Views of planes, in a heap of ours used as a ring of pairs (`t0`, `t1`):
+/// a pair lasts until its list has run, and a present records one for each
+/// draw.
+const VIEWS: u32 = 128;
 
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
+/// signature, and a pipeline for each back buffer format and [`Mode`]
 /// (`None`: the host refused).
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -132,7 +175,16 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, Mode, Option<ID3D12PipelineState>)>>,
+}
+
+/// How a plane is drawn: in place of what is there, blended over it, or a
+/// base and an interface plane in one draw ([`fused`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Copy,
+    Blend,
+    Fused,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -157,7 +209,7 @@ impl Pass {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: 2,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -228,28 +280,29 @@ impl Pass {
         }
     }
 
-    /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    /// The pipeline that draws into a target of `format` as `mode` says.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, mode: Mode) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, mode)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, mode) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                tracing::warn!(error = %e, format = format.0, ?mode, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, mode, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, mode: Mode) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
+        let blend = mode == Mode::Blend;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let entry = if mode == Mode::Fused { s!("composite") } else { s!("texel") };
+        let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -357,6 +410,7 @@ fn ui_viewport(mut vp: D3D12_VIEWPORT, size: [u32; 2]) -> D3D12_VIEWPORT {
     vp
 }
 
+#[allow(clippy::too_many_arguments)] // the recording's state, passed as the caller has it
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -367,9 +421,25 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
-    let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    draw(&host.device, list, host.rtv(0, Some(back), None), size, format, plane, viewed, blend)
+}
+
+/// [`record`] into the render target view `target`.
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+) -> bool {
+    let Some(pass) = pass(device) else { return false };
+    let mode = if blend { Mode::Blend } else { Mode::Copy };
+    let Some(pipeline) = pass.pipeline(device, format, mode) else { return false };
+    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % (VIEWS / 2) * 2;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -380,11 +450,10 @@ pub(crate) fn record(
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let target = host.rtv(0, Some(back), None);
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+        device.CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
@@ -393,13 +462,14 @@ pub(crate) fn record(
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
+        let flags: u32 = area_filter()
+            | if hdr && blend {
+                2
+            } else if hdr {
+                1
+            } else {
+                0
+            };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
@@ -423,6 +493,79 @@ pub(crate) fn record(
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[vp]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+    true
+}
+
+/// `LARP_FUSED_COMPOSITE=1` (off by default; after NoneNameDev/SomeRandomGame,
+/// GPL-3.0-or-later): `base` stretched over all of `back` and `plane` blended
+/// over it in one draw, as [`record`] of each would leave it, where they cover
+/// the same place: no HDR output, no letterbox, the interface plane not put in
+/// a 16:9 place of its own. False, with nothing recorded, otherwise: the
+/// caller draws them one by one. Saves a full-screen pass where the base is
+/// drawn (not copied whole).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fused(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    base: (&ID3D12Resource, DXGI_FORMAT),
+    plane: (&ID3D12Resource, DXGI_FORMAT),
+) -> bool {
+    if !crate::perf_flags::fused_composite() || crate::hdr::hdr_active() || aspect_viewport(size).is_some() {
+        return false;
+    }
+    // SAFETY: a plain query of a live texture.
+    let source = unsafe { plane.0.GetDesc() };
+    let own_place = !crate::hud_layout::active()
+        && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]))
+        && source.Height > 0
+        && source.Width * 9 == u64::from(source.Height) * 16
+        && u64::from(size[0]) * 9 != u64::from(size[1]) * 16;
+    if own_place {
+        return false;
+    }
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format, Mode::Fused) else { return false };
+    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % (VIEWS / 2) * 2;
+    let view = |format| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let cpu = |n: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + n) * pass.step) as usize };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    let target = host.rtv(0, Some(back), None);
+    // SAFETY: an open list; a pair of slots of our heap; live resources and
+    // objects (the pass's own live as long as the process).
+    unsafe {
+        host.device.CreateShaderResourceView(base.0, Some(&view(base.1)), cpu(0));
+        crate::shows::wrote(cpu(0), Some(base.0), "as a fused pass's view of the base plane");
+        host.device.CreateShaderResourceView(plane.0, Some(&view(plane.1)), cpu(1));
+        crate::shows::wrote(cpu(1), Some(plane.0), "as a fused pass's view of the interface plane");
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&pass.root);
+        list.SetPipelineState(&pipeline);
+        list.SetGraphicsRootDescriptorTable(0, gpu);
+        let constants = [exposure_ev().exp2().to_bits(), crate::hdr::paper_white().to_bits(), area_filter()];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: size[0] as f32,
+            Height: size[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
@@ -456,10 +599,143 @@ mod tests {
         assert!((uw.Width - 2857.67).abs() < 1.0);
     }
 
+    /// `src` (`sw` x `sh`, RGBA8) drawn by [`draw`] over all of a `dw` x `dh` target on a real
+    /// device: the target's pixels.
+    fn drawn(sw: u32, sh: u32, src: &[[u8; 4]], dw: u32, dh: u32) -> Vec<[u8; 4]> {
+        use crate::host::transition;
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::Interface;
+        const PITCH: u32 = 256;
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        // SAFETY: plain object creation and recording on a device of this test; every
+        // resource lives past the wait for the list.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let committed = |heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES| {
+                let mut made: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made)
+                    .unwrap();
+                made.unwrap()
+            };
+            let buffer = |heap, state, rows: u32| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: u64::from(PITCH * rows),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                committed(heap, &desc, state)
+            };
+            let texture = |w: u32, h: u32, flags, state| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(w),
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                committed(D3D12_HEAP_TYPE_DEFAULT, &desc, state)
+            };
+            let placed = |buffer: &ID3D12Resource, w: u32, h: u32| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: w, Height: h, Depth: 1, RowPitch: PITCH },
+                    },
+                },
+            };
+            let whole = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, sh);
+            let mut data = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut data)).unwrap();
+            for (y, row) in src.chunks(sw as usize).enumerate() {
+                std::ptr::copy_nonoverlapping(row.as_ptr(), data.cast::<u8>().add(y * PITCH as usize).cast(), row.len());
+            }
+            upload.Unmap(0, None);
+            let plane = texture(sw, sh, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            list.CopyTextureRegion(&whole(&plane), 0, 0, 0, &placed(&upload, sw, sh), None);
+            list.ResourceBarrier(&[transition(&plane, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+            let target = texture(dw, dh, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            let views: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+                .unwrap();
+            let rtv = views.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&target, None, rtv);
+            assert!(draw(&device, &list, rtv, [dw, dh], format, &plane, format, false), "drawn");
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, dh);
+            list.CopyTextureRegion(&placed(&readback, dw, dh), 0, 0, 0, &whole(&target), None);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            let waited = WaitForSingleObject(event, 10_000);
+            let _ = CloseHandle(event);
+            assert_eq!(waited, WAIT_OBJECT_0, "the list did not finish in 10 s");
+            let mut data = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut data)).unwrap();
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), (PITCH * dh) as usize);
+            let out = (0..dh)
+                .flat_map(|y| (0..dw).map(move |x| (y * PITCH + x * 4) as usize))
+                .map(|i| [rows[i], rows[i + 1], rows[i + 2], rows[i + 3]])
+                .collect();
+            readback.Unmap(0, None);
+            out
+        }
+    }
+
+    /// The 4K UI plane on a 1440p output is 1.5 texels a pixel: one lit texel column, at each
+    /// place in the 3-texel period, must reach the picture with about its share (2/3; one
+    /// bilinear tap gave the middle one 1/2 and the others 3/4). 2:1 (1080p) is the 2x2
+    /// average as before, and 1:1 (the base plane drawn) is the plane itself.
+    #[test]
+    #[ignore = "needs a D3D12 hardware device: cargo test -p larp-gpu --lib -- --ignored planes --test-threads=1"]
+    fn a_larger_plane_is_averaged_over_each_pixel_on_a_real_device() {
+        let (black, white) = ([0, 0, 0, 255], [255, 255, 255, 255]);
+        let column = |w: u32, h: u32, lit: u32| -> Vec<[u8; 4]> {
+            (0..w * h).map(|i| if i % w == lit { white } else { black }).collect()
+        };
+        for lit in 3..6 {
+            let out = drawn(12, 6, &column(12, 6, lit), 8, 4);
+            // The lit texel's weight over one output row (12 texels into 8 pixels: 2/3 each).
+            let share = out[8..16].iter().map(|p| f64::from(p[0]) / 255.0).sum::<f64>();
+            assert!((0.6..=0.73).contains(&share), "column {lit} at 1.5:1 weighs {share:.3} ({:?})", &out[8..16]);
+        }
+        let out = drawn(8, 8, &column(8, 8, 2), 4, 4);
+        assert!(out[4..8].iter().map(|p| p[0]).eq([0, 127, 0, 0]) || out[4..8].iter().map(|p| p[0]).eq([0, 128, 0, 0]), "2:1 {:?}", &out[4..8]);
+        let src: Vec<[u8; 4]> = (0..16u8).map(|i| [i * 16, 255 - i * 16, i * 7, 255]).collect();
+        assert_eq!(drawn(4, 4, &src, 4, 4), src, "1:1 is the plane itself");
+    }
+
     #[test]
     fn pq_and_scrgb_plane_shader_compiles_with_fxc() {
         use windows::core::s;
         assert!(crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).is_ok());
         assert!(crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).is_ok());
+        assert!(crate::host::compile(SOURCE, s!("composite"), s!("ps_5_1")).is_ok());
     }
 }

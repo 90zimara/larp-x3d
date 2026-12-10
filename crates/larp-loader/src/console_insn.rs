@@ -422,13 +422,22 @@ impl Regions {
     };
 
     /// The end of a remembered region that holds `at`; each answer is one of
-    /// the region's [`REGION_USES`].
-    fn find(&mut self, at: u64) -> Option<u64> {
+    /// the region's [`REGION_USES`], unless `keep` (`LARP_REGION_KEEP=1`):
+    /// then a region is remembered until another takes its slot. That is
+    /// safe because the answer never decides whether a line is written, only
+    /// how many lines one exception zeroes: when it declines, the caller
+    /// (`crash.rs`) writes the same 64 bytes at the line itself, and a write
+    /// into memory that may not be written faults as any write of the
+    /// title's does. Forgetting after a count made the thread wait for a
+    /// `VirtualQuery` (milliseconds in the title's large heaps) now and then.
+    fn find(&mut self, at: u64, keep: bool) -> Option<u64> {
         let slot = self
             .slots
             .iter_mut()
             .find(|(start, end, uses)| *uses > 0 && *start <= at && at < *end)?;
-        slot.2 -= 1;
+        if !keep {
+            slot.2 -= 1;
+        }
         Some(slot.1)
     }
 
@@ -480,6 +489,23 @@ impl Answers {
 thread_local! {
     static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
     static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
+}
+
+/// `LARP_REGION_KEEP=1` (test switch, default off): a remembered writable
+/// region does not expire after [`REGION_USES`] answers (see
+/// [`Regions::find`]). Read by [`read_switches`], not in the handler: reading
+/// the environment allocates.
+static REGION_KEEP: AtomicBool = AtomicBool::new(false);
+
+/// Reads this module's switches; call once before running title code.
+pub fn read_switches() {
+    let keep = std::env::var_os("LARP_REGION_KEEP").is_some_and(|v| v == "1");
+    REGION_KEEP.store(keep, Relaxed);
+    if keep {
+        tracing::info!(
+            "LARP_REGION_KEEP=1: remembered writable regions do not expire (no VirtualQuery every {REGION_USES} answers)"
+        );
+    }
 }
 
 /// Exceptions handled (diagnostics).
@@ -753,9 +779,10 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 /// thread remembers no such region.
 #[cfg(windows)]
 fn writable_end(at: u64) -> Option<u64> {
+    let keep = REGION_KEEP.load(Relaxed);
     let remembered = REGIONS.try_with(|r| {
         let mut regions = r.get();
-        let end = regions.find(at);
+        let end = regions.find(at, keep);
         r.set(regions);
         end
     });
@@ -1068,6 +1095,42 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LARP_REGION_KEEP=1`: a region remembered once answers every question
+    /// inside it, however many there are; off, it is forgotten after
+    /// [`REGION_USES`] answers.
+    #[test]
+    fn a_kept_region_does_not_expire() {
+        let mut regions = Regions::EMPTY;
+        regions.remember(0x1000, 0x2000);
+        for _ in 0..(REGION_USES as usize * 2 + 10) {
+            assert_eq!(regions.find(0x1000, true), Some(0x2000));
+        }
+        let mut regions = Regions::EMPTY;
+        regions.remember(0x1000, 0x2000);
+        for _ in 0..REGION_USES {
+            assert_eq!(regions.find(0x1000, false), Some(0x2000));
+        }
+        assert_eq!(regions.find(0x1000, false), None);
+    }
+
+    /// The answer is the region's own, kept or not, and a fifth region takes
+    /// the oldest slot.
+    #[test]
+    fn a_kept_region_answers_only_inside_itself() {
+        let mut regions = Regions::EMPTY;
+        regions.remember(0x1000, 0x2000);
+        assert_eq!(regions.find(0x0fff, true), None);
+        assert_eq!(regions.find(0x1fff, true), Some(0x2000));
+        assert_eq!(regions.find(0x2000, true), None);
+        regions.remember(0x3000, 0x4000);
+        regions.remember(0x5000, 0x6000);
+        regions.remember(0x7000, 0x8000);
+        regions.remember(0x9000, 0xa000);
+        assert_eq!(regions.find(0x1000, true), None);
+        assert_eq!(regions.find(0x3000, true), Some(0x4000));
+        assert_eq!(regions.find(0x9000, true), Some(0xa000));
+    }
 
     /// The bit-field rules of AMD's manual (EXTRQ, INSERTQ): length and index
     /// six bits each, a length of 0 meaning 64, the field moved to bit 0 and

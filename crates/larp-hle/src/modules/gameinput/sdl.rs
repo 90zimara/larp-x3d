@@ -31,7 +31,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -111,8 +111,10 @@ pub(super) fn release() {
 }
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
-const BUTTONS: [(c_int, u32); 14] = [
+/// our bit for it. Not given to the title: guide, paddles, misc. The touchpad's
+/// press is View, as on the PlayStation version (it opens the map) and as the
+/// DualSense's own reader has it (`playstation.rs`, "touchpad click"; owner 12-08).
+const BUTTONS: [(c_int, u32); 15] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
@@ -127,6 +129,7 @@ const BUTTONS: [(c_int, u32); 14] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
+    (20, VIEW), // touchpad press: the map
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
@@ -251,6 +254,17 @@ impl Api {
     }
 }
 
+/// Whether SDL's pad of type `kind` named `name` is a DualSense or DualShock 4 (by its type, or by its name when
+/// SDL reads it without its own Sony driver).
+fn playstation_pad(kind: c_int, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    kind == TYPE_PS4
+        || kind == TYPE_PS5
+        || ["dualsense", "dualshock", "ps4 controller", "ps5 controller", "wireless controller"]
+            .iter()
+            .any(|word| name.contains(word))
+}
+
 /// A C string of SDL's, or "" for none.
 ///
 /// # Safety
@@ -272,6 +286,8 @@ struct Snapshot {
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
+    /// A DualSense or DualShock 4 (by SDL's type or name), for the button prompts (`lastused`).
+    playstation: bool,
 }
 
 /// Between the thread and the source.
@@ -282,19 +298,43 @@ struct Shared {
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
 }
 
-/// The source: SDL's pads, the keyboard as with XInput.
+/// The source: SDL's pads, the keyboard as with XInput; with `LARP_DS_HID` (on by default) the
+/// PlayStation pads from larp's own HID reader in the slots SDL leaves empty.
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    /// The HID reader's pads (`LARP_DS_HID`, on by default), read at slot 0's poll.
+    hid: Vec<(u64, PadState)>,
 }
+
+/// The HID reader's pad id in each slot (`u64::MAX`: none), for the rumble.
+static HID_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let Some(pad) = lock(&self.shared.pads)[slot] else {
+        let hid_first = super::playstation::hid_first();
+        if hid_first && slot == 0 {
+            self.hid = super::playstation::pads();
+        }
+        let pads = *lock(&self.shared.pads);
+        let Some(pad) = pads[slot] else {
             self.packets.gone(slot);
+            // `LARP_DS_HID` (on by default; `0` gives them to SDL): the HID reader's pads fill the
+            // slots SDL leaves empty, in their order.
+            if hid_first {
+                let empty_before = (0..slot).filter(|&i| pads[i].is_none()).count();
+                if let Some(&(id, state)) = self.hid.get(empty_before) {
+                    HID_SLOT_IDS[slot].store(id, Ordering::Relaxed);
+                    super::lastused::note_slot(slot, true);
+                    return Some(state);
+                }
+            }
+            HID_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
             return None;
         };
+        HID_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        super::lastused::note_slot(slot, pad.playstation);
         Some(pad.state)
     }
 
@@ -305,7 +345,14 @@ impl Source for Sdl {
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        Box::new(move |slot, low, high| {
+            let hid = HID_SLOT_IDS[slot].load(Ordering::Relaxed);
+            if hid != u64::MAX {
+                super::playstation::rumble(hid, low, high);
+                return;
+            }
+            lock(&shared.rumble)[slot] = Some((low, high));
+        })
     }
 }
 
@@ -330,6 +377,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                hid: Vec::new(),
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -351,6 +399,13 @@ fn sdl() -> Result<(Api, String), String> {
         (api.set_main_ready)();
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
+        }
+        // `LARP_DS_HID` (on by default; `0` gives them to SDL): SDL's own DualSense and DualShock 4
+        // drivers off, so SDL writes nothing to these pads (the HID reader drives them); [`Thread::plug`] leaves them out too.
+        if super::playstation::hid_first() {
+            for name in [c"SDL_JOYSTICK_HIDAPI_PS5", c"SDL_JOYSTICK_HIDAPI_PS4"] {
+                (api.set_hint)(name.as_ptr(), c"0".as_ptr());
+            }
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
@@ -380,6 +435,8 @@ struct Pad {
     name: String,
     /// Its `SDL_GamepadType`.
     kind: c_int,
+    /// A DualSense or DualShock 4 ([`playstation_pad`]).
+    playstation: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -618,6 +675,22 @@ impl Thread<'_> {
             if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
                 continue;
             }
+            // `LARP_DS_HID` (on by default; `0` gives them to SDL): a DualSense or DualShock 4 is
+            // the HID reader's (`playstation`), never SDL's.
+            if super::playstation::hid_first() {
+                // SAFETY: an id SDL listed; its name or null.
+                let (kind, name) = unsafe {
+                    ((self.api.get_gamepad_type_for_id)(id), text((self.api.get_gamepad_name_for_id)(id)))
+                };
+                if playstation_pad(kind, &name) {
+                    tracing::info!(
+                        kind = type_word(kind),
+                        "host pads: left to larp's HID reader (LARP_DS_HID=0 gives it to SDL): {name}"
+                    );
+                    self.refused.push(id);
+                    continue;
+                }
+            }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
                 return;
             };
@@ -636,17 +709,26 @@ impl Thread<'_> {
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             // SAFETY: an open gamepad.
             let kind = unsafe { (self.api.get_gamepad_type)(gamepad) };
+            // SAFETY: an open gamepad.
+            let link = match unsafe { (self.api.get_gamepad_connection_state)(gamepad) } {
+                1 => "usb",
+                2 => "bluetooth",
+                _ => "unknown",
+            };
             tracing::info!(
                 slot,
                 kind = type_word(kind),
+                link,
                 "host pads: connected (SDL): {name}"
             );
             let raw = Raw::read(&self.api, gamepad);
+            let playstation = playstation_pad(kind, &name);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 kind,
+                playstation,
                 raw,
                 rumble: None,
                 triggers: Default::default(),
@@ -659,6 +741,7 @@ impl Thread<'_> {
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
+                playstation,
             });
         }
     }
@@ -673,11 +756,16 @@ impl Thread<'_> {
             let raw = Raw::read(&self.api, pad.gamepad);
             if raw != pad.raw {
                 pad.raw = raw;
+                if pad.kind == TYPE_PS5 || pad.kind == TYPE_PS4 {
+                    let state = raw.state();
+                    super::playstation::set_left_stick(state.left_x, state.left_y);
+                }
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
+                    playstation: pad.playstation,
                 });
             }
         }
@@ -703,10 +791,13 @@ impl Thread<'_> {
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
                 .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
+            let Some(speeds) = asked[slot].or(held) else {
                 continue;
             };
             let stop = speeds == (0, 0);
+            // A PlayStation pad: the DualSense page's motor share and quiet menus.
+            let (low, high) =
+                if pad.kind == TYPE_PS5 || pad.kind == TYPE_PS4 { super::playstation::motors(speeds) } else { speeds };
             // SAFETY: an open gamepad.
             let sent = unsafe {
                 (self.api.rumble_gamepad)(
@@ -922,5 +1013,19 @@ fn pump() {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn playstation_pads_are_known_by_type_or_name() {
+        use super::{TYPE_PS4, TYPE_PS5, playstation_pad};
+        assert!(playstation_pad(TYPE_PS5, ""));
+        assert!(playstation_pad(TYPE_PS4, "x"));
+        assert!(playstation_pad(1, "DualSense Wireless Controller"));
+        assert!(playstation_pad(0, "PS4 Controller"));
+        assert!(!playstation_pad(3, "Xbox Series X Controller"));
+        assert!(!playstation_pad(1, "8BitDo Pro 2"));
     }
 }

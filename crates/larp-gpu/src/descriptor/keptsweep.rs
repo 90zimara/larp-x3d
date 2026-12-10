@@ -71,9 +71,7 @@ pub(crate) fn sweep() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .list
-            .iter()
-            .map(|&(_, g)| g)
-            .collect();
+            .generations();
         // Read after the generations: an entry released by then was released
         // before every list given a later serial was live.
         *pending = Some((super::stage::order_serial(), generations));

@@ -50,6 +50,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
+mod lpt;
+
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
 
@@ -111,21 +113,97 @@ impl Live {
 /// title clears a record it allocates, and so are they then.
 static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
 
+/// `LARP_CELL_CACHE=1` (test switch, default off): [`track_cell`] and
+/// [`shadow_view`] look in a per-thread direct-mapped cache first and keep
+/// their maps in [`SHARDS`] locks ([`TRACK_SHARDS`], [`SHADOW_SHARDS`])
+/// instead of one ([`TRACK`], [`SHADOW_VIEWS`]): every recording thread asks
+/// on every texture state and shadow view it touches, and they all queued
+/// on one lock. Set before the hooks are placed and never changed, so both
+/// sides of a record (its cells, their clearing) use the same maps. What is
+/// cached cannot go stale: a record's cells and a view are leaked, never
+/// freed, and a record's clearing zeroes its cells in place.
+static CELL_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The locks the maps are split over with [`CELL_CACHE`].
+const SHARDS: usize = 64;
+/// The slots of a thread's cache of record cells (a power of two).
+const TRACK_SLOTS: usize = 2048;
+/// The slots of a thread's cache of shadow views (a power of two).
+const SHADOW_SLOTS: usize = 512;
+
+type Cells = &'static [std::sync::atomic::AtomicU64; 6];
+static TRACK_SHARDS: [std::sync::RwLock<Option<std::collections::HashMap<usize, Cells>>>; SHARDS] = [const { std::sync::RwLock::new(None) }; SHARDS];
+static SHADOW_SHARDS: [std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>>; SHARDS] = [const { std::sync::RwLock::new(None) }; SHARDS];
+
+thread_local! {
+    /// A thread's cached record cells, by the record's [`spread`] (record, cells).
+    static TRACK_CACHE: std::cell::RefCell<Vec<(usize, Option<Cells>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A thread's cached shadow views, by the key's [`spread_key`] (key, view; 0: empty).
+    static SHADOW_CACHE: std::cell::RefCell<Vec<((usize, usize, usize), usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Mixes an address so that addresses a power of two apart (records 1 or 4
+/// KiB apart) spread over the shards and cache slots instead of meeting in
+/// the low bits.
+fn spread(x: usize) -> usize {
+    let h = (x >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ (h >> 32) ^ (h >> 16)
+}
+
+/// [`spread`] for a shadow view's key.
+fn spread_key((row, thread, index): (usize, usize, usize)) -> usize {
+    let h = (spread(row) ^ thread.wrapping_mul(0x517C_C1B7_2722_0A95)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ index;
+    h ^ (h >> 32) ^ (h >> 16)
+}
+
+/// Record `entry`'s cells, made the first time it is asked for, in `map`.
+/// (The `*` takes the `'static` cells out of the guard's borrow: without it
+/// they would live only as long as the guard.)
+#[allow(clippy::explicit_auto_deref)]
+fn cells_in(map: &std::sync::RwLock<Option<std::collections::HashMap<usize, Cells>>>, entry: usize) -> Cells {
+    if let Some(cells) = map.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied()) {
+        return cells;
+    }
+    let mut map = map.write().unwrap_or_else(|e| e.into_inner());
+    *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
+}
+
+/// Record `entry`'s cells through this thread's cache and the shards
+/// ([`CELL_CACHE`]).
+fn cells_cached(entry: usize) -> Cells {
+    let h = spread(entry);
+    let shard = || cells_in(&TRACK_SHARDS[h % SHARDS], entry);
+    TRACK_CACHE
+        .try_with(|cache| {
+            let Ok(mut cache) = cache.try_borrow_mut() else { return shard() };
+            if cache.is_empty() {
+                cache.resize(TRACK_SLOTS, (0, None));
+            }
+            let slot = &mut cache[h % TRACK_SLOTS];
+            if slot.0 == entry
+                && let Some(cells) = slot.1
+            {
+                return cells;
+            }
+            let cells = shard();
+            *slot = (entry, Some(cells));
+            cells
+        })
+        .unwrap_or_else(|_| shard())
+}
+
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
-    }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    let cells = if CELL_CACHE.load(Ordering::Relaxed) { cells_cached(entry) } else { cells_in(&TRACK, entry) };
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let map = if CELL_CACHE.load(Ordering::Relaxed) { &TRACK_SHARDS[spread(entry) % SHARDS] } else { &TRACK };
+    if let Some(cells) = map.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -149,16 +227,43 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let view = if CELL_CACHE.load(Ordering::Relaxed) { view_cached(key) } else { view_in(&SHADOW_VIEWS, key) };
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
     }
     view
+}
+
+/// The view for `key`, made the first time it is asked for, in `map`.
+fn view_in(map: &std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>>, key: (usize, usize, usize)) -> usize {
+    if let Some(view) = map.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied()) {
+        return view;
+    }
+    let mut map = map.write().unwrap_or_else(|e| e.into_inner());
+    *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+}
+
+/// The view for `key` through this thread's cache and the shards
+/// ([`CELL_CACHE`]).
+fn view_cached(key: (usize, usize, usize)) -> usize {
+    let h = spread_key(key);
+    let shard = || view_in(&SHADOW_SHARDS[h % SHARDS], key);
+    SHADOW_CACHE
+        .try_with(|cache| {
+            let Ok(mut cache) = cache.try_borrow_mut() else { return shard() };
+            if cache.is_empty() {
+                cache.resize(SHADOW_SLOTS, ((0, 0, 0), 0));
+            }
+            let slot = &mut cache[h % SHADOW_SLOTS];
+            if slot.0 == key && slot.1 != 0 {
+                return slot.1;
+            }
+            let view = shard();
+            *slot = (key, view);
+            view
+        })
+        .unwrap_or_else(|_| shard())
 }
 
 unsafe extern "C" {
@@ -438,7 +543,13 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    if !lpt::installed() {
+        return original(list, b, c, d);
+    }
+    let result = original(list, b, c, d);
+    // Wakes `LARP_SUBRENDER_LPT` still holds (a batch that never reached the ring's lock).
+    lpt::flush();
+    result
 }
 
 /// The function of `reset` as it was.
@@ -673,6 +784,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             return;
         }
     };
+    if std::env::var_os("LARP_CELL_CACHE").is_some_and(|v| v == "1") {
+        CELL_CACHE.store(true, Ordering::Relaxed);
+        tracing::info!("LARP_CELL_CACHE=1: recording threads' record cells and shadow views through a per-thread cache and {SHARDS} locks");
+    }
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
     tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
     let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
@@ -684,9 +799,13 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
+        Ok(replayed) => {
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            );
+            // `LARP_SUBRENDER_LPT`, `LARP_LIGHTING_BOOST` (off): need the detour of `frame_run_render_phases` above.
+            lpt::install(s, base);
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }
@@ -798,4 +917,55 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `LARP_CELL_CACHE`: a record's cells are the same through the cache,
+    /// on any thread, and a clearing zeroes what the cache hands out.
+    #[test]
+    fn cached_cells_are_stable_and_cleared_in_place() {
+        let entry = 0x1000_2040usize;
+        let a = cells_cached(entry);
+        let b = cells_cached(entry);
+        assert!(std::ptr::eq(a, b));
+        a[3].store(0xDEAD_BEEF, Ordering::Relaxed);
+        // What `track_made` does with the switch on.
+        if let Some(cells) = TRACK_SHARDS[spread(entry) % SHARDS].read().unwrap().as_ref().and_then(|m| m.get(&entry)) {
+            cells.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+        }
+        assert_eq!(b[3].load(Ordering::Relaxed), 0);
+        let other = std::thread::spawn(move || cells_cached(entry) as *const _ as usize).join().unwrap();
+        assert_eq!(other, a as *const _ as usize);
+        // Two records in one cache slot each keep their own cells.
+        let c = cells_cached(entry + 0x10_0000);
+        assert!(!std::ptr::eq(a, c));
+        assert!(std::ptr::eq(cells_cached(entry), a));
+    }
+
+    /// A shadow view's slot is reused, and distinct keys get distinct views.
+    #[test]
+    fn cached_views_are_stable() {
+        let v1 = view_cached((0x5000, 5, 0));
+        assert_eq!(view_cached((0x5000, 5, 0)), v1);
+        assert_ne!(view_cached((0x5000, 6, 0)), v1);
+        assert_ne!(view_cached((0x5000, 5, 1)), v1);
+        assert_eq!(view_cached((0x5000, 5, 0)), v1);
+    }
+
+    /// Records 4 KiB apart spread over the shards and cache slots.
+    #[test]
+    fn spread_separates_power_of_two_addresses() {
+        let mut shards = std::collections::HashSet::new();
+        let mut slots = std::collections::HashSet::new();
+        for i in 0..64usize {
+            let h = spread(0x1_0000_0000 + i * 4096);
+            shards.insert(h % SHARDS);
+            slots.insert(h % TRACK_SLOTS);
+        }
+        assert!(shards.len() >= 32, "{}", shards.len());
+        assert!(slots.len() >= 56, "{}", slots.len());
+    }
 }

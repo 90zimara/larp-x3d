@@ -1,5 +1,7 @@
 //! Mouse and keyboard as a pad, from `bindings.ini` (`LARP_MNK_BINDINGS`,
-//! the file's path; unset or a file that does not read: off). Ported from
+//! the file's path; unset or a file that does not read: off). The package
+//! ships one beside `larp.exe` (`bindings.txt` here), the launcher's
+//! "Simple controller layout" (1.3; controls.ini stays the default). Ported from
 //! Darner's `mnk.rs` (v2026.12.04.01): keys and mouse buttons press the
 //! pad's buttons, triggers and left stick as the file binds them; the
 //! mouse's motion is the right stick (the cursor kept at the window's
@@ -185,9 +187,26 @@ impl Default for AimSettings {
     }
 }
 
-/// The native look's settings; `None` while mouse and keyboard is off.
+/// The native look's settings; `None` while mouse and keyboard is off. Its sensitivity is the
+/// file's times the settings file's look row ([`look_sensitivity`]).
 pub(crate) fn aim_settings() -> Option<AimSettings> {
-    config().map(|b| b.aim)
+    config().map(|b| AimSettings { sensitivity: Some(look_sensitivity()), ..b.aim })
+}
+
+/// The 1:1 look's radians a mouse count: the file's `AimSensitivity` (the look hook's default
+/// without one) times the launcher's and F10's look sensitivity (1 at default: the file's own).
+pub(crate) fn look_sensitivity() -> f32 {
+    look_rate(config().and_then(|b| b.aim.sensitivity), super::mouse::bindings_sens(0))
+}
+
+fn look_rate(file: Option<f32>, look: f32) -> f32 {
+    file.unwrap_or(crate::mouselook::DEFAULT_SENS) * look
+}
+
+/// The mouse as the right stick (menus, the weapon wheel, `NativeAim = 0`): the file's
+/// `Sensitivity` times the look row and the situation's row (1 and 1 at default).
+fn stick_rate(file: f32, look: f32, situation: f32) -> f32 {
+    file * look * situation
 }
 
 fn flag(input: &str) -> Option<bool> {
@@ -309,7 +328,7 @@ fn config() -> Option<&'static Bindings> {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "bindings.ini ({}) not used, it does not read: {e}; controls.ini's keyboard and mouse instead (1:1 look). Clear the launcher's Folders > Mouse and keys row",
+                        "bindings.ini ({}) not used, it does not read: {e}; controls.ini's keyboard and mouse instead (1:1 look). Set the launcher's Folders > Mouse and keys row to its default or controls.ini",
                         std::path::Path::new(&file).display()
                     );
                     None
@@ -465,7 +484,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
-        crate::mouselook::set_captured(hwnd, false);
+        capture(hwnd, false);
         *m = Mouse::default();
         *wheel() = Wheel::default();
         return Some(PadState::default());
@@ -475,9 +494,10 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     }
     // The title's look takes the mouse 1:1 in the world; on its menus the
     // cursor is free, and on the weapon wheel the mouse is the stick.
-    let native = crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none();
-    crate::mouselook::set_captured(hwnd, native);
-    let native = native && !crate::mouselook::radial_wheel_active();
+    // As this poll read them (`mouselook::refresh_ui_state`).
+    let native = crate::mouselook::installed() && !crate::mouselook::menu_now();
+    capture(hwnd, native);
+    let native = native && !crate::mouselook::wheel_now();
     let now = Instant::now();
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
     if native {
@@ -492,7 +512,8 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         let displacement = recenter(hwnd, m.centered);
         let delta = if m.centered { displacement.unwrap_or_default() } else { [0, 0] };
         m.centered = displacement.is_some();
-        m.update_look(delta, now, elapsed, b.sensitivity);
+        let sensitivity = stick_rate(b.sensitivity, super::mouse::bindings_sens(0), super::look_scale());
+        m.update_look(delta, now, elapsed, sensitivity);
         m.last = Some(now);
     }
     // The mouse buttons held now, a bit per virtual key.
@@ -525,22 +546,35 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         _ => key_held(keys, vk),
     };
     let axes = b.axes.each_ref().map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+    // The look's situation for its sensitivity rows: aiming while the left trigger's keys are held.
+    super::mouse::note_bindings_situation(axes[0] != 0.0);
     let moving = axes[2..6].iter().any(|a| *a != 0.0);
     let sprint_wanted = ui == UiMode::None && moving && b.sprint.iter().copied().any(held);
     let sprint_buttons = lock_sprint().step(sprint_wanted, now, b.sprint_mode);
+    // The keys' sticks within the circle: a diagonal no stronger than a straight push (`binds::within_circle`).
+    let left = super::binds::within_circle([axes[3] - axes[2], axes[5] - axes[4]]);
+    let look = super::binds::within_circle([axes[7] - axes[6], axes[9] - axes[8]]);
     Some(PadState {
         buttons: b.buttons.iter().filter(|(vk, _)| held(*vk)).fold(ui_pad.buttons, |v, (_, bit)| v | bit)
             | sprint_buttons,
         left_trigger: axes[0].max(ui_pad.left_trigger),
         right_trigger: axes[1].max(ui_pad.right_trigger),
-        left_x: axes[3] - axes[2],
-        left_y: axes[5] - axes[4],
+        left_x: left[0],
+        left_y: left[1],
         // The look keys over the mouse while one is held.
-        right_x: if axes[7] - axes[6] != 0.0 { axes[7] - axes[6] } else { m.stick[0] },
-        right_y: if axes[9] - axes[8] != 0.0 { axes[9] - axes[8] } else { m.stick[1] },
+        right_x: if look[0] != 0.0 { look[0] } else { m.stick[0] },
+        right_y: if look[1] != 0.0 { look[1] } else { m.stick[1] },
     })
 }
 
+
+/// The look's capture (`crate::mouselook::set_captured`, each poll), a line when it changes.
+fn capture(hwnd: HWND, on: bool) {
+    if crate::mouselook::captured() != on {
+        tracing::info!("input: mouse {} (bindings.ini)", if on { "captured" } else { "let go" });
+    }
+    crate::mouselook::set_captured(hwnd, on);
+}
 
 /// Whether `vk` is held in `keys`. The poll reports Shift, Ctrl and Alt by
 /// side only (`0xA0`..=`0xA5`, as devices do), so their generic keys
@@ -629,6 +663,10 @@ fn lock_sprint() -> MutexGuard<'static, Sprint> {
     SPRINT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The `hide_cursor` option (F10, World; Skodar's): no cursor over the game's window at all
+/// times, in its menus, its map and F10 too.
+pub(crate) static HIDE_CURSOR: AtomicBool = AtomicBool::new(false);
+
 /// The mouse was the menus' at the last poll.
 static UI_WAS_ON: AtomicBool = AtomicBool::new(false);
 /// Mouse buttons held since a menu let the mouse go: ignored until let go.
@@ -639,6 +677,13 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // Focus lines, raw input registered again on a focus gain or when it went quiet (`kbmwatch`).
+    super::kbmwatch::window_message(hwnd, message, wparam, lparam);
+    if message == wm::WM_SETCURSOR && (lparam & 0xFFFF) as u32 == wm::HTCLIENT && HIDE_CURSOR.load(Relaxed) {
+        // SAFETY: a plain Win32 call on the window's thread.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return Some(1);
+    }
     // A pad in use and the window fullscreen: no cursor (`padcursor`, pad_hides_cursor).
     if let Some(answer) = super::padcursor::window_message(hwnd, message, lparam) {
         return Some(answer);
@@ -677,4 +722,72 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bindings the package ships as `bin\bindings.ini` (the launcher's simple controller layout, 1.3).
+    const SHIPPED: &str = include_str!("bindings.txt");
+
+    fn keys_of(b: &Bindings, bit: u32) -> Vec<u8> {
+        b.buttons.iter().filter(|(_, at)| *at == bit).map(|(vk, _)| *vk).collect()
+    }
+
+    fn axis(b: &Bindings, name: &str) -> Vec<u8> {
+        b.axes[AXES.iter().position(|n| *n == name).unwrap()].clone()
+    }
+
+    #[test]
+    fn the_shipped_bindings_read_whole() {
+        let b = parse(SHIPPED).expect("the shipped bindings.ini reads");
+        assert!((b.sensitivity - 0.135).abs() < 1e-6, "Sensitivity = 0.135, got {}", b.sensitivity);
+        // Every button line, for the game's default control scheme (1.3): A (jump) Space and Enter, B
+        // (crouch) Ctrl and Backspace, X (melee, reload) R, RS the middle button (Mouse3), the D-pad the arrows.
+        assert_eq!(keys_of(&b, A), [32, 13]);
+        assert_eq!(keys_of(&b, B), [17, 8]);
+        assert_eq!(keys_of(&b, X), [b'R']);
+        assert_eq!(keys_of(&b, Y), [b'F']);
+        assert_eq!(keys_of(&b, LEFT_SHOULDER), [9]);
+        assert_eq!(keys_of(&b, RIGHT_SHOULDER), [b'Q']);
+        assert_eq!(keys_of(&b, LEFT_STICK), [b'H']);
+        assert_eq!(keys_of(&b, RIGHT_STICK), [4]);
+        assert_eq!(keys_of(&b, MENU), [27]);
+        assert_eq!(keys_of(&b, VIEW), [b'V']);
+        assert_eq!([keys_of(&b, UP), keys_of(&b, DOWN), keys_of(&b, LEFT), keys_of(&b, RIGHT)], [[38], [40], [37], [39]]);
+        assert_eq!(b.buttons.len(), 16);
+        // The triggers on the mouse buttons, WASD the left stick, I K J L the right stick; Shift sprints (the
+        // left stick clicked as the player starts moving: the default scheme's run).
+        assert_eq!(axis(&b, "RT"), [1]);
+        assert_eq!(axis(&b, "LT"), [2]);
+        assert_eq!([axis(&b, "MoveUp"), axis(&b, "MoveDown"), axis(&b, "MoveLeft"), axis(&b, "MoveRight")].concat(), b"WSAD");
+        assert_eq!([axis(&b, "LookUp"), axis(&b, "LookDown"), axis(&b, "LookLeft"), axis(&b, "LookRight")].concat(), b"IKJL");
+        assert_eq!(b.sprint, [16]);
+        assert_eq!(b.sprint_mode, SprintMode::Click);
+        // No NativeAim, AimSensitivity, InvertY or MenuMouse lines: the 1:1 look at its defaults.
+        assert!(b.aim.native && b.aim.menus && !b.aim.invert_y);
+        assert_eq!(b.aim.sensitivity, None);
+    }
+
+    #[test]
+    fn the_sensitivity_rows_scale_the_files_look() {
+        let d = crate::mouselook::DEFAULT_SENS;
+        // At 1.0 (the rows' default) exactly the file's: the shipped file has no AimSensitivity.
+        let shipped = parse(SHIPPED).unwrap();
+        assert_eq!(look_rate(shipped.aim.sensitivity, 1.0), d);
+        assert_eq!(look_rate(Some(0.003), 1.0), 0.003);
+        assert_eq!(stick_rate(shipped.sensitivity, 1.0, 1.0), shipped.sensitivity);
+        // Else times the look row, and the stick times the situation's row too.
+        assert_eq!(look_rate(None, 2.0), 2.0 * d);
+        assert_eq!(look_rate(Some(0.003), 0.5), 0.0015);
+        assert_eq!(stick_rate(0.135, 2.0, 1.0), 0.27);
+        assert_eq!(stick_rate(0.1, 0.5, 2.0), 0.1);
+    }
+
+    #[test]
+    fn a_line_that_does_not_read_says_so() {
+        assert_eq!(parse("A = Shift\nRS = Mouse9\n").err().as_deref(), Some("line 2: RS = Mouse9"));
+        assert_eq!(parse("Jump = Space").err().as_deref(), Some("line 1: Jump = Space"));
+    }
 }

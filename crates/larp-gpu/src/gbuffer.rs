@@ -17,7 +17,7 @@
 //! ray reconstruction.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::object::This;
 
@@ -83,8 +83,8 @@ pub(crate) fn watching() -> bool {
     WATCHING.load(Relaxed)
 }
 
-/// The last G-buffer bound: the title resources in the guide slots, whether
-/// the albedo target was bound sRGB, its size and the frame.
+/// A G-buffer bound: the title resources in the guide slots, whether the
+/// albedo target was bound sRGB, its size and the frame.
 struct Seen {
     slots: [usize; 3],
     albedo_srgb: bool,
@@ -92,7 +92,25 @@ struct Seen {
     frame: u64,
 }
 
-static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+/// The G-buffers bound lately, one per size, the newest last. The title also
+/// binds a smaller set of the G-buffer's formats on some frames (#214: in
+/// the first seconds of the world, after a cut-scene); taken as the last one
+/// bound it put ray reconstruction off for that frame.
+static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+const SIZES_KEPT: usize = 4;
+
+/// Forgets the G-buffers seen (`LARP_RR_FIXES=reset`: at the title's frame reset and its upscaler
+/// context's making and end).
+pub(crate) fn clear() {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// `LARP_RR_GBUFFER_BY_SIZE=0`: only the last G-buffer bound is a guide (as
+/// before #214).
+fn by_size() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RR_GBUFFER_BY_SIZE").map_or(true, |v| v.trim() != "0"))
+}
 
 /// Render targets were bound (`crate::draw`): `formats` as [`is_gbuffer`]
 /// takes them, `slots` the title's resources in the colour slots (0 where
@@ -112,11 +130,29 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
         size: [desc.Width as u32, desc.Height],
         frame: crate::frame::current(),
     };
-    let mut slot = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_none() {
+    let mut list = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if list.is_empty() {
         tracing::info!(size = ?seen.size, ?formats, "DLSS Ray Reconstruction: the title's G-buffer found (its guides come from it)");
+    } else if !list.iter().any(|s| s.size == seen.size) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 8 {
+            let others: Vec<_> = list.iter().map(|s| s.size).collect();
+            tracing::info!(
+                size = ?seen.size,
+                ?others,
+                frame = seen.frame,
+                "DLSS Ray Reconstruction: a set of the G-buffer's formats bound at another size (each guides only a                  scene it covers; the first 8 said)"
+            );
+        }
     }
-    *slot = Some(seen);
+    if by_size() {
+        list.retain(|s| s.size != seen.size);
+    } else {
+        list.clear();
+    }
+    list.push(seen);
+    let over = list.len().saturating_sub(SIZES_KEPT);
+    list.drain(..over);
 }
 
 /// The G-buffer targets the guides come from.
@@ -125,13 +161,25 @@ pub(crate) struct Guides {
     pub targets: [This; 3],
     /// The albedo target was bound sRGB (read through an sRGB view).
     pub albedo_srgb: bool,
+    /// The targets' size.
+    pub size: [u32; 2],
+}
+
+/// Which of `seen` (frame and size, the newest last) guides a `render`-sized
+/// scene at frame `now`: the newest that can; else why the newest cannot.
+fn pick(seen: &[(u64, [u32; 2])], now: u64, render: [u32; 2]) -> Result<usize, &'static str> {
+    let newest = seen.len().checked_sub(1).ok_or("no G-buffer bound yet")?;
+    (0..seen.len())
+        .rev()
+        .find(|&i| usable(seen[i].0, now, seen[i].1, render).is_ok())
+        .ok_or_else(|| usable(seen[newest].0, now, seen[newest].1, render).unwrap_err())
 }
 
 /// The guides for a `render`-sized scene; why not if there are none.
 pub(crate) fn guides(render: [u32; 2]) -> Result<Guides, &'static str> {
-    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = seen.as_ref().ok_or("no G-buffer bound yet")?;
-    usable(seen.frame, crate::frame::current(), seen.size, render)?;
+    let list = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let found: Vec<_> = list.iter().map(|s| (s.frame, s.size)).collect();
+    let seen = &list[pick(&found, crate::frame::current(), render)?];
     let targets = seen.slots.map(|s| s as This);
     // The title may have let a target go since (a slot is a resource noted
     // up to [`FRESH_FRAMES`] ago).
@@ -141,6 +189,7 @@ pub(crate) fn guides(render: [u32; 2]) -> Result<Guides, &'static str> {
     Ok(Guides {
         targets,
         albedo_srgb: seen.albedo_srgb,
+        size: seen.size,
     })
 }
 
@@ -169,5 +218,19 @@ mod tests {
         assert!(usable(100, 100 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_ok());
         assert!(usable(100, 101 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_err());
         assert!(usable(100, 100, [1280, 720], [1707, 960]).is_err());
+    }
+
+    #[test]
+    fn a_smaller_set_bound_later_does_not_hide_the_scene_gbuffer() {
+        let (scene, small) = ([1712, 960], [512, 512]);
+        // #214: the smaller set bound last in the frame; the scene's still guides.
+        assert_eq!(pick(&[(100, scene), (100, small)], 100, scene), Ok(0));
+        // As before the fix (the last one only): the frame fell to Super Resolution.
+        assert_eq!(pick(&[(100, small)], 100, scene), Err("the G-buffer is smaller than the scene"));
+        // The scene's gone stale: the newest's reason.
+        assert_eq!(pick(&[(10, scene), (100, small)], 100, scene), Err("the G-buffer is smaller than the scene"));
+        assert_eq!(pick(&[], 100, scene), Err("no G-buffer bound yet"));
+        // A larger newer one (a settings change up) is taken over the older.
+        assert_eq!(pick(&[(99, scene), (100, [2560, 1440])], 100, scene), Ok(1));
     }
 }

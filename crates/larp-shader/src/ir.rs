@@ -79,12 +79,45 @@ pub enum Exit {
     Indirect,
 }
 
+/// Inline successor list for a basic block's [`Exit`] (0..=2 edges),
+/// avoiding heap `Vec` allocations during CFG traversals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Successors {
+    items: [usize; 2],
+    len: u8,
+}
+
+impl Successors {
+    #[inline]
+    fn one(b: usize) -> Self {
+        Self { items: [b, 0], len: 1 }
+    }
+}
+
+impl std::ops::Deref for Successors {
+    type Target = [usize];
+    #[inline]
+    fn deref(&self) -> &[usize] {
+        &self.items[..usize::from(self.len)]
+    }
+}
+
+impl IntoIterator for Successors {
+    type Item = usize;
+    type IntoIter = std::iter::Take<std::array::IntoIter<usize, 2>>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter().take(usize::from(self.len))
+    }
+}
+
 impl Exit {
-    pub fn successors(&self) -> Vec<usize> {
+    #[inline]
+    pub fn successors(&self) -> Successors {
         match *self {
-            Exit::Jump(b) => vec![b],
-            Exit::Branch { taken, not_taken } => vec![taken, not_taken],
-            Exit::End | Exit::Indirect => vec![],
+            Exit::Jump(b) => Successors { items: [b, 0], len: 1 },
+            Exit::Branch { taken, not_taken } => Successors { items: [taken, not_taken], len: 2 },
+            Exit::End | Exit::Indirect => Successors { items: [0, 0], len: 0 },
         }
     }
 }
@@ -278,6 +311,15 @@ fn unspill(
             _ => None,
         }
     }
+    // Fast path: scalar parking only ever matches `v_writelane_b32` or
+    // `v_readlane_b32`. Skip the full `fields()` + `effects()` pass for the
+    // common case where no lane spill/reload exists.
+    if !list
+        .iter()
+        .any(|inst| matches!(inst.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+    {
+        return Vec::new();
+    }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
     let mut stores = [false; 256];
@@ -443,6 +485,23 @@ fn unspill(
         })
         .collect();
     let mut webs = site_webs(&candidates, &parks, &partner, &graph);
+    // (`LARP_UNSPILL_FALLBACK=1`) The webs keep their pairs only if every web and every lane
+    // still get a code; otherwise no web keeps one and their sites move one scalar at a time
+    // like the others, as before there were webs, instead of the whole program staying as it is.
+    if unspill_fallback() {
+        let mut left = free;
+        let fits = webs.iter().all(|_| take_pair(&mut left).is_some())
+            && slots.iter().filter(|&&s| !codes.iter().any(|c| c.0 == s)).all(|_| {
+                let Some(c) = (108..=123).chain((0..105).rev()).chain(past..255).find(|&c| left[c]) else {
+                    return false;
+                };
+                left[c] = false;
+                true
+            });
+        if !fits {
+            webs.clear();
+        }
+    }
     for web in &mut webs {
         let Some(c) = take_pair(&mut free) else {
             return Vec::new();
@@ -511,6 +570,50 @@ fn unspill(
     }
     moves.sort_unstable();
     moves
+}
+
+/// `LARP_UNSPILL_FALLBACK=1` (off unless set; read once; in `crate::SWITCHES`): when the scalar
+/// pairs parked in lanes that hold other scalars elsewhere (the webs, [`site_pairs`]) and the
+/// single lanes do not all get a code, [`unspill`] drops the webs' pairs and moves their sites one
+/// scalar at a time, rather than leaving the whole program as it is. From larpcity/larp #432
+/// (Bruno Magalhães, "Give Parked Pairs' Codes Back When They Don't All Fit"; GPL-3.0-or-later).
+/// `LARP_TILED_GUARD=whole` turns it on too, as #432's final form has it ([`tiled_guard_whole`]).
+pub(crate) fn unspill_fallback() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UNSPILL_FALLBACK.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let set = *ON.get_or_init(|| std::env::var_os("LARP_UNSPILL_FALLBACK").is_some_and(|v| v == "1"));
+    set || tiled_guard_whole()
+}
+
+/// `LARP_TILED_GUARD=whole` (off unless set; read once; in `crate::SWITCHES`): larpcity/larp
+/// #432's final form (brunofgmag; GPL-3.0-or-later). Every tiled shadow program keeps the whole
+/// stall guard of [`without_skips`], its cautious half included: `emit::by_hash::LOOPS_OPEN`
+/// opens no loops ([`loops_open`] stays off), and [`unspill_fallback`] is on. Leaving the
+/// cautious half out (#432's early form, larp-dilih's default) hung an RTX 4080 (Xid 109) on
+/// larpcity's main. Off: today's form.
+pub(crate) fn tiled_guard_whole() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TILED_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tiled_guard_whole_of(std::env::var("LARP_TILED_GUARD").ok().as_deref()))
+}
+
+/// Whether `value` of `LARP_TILED_GUARD` asks for the whole guard: `whole`, any case.
+pub(crate) fn tiled_guard_whole_of(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("whole"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`unspill_fallback`] whatever the environment says.
+    pub(crate) static TEST_UNSPILL_FALLBACK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`tiled_guard_whole`] whatever the environment says.
+    pub(crate) static TEST_TILED_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `v_writelane_b32` / `v_readlane_b32` of a parked scalar, as [`unspill`] reads it:
@@ -1026,11 +1129,13 @@ fn leave_out(p: &Program, blocks: &mut [Block], b: usize, next: usize) {
     }
 }
 
-/// Whether the stripped forms of the program being translated keep the branches they leave
-/// out as marks and keep a wave with no lane left there from the region behind them: for the
-/// programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The stripped forms of other
-/// programs leave such a wave to walk the region like any other (its scalar loads and loops on
-/// whatever its registers hold).
+/// Whether the stripped forms of the program being translated keep the `s_cbranch_execz`
+/// branches they leave out as marks and keep a wave with no lane left there from the region
+/// behind them: for the programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The
+/// stripped forms of other programs leave such a wave to walk the region like any other (its
+/// scalar loads and loops on whatever its registers hold). An early-out over a far jump
+/// (`s_cbranch_execnz`, [`early_out_continuation`]) has no mark either way: a wave with no
+/// lane left there walks the rest of the program.
 pub(crate) fn gone_on() -> bool {
     GONE.get()
 }
@@ -1038,6 +1143,7 @@ pub(crate) fn gone_on() -> bool {
 thread_local! {
     /// See [`gone_on`].
     static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SCALAR_LOAD_SKIPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -1073,8 +1179,9 @@ pub(crate) fn note_still_wide() {
 
 /// Whether [`without_skips`] leaves out the cautious half of its stall guard for the program
 /// being translated, when it also keeps its left-out branches as marks ([`gone_on`]): for the
-/// programs `emit::by_hash::LOOPS_OPEN` names ([`with_loops_open`]). Others keep it, as the
-/// water program it was written for (CS_TransmissionVolumetrics_Tiled) needs.
+/// programs `emit::by_hash::LOOPS_OPEN` names ([`with_loops_open`]), unless
+/// `LARP_TILED_GUARD=whole` ([`tiled_guard_whole`]). Others keep it, as the water program it
+/// was written for (CS_TransmissionVolumetrics_Tiled) needs.
 pub(crate) fn loops_open() -> bool {
     LOOPS_OPEN.get()
 }
@@ -1098,6 +1205,29 @@ pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let r = f();
     GONE.set(before);
     r
+}
+
+/// Whether this attempt strips the proven scalar-load skips.
+pub(crate) fn scalar_load_skips() -> bool {
+    SCALAR_LOAD_SKIPS.get()
+}
+
+pub(crate) fn with_scalar_load_skips<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset {
+        gone: bool,
+        scalar_load_skips: bool,
+    }
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GONE.set(self.gone);
+            SCALAR_LOAD_SKIPS.set(self.scalar_load_skips);
+        }
+    }
+    let _reset = Reset {
+        gone: GONE.replace(true),
+        scalar_load_skips: SCALAR_LOAD_SKIPS.replace(true),
+    };
+    f()
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -1257,7 +1387,7 @@ fn unfit(p: &Program) -> Vec<usize> {
         // the ways a wave with no lane left may go, inside the region: no cycle
         let next = |x: usize| -> Vec<usize> {
             let all = match ways[x] {
-                Some(w) if site.region[w.header] => vec![w.to],
+                Some(w) if site.region[w.header] => Successors::one(w.to),
                 _ => p.blocks[x].exit.successors(),
             };
             all.into_iter().filter(|&t| site.region[t]).collect()
@@ -1345,6 +1475,120 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
     }
 }
 
+/// Predicate straight-line scalar-load regions instead of treating the
+/// native wave-wide EXECZ test as a per-lane control-flow edge.
+pub(crate) fn without_scalar_load_skips(p: &Program) -> Option<Program> {
+    let mut selected = scalar_load_skip_sites(p).peekable();
+    selected.peek()?;
+    let live = live_values(p);
+    strip(
+        p,
+        selected.filter_map(|(branch, join, body)| {
+            // (each skip with the block it goes on to: its region)
+            (!join_reads_scalar_load(p, join, body, &live)).then_some((branch, body))
+        }).collect(),
+    )
+}
+
+fn scalar_load_skip_sites(p: &Program) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    let exec = [Reg::S(EXEC), Reg::S(EXEC + 1)];
+    p.blocks.iter().enumerate().filter_map(move |(b, block)| {
+        let Exit::Branch { taken, not_taken } = block.exit else {
+            return None;
+        };
+        let branch = block.insts.last()?;
+        if branch.name() != "s_cbranch_execz" {
+            return None;
+        }
+        let body = &p.blocks[not_taken];
+        if body.exit != Exit::Jump(taken) || body.preds.as_slice() != [b] {
+            return None;
+        }
+        let mut scalar_load = false;
+        for inst in &body.insts {
+            if inst.name().starts_with("s_buffer_load_dword") || inst.name().starts_with("s_load_dword") {
+                scalar_load = true;
+            } else if inst.name() != "s_waitcnt"
+                && !(matches!(inst.fields, Fields::Valu(_))
+                    && !inst.writes.is_empty()
+                    && inst.writes.iter().all(|(reg, _)| matches!(reg, Reg::V(_))))
+            {
+                return None;
+            }
+        }
+        if !scalar_load {
+            return None;
+        }
+
+        // Prove that the compare supplied this branch's EXEC and the join
+        // restores the EXEC that the compare narrowed.
+        let restore = p.blocks[taken].insts.first()?;
+        if restore.name() != "s_mov_b64" || !exec.iter().all(|reg| restore.write(*reg).is_some()) {
+            return None;
+        }
+        let compare = block.insts.iter().rev().find(|i| {
+            i.name().starts_with("v_cmpx_")
+                && exec.iter().all(|&reg| i.write(reg).is_some_and(|v| branch.read(reg) == Some(v)))
+        })?;
+        let saved = restore.reads.as_slice();
+        let same_save = saved.len() == 2 && block.insts.iter().any(|i| {
+            i.name() == "s_mov_b64"
+                && saved.iter().all(|&(reg, value)| i.write(reg) == Some(value))
+                && exec.iter().all(|&reg| i.read(reg).is_some() && i.read(reg) == compare.read(reg))
+        });
+        same_save.then_some((b, taken, not_taken))
+    })
+}
+
+fn join_reads_scalar_load(p: &Program, join: usize, body: usize, live: &std::collections::HashSet<Value>) -> bool {
+    p.blocks[join].phis.iter().any(|phi| {
+        let scalar = matches!(phi.reg, Reg::S(c) if c != EXEC && c != EXEC + 1) || phi.reg == Reg::Scc;
+        scalar && live.contains(&phi.value)
+            && p.blocks[body].insts.iter().any(|inst| {
+                inst.write(phi.reg).is_some_and(|value| phi.args.contains(&value))
+            })
+    })
+}
+
+fn live_values(p: &Program) -> std::collections::HashSet<Value> {
+    // Values something reads, directly or through joins. A scalar operation none of whose
+    // results is read reads nothing either (the compiler restores EXEC from a saved mask
+    // and overwrites it at once where two branches end together).
+    let mut live: std::collections::HashSet<Value> = Default::default();
+    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+        let name = inst.name();
+        matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
+            && !(name.starts_with("s_setpc")
+                || name.starts_with("s_swappc")
+                || name.starts_with("s_call")
+                || name.starts_with("s_rfe")
+                || name.starts_with("s_movrel")
+                || name.starts_with("s_subvector"))
+            && inst.writes.iter().all(|w| !live.contains(&w.1))
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &p.blocks {
+            for inst in &block.insts {
+                if !idle(inst, &live) {
+                    for r in &inst.reads {
+                        changed |= live.insert(r.1);
+                    }
+                }
+            }
+            for phi in &block.phis {
+                if live.contains(&phi.value) {
+                    for &a in &phi.args {
+                        changed |= live.insert(a);
+                    }
+                }
+            }
+        }
+    }
+    live
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
@@ -1373,21 +1617,6 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
     let mut copy: std::collections::HashMap<Value, Value> = Default::default();
-    // Values something reads, directly or through joins. A scalar operation none of whose
-    // results is read reads nothing either (the compiler restores EXEC from a saved mask
-    // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
-        let name = inst.name();
-        matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
-            && !(name.starts_with("s_setpc")
-                || name.starts_with("s_swappc")
-                || name.starts_with("s_call")
-                || name.starts_with("s_rfe")
-                || name.starts_with("s_movrel")
-                || name.starts_with("s_subvector"))
-            && inst.writes.iter().all(|w| !live.contains(&w.1))
-    };
     for block in &p.blocks {
         for inst in &block.insts {
             if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
@@ -1398,26 +1627,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
         }
     }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in &p.blocks {
-            for inst in &block.insts {
-                if !idle(inst, &live) {
-                    for r in &inst.reads {
-                        changed |= live.insert(r.1);
-                    }
-                }
-            }
-            for phi in &block.phis {
-                if live.contains(&phi.value) {
-                    for &a in &phi.args {
-                        changed |= live.insert(a);
-                    }
-                }
-            }
-        }
-    }
+    let live = live_values(p);
     if deep {
         copy_through_phis(p, &mut copy);
     }
@@ -1714,7 +1924,14 @@ pub(crate) fn left(p: &Program) -> Vec<Left> {
             region[x] = true;
             stack.extend(p.blocks[x].exit.successors());
         }
-        let ends = (0..n).any(|x| at_target(x) && p.blocks[x].exit == Exit::End);
+        // A final join can restore EXEC. A wave that skips the loads still
+        // has to run the join and the instructions that follow the restore.
+        let ends = (0..n).any(|x| {
+            at_target(x) && p.blocks[x].exit == Exit::End
+                && (!scalar_load_skips() || !p.blocks[x].insts.iter().any(|i| {
+                    i.write(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC + 1)).is_some()
+                }))
+        });
         let to = (0..n).find(|&x| at_target(x));
         out.push(Left { block: b, region, ends, to });
     }
@@ -2022,12 +2239,9 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
         let mut seen = vec![false; blocks.len()];
         let mut stack = vec![from];
         while let Some(b) = stack.pop() {
-            let next = if forward {
-                blocks[b].exit.successors()
-            } else {
-                blocks[b].preds.clone()
-            };
-            for n in next {
+            let succs = blocks[b].exit.successors();
+            let next: &[usize] = if forward { &succs } else { &blocks[b].preds };
+            for &n in next {
                 if inside[n] && !seen[n] {
                     seen[n] = true;
                     stack.push(n);

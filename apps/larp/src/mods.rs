@@ -10,13 +10,15 @@
 //! - A `winmm.dll` proxy beside `larp.exe` (larp.exe itself imports nothing of `winmm.dll`):
 //!   loaded here, first, by its full path (the log and the run summary say which `winmm.dll`
 //!   was loaded and from where).
+//! - VISE, a script extender (`load_vise`): `bin\vise\vise_core.dll` when installed and
+//!   `LARP_VISE=1` (off by default since 1.3).
 //! - `LARP_HOST_NAME=<file name>` (`host_name`): the main module goes by that name while all of
 //!   the above load, for mods that only start in a host program they know.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
-fn load_library(path: &Path) -> Result<(), u32> {
+fn load_library(path: &Path) -> Result<windows_sys::Win32::Foundation::HMODULE, u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
@@ -28,7 +30,7 @@ fn load_library(path: &Path) -> Result<(), u32> {
     if handle.is_null() {
         Err(unsafe { GetLastError() })
     } else {
-        Ok(())
+        Ok(handle)
     }
 }
 
@@ -80,7 +82,7 @@ pub fn load_mfg() {
         return;
     };
     match load_library(&dll) {
-        Ok(()) => {
+        Ok(_) => {
             larp_hle::dlss::mfg_unlocker(&dll.display().to_string());
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
             eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
@@ -149,7 +151,7 @@ pub fn load_mods() {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         match load_library(&dll) {
-            Ok(()) => {
+            Ok(_) => {
                 tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
                 eprintln!("Mod {name} loaded ({}).", dll.display());
             }
@@ -169,8 +171,77 @@ pub fn load_all(host: crate::host_name::Guard) {
     load_winmm(host.shown_as());
     load_mfg();
     load_mods();
+    load_vise();
     drop(host);
 }
+
+/// VISE, a script extender (github.com/letilav0/VISE, MIT; a third party's, larp ships none):
+/// `bin\vise\vise_core.dll` (the launcher's VISE button installs it there), started as its own
+/// xinput1_4.dll proxy starts it, `vise_core_bootstrap(<its folder>)`. vise.ini, profiles\,
+/// plugins\, scripts\ and mods\ are in that folder; it waits on a thread of its own until the
+/// game's image is mapped. With `LARP_VISE=1` when installed (off by default since 1.3). Its proxy beside
+/// larp.exe (larp.exe imports xinput1_4.dll, so Windows loads that one at start) starts VISE
+/// itself, from bin\: then it is left to the proxy (the launcher's Off sets
+/// VISE_DISABLE_BOOTSTRAP, which the proxy reads).
+#[cfg(windows)]
+fn load_vise() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    let name: Vec<u16> = "xinput1_4.dll".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated name.
+    let xinput = unsafe { GetModuleHandleW(name.as_ptr()) };
+    // SAFETY: a loaded module (larp.exe imports it) and a NUL-terminated export name.
+    if !xinput.is_null() && unsafe { GetProcAddress(xinput, c"vise_xinput_set_virtual_pad".as_ptr().cast()) }.is_some() {
+        let how = if std::env::var_os("VISE_DISABLE_BOOTSTRAP").is_some() { "turned off" } else { "it starts VISE from bin\\" };
+        tracing::info!("VISE: its xinput1_4.dll proxy is beside larp.exe ({how})");
+        println!("mods           VISE through its xinput1_4.dll beside larp.exe ({how})");
+        return;
+    }
+    let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|bin| bin.join("vise"))) else {
+        return;
+    };
+    let core = dir.join("vise_core.dll");
+    if !core.is_file() {
+        tracing::info!("VISE not loaded: not installed (no {})", core.display());
+        return;
+    }
+    if !larp_core::switch::on("LARP_VISE") {
+        tracing::info!("VISE not loaded: off (LARP_VISE=1, the launcher's VISE mods row, turns it on)");
+        println!("mods           VISE not loaded: off (LARP_VISE=1 turns it on)");
+        return;
+    }
+    let module = match load_library(&core) {
+        Ok(module) => module,
+        Err(code) => {
+            tracing::warn!(path = %core.display(), error = code, "VISE not loaded: vise_core.dll failed to load");
+            eprintln!("VISE did not load (Windows error {code}): running without it.");
+            return;
+        }
+    };
+    // SAFETY: the module just loaded and a NUL-terminated export name.
+    let Some(bootstrap) = (unsafe { GetProcAddress(module, c"vise_core_bootstrap".as_ptr().cast()) }) else {
+        tracing::warn!(path = %core.display(), "VISE not loaded: vise_core.dll has no vise_core_bootstrap");
+        return;
+    };
+    // SAFETY: core/include/vise/core_runtime.h: `int __cdecl vise_core_bootstrap(const wchar_t* root_dir)`.
+    let bootstrap: unsafe extern "C" fn(*const u16) -> i32 = unsafe { std::mem::transmute(bootstrap) };
+    let root: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated UTF-16 folder; it copies it and returns (its worker thread does the rest).
+    let started = unsafe { bootstrap(root.as_ptr()) } == 1;
+    // The launcher's VISE button writes it; a hand install has none.
+    let version = std::fs::read_to_string(dir.join("VISE-version.txt")).map_or("unknown".to_owned(), |v| v.trim().to_owned());
+    if started {
+        tracing::info!("VISE loaded (version {version}) from {} (its log: vise.log there)", dir.display());
+        println!("mods           VISE loaded (version {version}) from {}; F4 or Insert opens its menu", dir.display());
+    } else {
+        tracing::warn!("VISE not loaded: vise_core_bootstrap failed (version {version}, {}; see vise.log there)", dir.display());
+        eprintln!("VISE did not start: see vise.log in {}.", dir.display());
+    }
+}
+
+#[cfg(not(windows))]
+fn load_vise() {}
 
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
 /// `larp.exe`, loaded by its full path, or Windows' own. A library loaded

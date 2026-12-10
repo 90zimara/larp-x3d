@@ -15,8 +15,10 @@ $exe = Join-Path $out 'larp-launcher.exe'
 $icon = Join-Path $repo 'target\icon\larp.ico'
 $iconArg = @()
 if (Test-Path $icon) { $iconArg = @("-win32icon:$icon") } else { Write-Warning "no $icon (build larp first): the launcher gets no icon" }
-# The built-in keymap (larp's default keyboard and mouse) for the Controls page's key bindings.
+# The built-in keymap (controls.ini's default) and the default bindings.ini (larp's default keyboard and mouse
+# since 1.3), for the Controls page's key bindings and its Reset.
 $keymap = Join-Path $repo 'crates\larp-hle\src\modules\gameinput\keymap.txt'
-& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" @iconArg "-resource:$keymap,keymap.txt" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.IO.Compression.dll -r:System.Management.dll (Join-Path $repo 'launcher\*.cs')
+$bindings = Join-Path $repo 'crates\larp-hle\src\modules\gameinput\bindings.txt'
+& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" @iconArg "-resource:$keymap,keymap.txt" "-resource:$bindings,bindings.txt" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.IO.Compression.dll -r:System.Management.dll (Join-Path $repo 'launcher\*.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"

@@ -154,6 +154,25 @@ pub fn keyboard_last() -> bool {
     KEYBOARD_LAST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The kind of pad used last: 0 none yet, 1 an Xbox (or any other) pad, 2 a PlayStation pad.
+static PAD_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Notes the kind of pad used last ([`pad_last_playstation`]); true when it changed.
+pub fn note_pad(playstation: bool) -> bool {
+    let kind = if playstation { 2 } else { 1 };
+    PAD_LAST.swap(kind, std::sync::atomic::Ordering::Relaxed) != kind
+}
+
+/// Whether the pad used last was a PlayStation pad (its prompts PlayStation symbols, else
+/// Xbox's); `None` before any pad was used.
+#[must_use]
+pub fn pad_last_playstation() -> Option<bool> {
+    match PAD_LAST.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        kind => Some(kind == 2),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PadControl, fallback_key, letter_in_layout};

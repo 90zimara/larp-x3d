@@ -42,18 +42,32 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value (a reference of its own: #3033).
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in; and per
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
-    /// it ([`value_met`]; 0: none).
-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+    /// it ([`value_met`]; 0: none); then whether it is an aside part and
+    /// when it was given to the queue ([`RunHow`]).
+    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2], RunHow),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
+}
+
+/// Of a held submission: whether it is ray-tracing builds moved to the other
+/// host queue (`crate::list::record_aside`), and when the queue was given it.
+struct RunHow {
+    aside: bool,
+    since: std::time::Instant,
+}
+
+impl RunHow {
+    fn new(aside: bool) -> RunHow {
+        RunHow { aside, since: std::time::Instant::now() }
+    }
 }
 
 /// The queues that hold something (their addresses). A queue is taken off
@@ -232,6 +246,19 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
+    // `LARP_SUBMIT_AHEAD`: the lists' host sides taken here, the rest on the layer's thread.
+    if crate::submitahead::on() {
+        let began = std::time::Instant::now();
+        let ahead = Ahead::take(this, lists);
+        crate::dlssfg::submitted(lists);
+        crate::submitahead::push_lists(ahead, began);
+        return;
+    }
+    // `LARP_VIEW_PASS_AHEAD`: the frame's pass over the heap's buffer views, made ahead in a
+    // list of its own, goes first when one of these lists asked for it.
+    if let Some(list) = crate::viewpass::before(lists) {
+        submit_own(this, host, list);
+    }
     let first = if lock(&queue(this).held).is_empty() {
         lists
             .iter()
@@ -300,9 +327,9 @@ fn submit_cut(this: This, lists: &[This]) {
         }
         {
             let mut held = lock(&queue(this).held);
-            for (waits, taken, order) in parts {
+            for (waits, taken, order, aside) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push(Held::Run(taken, order, [0; 2], RunHow::new(aside)));
             }
         }
         let mut waiting = lock(&WAITING);
@@ -313,6 +340,138 @@ fn submit_cut(this: This, lists: &[This]) {
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
     release_held(false, Releaser::Queue);
+}
+
+/// `LARP_SUBMIT_AHEAD` (`crate::submitahead`): a title submission whose lists' host sides
+/// were taken on the title's thread ([`Ahead::take`]), for the layer's thread to send
+/// ([`Ahead::run`]) as [`submit_cut`] would have at the call: the view pass first if a list
+/// asked for it; the lists before the first one cut at a memory-value wait at once if the
+/// queue holds nothing (else behind what it holds), in `LARP_SUBMIT_SPLIT`'s parts; the rest
+/// part by part behind its waits. What is read of the title's lists is read at the call (the
+/// title may reset them once it returns); what is read of the queue (whether it holds
+/// anything) is read on the layer's thread, which runs the title's queue calls in their order.
+pub(crate) struct Ahead {
+    queue: usize,
+    to: usize,
+    asks: bool,
+    head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    tail: crate::list::Parts,
+    /// `crate::cardzones`' clock of the title's call.
+    called: u64,
+    lists: usize,
+}
+
+// SAFETY: host lists taken from the title's (free-threaded D3D12 objects; the
+// held paths already hand them to other threads) and a queue the title keeps
+// until its release, which waits for this to have run (`crate::submitahead::drain`).
+unsafe impl Send for Ahead {}
+
+impl Ahead {
+    /// Takes the host sides of the title's `lists` for queue `this` (on the title's thread).
+    fn take(this: This, lists: &[This]) -> Ahead {
+        let asks = crate::viewpass::asks(lists);
+        let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+        let head: Vec<_> = if cut > 0 { split(&lists[..cut], split_most()).map(crate::list::detach).collect() } else { Vec::new() };
+        let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
+        Ahead {
+            queue: this as usize,
+            to: crate::queues::for_kind(queue(this).kind),
+            asks,
+            head,
+            tail,
+            called: crate::cardzones::called_at(),
+            lists: lists.len(),
+        }
+    }
+
+    /// The title's lists of the call.
+    pub(crate) fn lists(&self) -> usize {
+        self.lists
+    }
+
+    /// `LARP_SUBMIT_AHEAD_MERGE`: takes `next`, the call right behind this one on the same
+    /// queue, into this submission if neither has a list cut at a wait or parts, `next`
+    /// does not ask for the view pass unless this one does, and the two hold at most `most`
+    /// title lists: one host submission, as if the title had made one call. Else gives it back.
+    pub(crate) fn absorb(&mut self, next: Ahead, most: usize) -> Result<(), Ahead> {
+        if next.queue != self.queue
+            || !self.tail.is_empty()
+            || !next.tail.is_empty()
+            || self.head.len() != 1
+            || next.head.len() != 1
+            || (next.asks && !self.asks)
+            || self.lists + next.lists > most
+        {
+            return Err(next);
+        }
+        let Some((taken, order)) = next.head.into_iter().next() else {
+            unreachable!()
+        };
+        let (mine, my_order) = &mut self.head[0];
+        let base = mine.len();
+        my_order.extend(order.into_iter().map(|i| base + i));
+        mine.extend(taken);
+        self.lists += next.lists;
+        Ok(())
+    }
+
+    /// Sends it (on the layer's thread, in the order of the title's queue calls).
+    pub(crate) fn run(self) {
+        let this = self.queue as This;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        crate::cardzones::set_called(self.called);
+        if self.asks
+            && let Some(list) = crate::viewpass::before_asked()
+        {
+            submit_own(this, host, list);
+        }
+        // The lists before the first cut one run at once if the queue holds nothing,
+        // else go behind what it holds.
+        let (now, behind) = if lock(&queue(this).held).is_empty() { (self.head, Vec::new()) } else { (Vec::new(), self.head) };
+        for (taken, order) in now {
+            host.execute_late(taken, order, self.to, [0; 2]);
+        }
+        let mut pushed = false;
+        {
+            let mut held = lock(&queue(this).held);
+            for (taken, order) in behind {
+                held.push(Held::Run(taken, order, [0; 2], RunHow::new(false)));
+                pushed = true;
+            }
+            for (waits, taken, order, aside) in self.tail {
+                held.extend(waits.into_iter().map(Held::Value));
+                held.push(Held::Run(taken, order, [0; 2], RunHow::new(aside)));
+                pushed = true;
+            }
+        }
+        if pushed {
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(this as usize)) {
+                waiting.push(this as usize);
+            }
+        }
+        release_held(false, Releaser::Queue);
+    }
+}
+
+/// A host list of the layer's own (`crate::viewpass`), sent before the title's lists of the
+/// execute under way: at once if the queue holds nothing, else behind what it holds.
+fn submit_own(this: This, host: &crate::host::Host, list: crate::list::Detached) {
+    {
+        let mut held = lock(&queue(this).held);
+        if !held.is_empty() {
+            held.push(Held::Run(vec![list], vec![0], [0; 2], RunHow::new(false)));
+            drop(held);
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(this as usize)) {
+                waiting.push(this as usize);
+            }
+            return;
+        }
+    }
+    host.execute_late(vec![list], vec![0], crate::queues::for_kind(queue(this).kind), [0; 2]);
 }
 
 /// `LARP_SUBMIT_SPLIT=N` (off: 0): a title submission's lists that run at
@@ -338,6 +497,115 @@ fn split<T: PartialEq>(lists: &[T], most: usize) -> std::slice::Chunks<'_, T> {
         return lists.chunks(lists.len().max(1));
     }
     lists.chunks(most)
+}
+
+/// `LARP_SUBMIT_MERGE`: `1` merges held parts whose waits memory meets
+/// already ([`merge_met`]); set at all (`0` too), the five-second line of
+/// host submissions ([`submit_line`]) is logged.
+fn merge_mode() -> Option<bool> {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = std::env::var("LARP_SUBMIT_MERGE").ok().map(|v| v.trim() == "1");
+        if let Some(on) = mode {
+            tracing::info!(on, "queues: held parts whose waits memory meets go with the part before them (LARP_SUBMIT_MERGE)");
+        }
+        mode
+    })
+}
+
+fn merging() -> bool {
+    merge_mode() == Some(true)
+}
+
+/// The part about to run (`lists` in `order`, behind `after`) takes the held
+/// parts behind it whose waits title memory holds now: the waits are
+/// passed, and those parts' lists run behind its own in one host
+/// submission. Memory holding the value means its writer has run (the CPU,
+/// or a flight landed), so nothing on the card orders the two parts; they
+/// were one title list's commands, or two lists the title submitted in
+/// that order, before the waits cut them. An aside part is never taken.
+/// Returns how many parts were taken.
+fn merge_met(
+    held: &mut Vec<Held>,
+    lists: &mut Vec<crate::list::Detached>,
+    order: &mut Vec<usize>,
+    after: &mut [u64; 2],
+) -> usize {
+    let mut taken = 0;
+    loop {
+        let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+        let ready = waits > 0
+            && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+            && matches!(held.get(waits), Some(Held::Run(_, _, _, how)) if !how.aside);
+        if !ready {
+            return taken;
+        }
+        held.drain(..waits);
+        let Held::Run(more, more_order, more_after, _) = held.remove(0) else { unreachable!() };
+        let base = lists.len();
+        order.extend(more_order.into_iter().map(|i| base + i));
+        lists.extend(more);
+        for (a, b) in after.iter_mut().zip(more_after) {
+            *a = (*a).max(b);
+        }
+        taken += 1;
+        submit_line::merged();
+    }
+}
+
+/// The five-second line of `LARP_SUBMIT_MERGE` (set at all): the host lists
+/// and `ExecuteCommandLists` calls of submissions, how long held parts stood
+/// before they were sent, and the parts merged.
+pub(crate) mod submit_line {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static LISTS: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    static HELD_US: AtomicU64 = AtomicU64::new(0);
+    static HELD_MOST_US: AtomicU64 = AtomicU64::new(0);
+    static MERGED: AtomicU64 = AtomicU64::new(0);
+
+    /// A host queue's `ExecuteCommandLists` of `lists` lists.
+    pub(crate) fn called(lists: usize) {
+        LISTS.fetch_add(lists as u64, Relaxed);
+        CALLS.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn held(stood: std::time::Duration) {
+        let us = stood.as_micros() as u64;
+        HELD.fetch_add(1, Relaxed);
+        HELD_US.fetch_add(us, Relaxed);
+        HELD_MOST_US.fetch_max(us, Relaxed);
+    }
+
+    pub(super) fn merged() {
+        MERGED.fetch_add(1, Relaxed);
+    }
+
+    /// With the frame line, per frame over `frames`.
+    pub(crate) fn log(frames: f64) {
+        let [lists, calls, held, held_us, most, merged] =
+            [&LISTS, &CALLS, &HELD, &HELD_US, &HELD_MOST_US, &MERGED].map(|c| c.swap(0, Relaxed));
+        if super::merge_mode().is_none() {
+            return;
+        }
+        let frames = frames.max(1.0);
+        tracing::info!(
+            "LARP_SUBMIT_MERGE={} per frame: host lists sent {:.1} in {:.1} ExecuteCommandLists calls ({:.1} lists a \
+             call); held parts sent {:.1}, standing {:.3} ms a frame, {:.3} ms on average, {:.3} ms at most; parts \
+             merged into the part before them {:.2}",
+            u8::from(super::merging()),
+            lists as f64 / frames,
+            calls as f64 / frames,
+            lists as f64 / calls.max(1) as f64,
+            held as f64 / frames,
+            held_us as f64 / 1e3 / frames,
+            held_us as f64 / 1e3 / held.max(1) as f64,
+            most as f64 / 1e3,
+            merged as f64 / frames,
+        );
+    }
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -371,8 +639,8 @@ fn drain_held(all: bool) {
             loop {
                 let met = match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::value(fence.as_this()) < *value =>
                     {
                         break;
                     }
@@ -391,7 +659,7 @@ fn drain_held(all: bool) {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
                         if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                            && let Some(Held::Run(_, _, behind, _)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
                         {
                             for (b, a) in behind.iter_mut().zip(after) {
                                 *b = (*b).max(a);
@@ -410,7 +678,13 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after, how) => {
+                        // `LARP_SUBMIT_MERGE=1`: the parts behind this one whose waits memory
+                        // meets already go with it, as one host submission.
+                        if merging() && !all && !how.aside {
+                            merge_met(&mut held, &mut lists, &mut order, &mut after);
+                        }
+                        submit_line::held(how.since.elapsed());
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -443,7 +717,12 @@ fn drain_held(all: bool) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            let to = crate::queues::for_kind(kind);
+                            if how.aside && to == crate::queues::GRAPHICS {
+                                host.execute_aside(lists, order, after);
+                            } else {
+                                host.execute_late(lists, order, to, after);
+                            }
                         } else {
                             let _ = after;
                             let ran = {
@@ -476,8 +755,8 @@ fn drain_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.addr(), value) {
+                            crate::fence::set(fence.as_this(), value);
                         }
                     }
                 }
@@ -574,19 +853,20 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.first() {
             None => "nothing".to_string(),
-            Some(&Held::Wait(fence, value)) => {
-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
+            Some(Held::Wait(fence, value)) => {
+                let (at, now) = (fence.addr(), crate::fence::value(fence.as_this()));
+                format!("a wait for the fence {at:#x} to reach {value} (now {now})")
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
-            Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
-            Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Run(_, order, ..)) => format!("a submission of {} lists", order.len()),
+            Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
         };
         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
         let signals: Vec<String> = held
             .iter()
             .filter_map(|h| match h {
-                &Held::Signal(fence, value) => {
-                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence as This)))
+                Held::Signal(fence, value) => {
+                    Some(format!("{:#x} to {value} (now {})", fence.addr(), crate::fence::value(fence.as_this())))
                 }
                 _ => None,
             })
@@ -698,6 +978,8 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
+        // `LARP_SUBMIT_AHEAD`: the title's calls on the queue have run before it goes.
+        crate::submitahead::drain(crate::submitahead::Drain::Release);
         let one = releasing(Releaser::Queue);
         held_releasing = true;
         let mut waiting = lock(&WAITING);
@@ -735,9 +1017,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             submit_cut(this, lists);
             return;
         }
+        crate::submitahead::drain(crate::submitahead::Drain::Other);
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
-            Held::Run(taken, order, [0; 2])
+            Held::Run(taken, order, [0; 2], RunHow::new(false))
         });
         // Diagnostics: the order submissions are made in, next to the
         // commands of the frame's `ops` file (which are in recording order).
@@ -819,9 +1102,21 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    // `LARP_SUBMIT_AHEAD`: behind the title's calls the layer's thread has not run yet.
+    if crate::submitahead::busy() {
+        let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
+        crate::submitahead::push_call(move || {
+            let _ = signal_now(queue as This, fence.as_this(), value);
+        });
+        return S_OK;
+    }
+    signal_now(this, fence, value)
+}
+/// [`signal`] past its counts: on the title's thread, or on `LARP_SUBMIT_AHEAD`'s in its order.
+fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     crate::host::sendprep::title_signal(this as usize);
     // A queue that waits signals after what it holds.
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -845,6 +1140,17 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    if !this.is_null() && crate::submitahead::busy() {
+        // `LARP_SUBMIT_AHEAD`: behind the title's calls the layer's thread has not run yet.
+        let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
+        crate::submitahead::push_call(move || wait_now(queue as This, fence.as_this(), value));
+        return S_OK;
+    }
+    wait_now(this, fence, value);
+    S_OK
+}
+/// [`wait`] past its counts: on the title's thread, or on `LARP_SUBMIT_AHEAD`'s in its order.
+fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -860,7 +1166,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
@@ -887,7 +1193,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
     }
     let _ = (this, value);
-    S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
@@ -1038,7 +1343,11 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    // `LARP_SUBMIT_AHEAD`: the frame's calls have run before it is shown.
+    crate::submitahead::drain(crate::submitahead::Drain::Present);
     crate::cardzones::title_called();
+    // `LARP_VIEW_PASS_AHEAD`: the pass over the heap's buffer views for the frame that begins.
+    crate::viewpass::kick();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
@@ -1186,6 +1495,23 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
     *last = (black, drawn, last.2);
 }
 
+/// Suspend (0xb8 in newer queues): the title calls it on its way to being
+/// suspended (window closed, `larp_hle::modules::lifecycle`), at
+/// title+0x24900a5. It got `E_NOTIMPL` from the missing slot, logged as a
+/// warning on every exit. The submissions sent to the card are settled so
+/// the queue is idle, as a suspended one is; arguments are not read.
+extern "system" fn suspend(_: This) -> HRESULT {
+    crate::submitahead::drain(crate::submitahead::Drain::Other);
+    crate::host::settle_for_suspend();
+    S_OK
+}
+
+/// Resume (0xc0 in newer queues): nothing was stopped by [`suspend`], so
+/// the queue takes work again at once.
+extern "system" fn resume(_: This) -> HRESULT {
+    S_OK
+}
+
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -1196,7 +1522,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 14] = [
+const METHODS: [(usize, *const ()); 16] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1207,6 +1533,8 @@ const METHODS: [(usize, *const ()); 14] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend as *const ()),              // 0xa8 (newer 0xb8)
+    (22, resume as *const ()),               // 0xb0 (newer 0xc0)
     (26, desc as *const ()),                 // 0xd0
     // 29 (0xe8) `CopyPageMappingsBatchX`: the title's streaming pager calls
     // it, and it does not run (`crate::pager`); a call is said by the
@@ -1244,6 +1572,66 @@ static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 
 #[cfg(test)]
+mod merge_tests {
+    use super::{Held, RunHow, merge_met};
+    use crate::list::ValueWait;
+
+    fn run(after: [u64; 2], aside: bool) -> Held {
+        Held::Run(Vec::new(), Vec::new(), after, RunHow::new(aside))
+    }
+
+    /// Merges into an empty part; how many parts were taken, the `after` it ends with and
+    /// what is left held, by kind.
+    fn merged(held: &mut Vec<Held>) -> (usize, [u64; 2], Vec<&'static str>) {
+        let (mut lists, mut order, mut after) = (Vec::new(), Vec::new(), [0; 2]);
+        let n = merge_met(held, &mut lists, &mut order, &mut after);
+        let left = held
+            .iter()
+            .map(|h| match h {
+                Held::Wait(..) => "wait",
+                Held::Value(_) => "value",
+                Held::Run(..) => "run",
+                Held::Signal(..) => "signal",
+            })
+            .collect();
+        (n, after, left)
+    }
+
+    #[test]
+    fn parts_behind_waits_memory_meets_are_taken() {
+        let word = 7u64;
+        let at = std::ptr::from_ref(&word) as u64;
+        let mut held = vec![
+            Held::Value(ValueWait::equal_at(at, 7)),
+            run([3, 0], false),
+            Held::Value(ValueWait::equal_at(at, 7)),
+            Held::Value(ValueWait::equal_at(at, 7)),
+            run([1, 5], false),
+            Held::Value(ValueWait::equal_at(at, 8)),
+            run([0, 0], false),
+        ];
+        assert_eq!(merged(&mut held), (2, [3, 5], vec!["value", "run"]));
+    }
+
+    #[test]
+    fn an_aside_part_or_a_signal_stops_the_merge() {
+        let word = 1u64;
+        let at = std::ptr::from_ref(&word) as u64;
+        let mut held = vec![Held::Value(ValueWait::equal_at(at, 1)), run([0, 0], true)];
+        assert_eq!(merged(&mut held), (0, [0; 2], vec!["value", "run"]));
+        let mut fence: crate::object::This = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), 0);
+        // (the held signal's own reference, and the one `create` handed out, given back below)
+        let signal = Held::Signal(crate::fence::FenceRef::retain(fence), 1);
+        let mut held = vec![signal, Held::Value(ValueWait::equal_at(at, 1)), run([0, 0], false)];
+        assert_eq!(merged(&mut held).0, 0);
+        // A part straight behind with no wait between is another submission of the title's.
+        let mut held = vec![run([0, 0], false)];
+        assert_eq!(merged(&mut held).0, 0);
+    }
+}
+
+#[cfg(test)]
 mod split_tests {
     use super::split;
 
@@ -1261,6 +1649,17 @@ mod split_tests {
     #[test]
     fn a_list_in_it_twice_keeps_it_whole() {
         assert_eq!(sizes(&[1, 2, 3, 1], 2), [4]);
+    }
+
+    /// Suspend and resume answer where the title calls them in newer
+    /// queues (0xb8, 0xc0), and are a success.
+    #[test]
+    fn suspend_and_resume_are_in_the_newer_table() {
+        use super::{S_OK, queue_table, resume, suspend};
+        let newer = queue_table(true);
+        assert_eq!(newer[0xb8 / 8], suspend as *const ());
+        assert_eq!(newer[0xc0 / 8], resume as *const ());
+        assert_eq!(resume(std::ptr::null_mut()), S_OK);
     }
 }
 

@@ -77,6 +77,7 @@ generation, Reflex and the driver profile are used where the driver and the mode
   | `LARP_MAD64_CARRY_DWORDS` | The `v_mad_u64_u32` carry is compared dword by dword. AMD's compiler got the 64-bit compare wrong in 124 of 324 cases on an RX 7900 XT. Exact everywhere. | DILIH 79c0c93f9 |
   | `LARP_I64_COMPARE_DWORDS` | Every 64-bit integer compare (`v_cmp_*_u64`/`_i64`) is made dword by dword, high first. AMD's compiler orders 64-bit integers as if their dwords were swapped when the operands share a dword (RX 9070, gfx1036, R9700). Exact everywhere. | tomasoft/larp 1c7f13e89 (Tom Stefanou, after Victory-Nvidia-optimized) |
   | `LARP_BVH_FENCES` | A device memory fence before each atomic in the console's BVH builder programs. | Belobug's AMD fork 72e748ea, Darner `builder_fences`, homie amd-test 63a8adf4b |
+  | `LARP_NO_LIVE_QUADS` | Pixel programs whose killed lanes would go on with their quad are translated with them leaving at the kill. The first form removed the device on AMD's Windows driver (0x887A0006, page fault inside no allocation; #286, RX 7800 XT drawing some weapons). Also takes a comma list of 16-digit shader hashes. | larpcity/larp #353, #430 (`release/amd-v1.2.4`), ported in #286 by jacklmfa0 |
 
 - **FSR switches** (any card, off unless set): `LARP_FSR_VERSION=3` (or `3.1`, `4.0.2`, ...) takes
   that upscaler from AMD's runtime instead of the newest. `LARP_FSR_AUTO_EXPOSURE=0` makes the
@@ -84,6 +85,14 @@ generation, Reflex and the driver profile are used where the driver and the mode
   with auto exposure off was reported against FSR 4's dark shadows on RDNA 3/4).
 - **From port/larp-homie:** the `amdxc64` buffer-size handle fix (RX 9060 XT/9070/9070 XT exit
   -1073741819) and leaving out the breakable glass prepass (`LARP_AMD_GLASS_PREPASS=1` with `LARP_DEV=1` keeps it).
+- **Driver compiler guard** (on by default on AMD and Intel cards, off on NVIDIA; `LARP_COMPILER_GUARD=0`
+  or `=1` forces it, any card). Each host pipeline creation runs inside a Windows exception guard: a
+  crash in the driver's shader compiler (`amdxc64.dll` dereferencing null while an RX 9070 XT built a
+  pipeline at boot, #296; Intel's `igc-default64.dll`) leaves that one pipeline out for the run and
+  the game goes on. The log's `host pipeline: the driver's shader compiler faulted, caught` line
+  names the pipeline's blob and shaders and the faulting module+offset; the start says
+  `compiler guard: on (AMD)`. Not caught: a compiler that ends the process itself, or a fault the
+  driver answers with a removed device.
 - **Not ported:** DILIH's AMD loss guard (it turns DILIH's relay off; larp has no relay). DILIH's
   "at most eight warm processes on AMD" (larp has no warm processes). `LARP_LEGACY_FINITE`, which
   Darner kept off for speckles, is already off by default in larp.
@@ -93,6 +102,7 @@ generation, Reflex and the driver profile are used where the driver and the mode
 - Upscaler, frame generation, Reflex, Streamline and the driver profile behave as on AMD: FSR, with
   NVIDIA's features left out.
 - Waves: Arc reports at most 32 lanes, so the 32-lane forms are used, as on NVIDIA.
+- The driver compiler guard is on by default, as on AMD (`LARP_COMPILER_GUARD`, above).
 - **Known risk: mesh pipelines.** In the upstream layer an Arc B580 hung (`DXGI_ERROR_DEVICE_HUNG`) whenever a
   mesh pipeline stayed bound while copies, clears, dispatches or barriers were recorded after it.
   The upstream fix (63d8873c2) binds a vertex-only "rest" pipeline before such work. larp's list
@@ -139,7 +149,7 @@ By tester:
   - Run once more with `LARP_HOST_MAX_WAVE=32`: is it faster or slower than native wave64, and does the
     picture differ?
   - If something looks wrong, turn the AMD switches off one at a time (`LARP_LOOP_EXIT=0`,
-    `LARP_JOIN_EDGES=0`, `LARP_MAD64_CARRY_DWORDS=0`, `LARP_I64_COMPARE_DWORDS=0`, `LARP_BVH_FENCES=0`) and say which one changes
+    `LARP_JOIN_EDGES=0`, `LARP_MAD64_CARRY_DWORDS=0`, `LARP_I64_COMPARE_DWORDS=0`, `LARP_BVH_FENCES=0`, `LARP_NO_LIVE_QUADS=0`) and say which one changes
     it.
   - On RDNA 4 with dark shadows, try `LARP_FSR_AUTO_EXPOSURE=0` and `LARP_FSR_PRE_EXPOSURE=0.25`.
 - **Intel Arc card:**

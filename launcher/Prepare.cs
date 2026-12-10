@@ -24,13 +24,16 @@ namespace Larp
         }
 
         // A `progress <done>/<total> <phase> <seconds left>` line of larp precompile's; false for any other line.
+        // The seconds are the whole precompile's (larp-gpu precompile/eta.rs), `?` (here -1) while not known yet.
         public static bool Progress(string line, out long done, out long total, out string phase, out long left)
         {
             done = total = left = 0; phase = null;
             string[] w = (line ?? "").Trim().Split(' ');
             if (w.Length != 4 || w[0] != "progress") return false;
             string[] n = w[1].Split('/');
-            if (n.Length != 2 || !long.TryParse(n[0], out done) || !long.TryParse(n[1], out total) || !long.TryParse(w[3], out left)) return false;
+            if (n.Length != 2 || !long.TryParse(n[0], out done) || !long.TryParse(n[1], out total)) return false;
+            if (w[3] == "?") left = -1;
+            else if (!long.TryParse(w[3], out left) || left < 0) return false;
             phase = w[2];
             return true;
         }
@@ -42,12 +45,11 @@ namespace Larp
                 : "Checking what changed";
         }
 
-        // The count and the time left, for the line under the bar.
-        public static string Count(long done, long total, long left)
+        // The count and the time left (Countdown.Say), for the line under the bar.
+        public static string Count(long done, long total, string left)
         {
             if (total <= 0) return "";
-            string eta = done == 0 ? "working out the time left" : left < 60 ? "under a minute left" : left < 5400 ? "about " + (left + 30) / 60 + " min left" : "about " + (left + 1800) / 3600 + " h left";
-            return done.ToString("N0", CultureInfo.InvariantCulture) + " of " + total.ToString("N0", CultureInfo.InvariantCulture) + "  \u00b7  " + eta;
+            return done.ToString("N0", CultureInfo.InvariantCulture) + " of " + total.ToString("N0", CultureInfo.InvariantCulture) + "  \u00b7  " + left;
         }
 
         // Starts `info` (larp precompile with --progress) without a console: its lines into `log`, its progress
@@ -112,12 +114,66 @@ namespace Larp
         }
     }
 
+    // The time left as the window says it. larp's estimate (the whole precompile's, by kind of item, learned on this
+    // PC: larp-gpu precompile/eta.rs) is followed by a moving average of its end time (Tau seconds), so a new
+    // estimate moves the shown one over some seconds and the shown time counts down between estimates; it is said
+    // rounded (under a minute, minutes, 5 minutes past 15, 10 minutes past an hour), and a rounded time goes up only
+    // when it is two steps more, so it does not flick between two values. Never below "under a minute" while work
+    // remains; before larp's first estimate, "working out the time left".
+    class Countdown
+    {
+        public const double Tau = 15;
+        double end = double.NaN, last;
+        long shown = -1;   // the seconds of the time said, rounded
+
+        // At `now` (seconds), larp's estimate `left` (seconds; below 0 not known): what to say.
+        public string Say(double now, long left)
+        {
+            if (left >= 0)
+            {
+                if (double.IsNaN(end)) end = now + left;
+                else
+                {
+                    double was = end - now, k = 1 - Math.Exp(-Math.Max(0, now - last) / Tau);
+                    end = now + was + k * (left - was);
+                }
+            }
+            last = now;
+            if (double.IsNaN(end)) return "working out the time left";
+            long r = Round(end - now);
+            if (shown < 0 || r < shown || r >= shown + 2 * Step(shown)) shown = r;
+            return Words(shown);
+        }
+
+        // The rounding step at `seconds`.
+        static long Step(long seconds) { return seconds < 15 * 60 ? 60 : seconds < 3600 ? 300 : 600; }
+
+        // `seconds` rounded to its step (0 under a minute).
+        public static long Round(double seconds)
+        {
+            if (seconds < 60) return 0;
+            long st = Step((long)seconds);
+            return Math.Max(60, (long)Math.Round(seconds / st) * st);
+        }
+
+        // A rounded time in words.
+        public static string Words(long rounded)
+        {
+            if (rounded < 60) return "under a minute left";
+            if (rounded < 3600) return "about " + rounded / 60 + " min left";
+            long h = rounded / 3600, m = rounded % 3600 / 60;
+            return "about " + h + " h" + (m > 0 ? " " + m + " min" : "") + " left";
+        }
+    }
+
     // The progress window: what larp is doing, how far, the time left, and Cancel.
     class PrepareForm : ScaledForm
     {
         readonly Label phase, count;
         readonly Bar bar;
         readonly Timer later = new Timer();
+        readonly Countdown countdown = new Countdown();
+        readonly Stopwatch clock = Stopwatch.StartNew();
         bool done;
         public bool Cancelled, OwnerGone;
         public event Action Cancel;
@@ -185,7 +241,7 @@ namespace Larp
             if (done || Cancelled) return;
             phase.Text = Prepare.Phase(what);
             bar.Share = total > 0 ? (double)n / total : -1;
-            count.Text = Prepare.Count(n, total, left);
+            count.Text = Prepare.Count(n, total, countdown.Say(clock.Elapsed.TotalSeconds, left));
             if (!Visible && what != "list") Show(owner);
         }
 

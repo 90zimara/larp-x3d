@@ -132,7 +132,8 @@ fn rd_u64(b: &[u8], o: usize) -> u64 {
 
 
 
-/// Bind mode (`LARP_CAMERA_PROBE=bind`): subscribe mode, plus NATIVE KEYBOARD
+/// Bind mode (upstream's `LARP_CAMERA_PROBE=bind`; this port reads no
+/// `LARP_CAMERA_PROBE`): subscribe mode, plus NATIVE KEYBOARD
 /// BINDINGS. Every 60 frames, on the game's input-update thread, under the
 /// control system's lock: every mapping's SOURCE SET (mapping+0x10: {cap,
 /// count, ptr to 12-byte entries {source, second, mode}}, shared between
@@ -262,7 +263,9 @@ fn feed_movement() {
     // SAFETY: plain queries.
     let held = |vk: u32| front && unsafe { GetAsyncKeyState(vk as i32) } < 0;
     let axis = |plus: u32, minus: u32| f32::from(u8::from(held(plus))) - f32::from(u8::from(held(minus)));
-    let values = [axis(right, left), axis(down, up)];
+    let keys = [axis(right, left), axis(down, up)];
+    // No movement key held: the pad's left stick, whose entries these sources took over.
+    let values = if keys != [0.0; 2] { keys } else { crate::native::pad_stick(false) };
     for (n, (&source, value)) in [MOVE_X, MOVE_Y].iter().zip(values).enumerate() {
         let mut state = f32::from_bits(MOVE_STATE[n].load(Ordering::Relaxed));
         if state == value {
@@ -284,6 +287,9 @@ static AXIS_STATE: [AtomicU32; AXIS_MAX] = [const { AtomicU32::new(0) }; AXIS_MA
 /// 22m: per axis source, the right-stick axis it replaced (0 none / left, 1 X, 2 Y): with no key
 /// held, such an axis carries the mouse pointing's value (while pointing is on).
 static AXIS_RIGHT: [AtomicU8; AXIS_MAX] = [const { AtomicU8::new(0) }; AXIS_MAX];
+/// Per axis source, the pad stick axis it took over (0 none; 1 left x, 2 left y, 3 right x,
+/// 4 right y): with no key held it carries that axis of the pad (the last mapping's, if several).
+static AXIS_STICK: [AtomicU8; AXIS_MAX] = [const { AtomicU8::new(0) }; AXIS_MAX];
 /// The mouse pointing's stick values fed last (x, y as the game reads them; 0 when off).
 static POINT_FED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
@@ -350,6 +356,11 @@ fn feed_axes() {
         let right = AXIS_RIGHT[n].load(Ordering::Relaxed);
         if value == 0.0 && right != 0 {
             value = f32::from_bits(POINT_FED[usize::from(right - 1)].load(Ordering::Relaxed));
+        }
+        // Still nothing: the pad stick axis this source took over (issue 240).
+        let stick = AXIS_STICK[n].load(Ordering::Relaxed);
+        if value == 0.0 && stick != 0 {
+            value = crate::native::pad_stick(stick > 2)[usize::from(stick + 1) % 2];
         }
         let mut state = f32::from_bits(AXIS_STATE[n].load(Ordering::Relaxed));
         if state == value {
@@ -818,7 +829,8 @@ fn bind_keyboard() {
 }
 
 
-/// Subscribe mode (`LARP_CAMERA_PROBE=subscribe`): dump mode, plus each frame
+/// Subscribe mode (upstream's `LARP_CAMERA_PROBE=subscribe`, not read
+/// here): dump mode, plus each frame
 /// (on the game's input-update thread, from the entry of `0x2232ff0`) the
 /// game's own `0x41c9310(registry index 0)` = subscribe the control system to
 /// the keyboard/mouse device. Idempotent in the game (an index already in one
@@ -1085,6 +1097,9 @@ fn patch_seconds(m: u64, entries: &[(u32, u32, u32)], table: &[Native], alloc: e
             if let (Some(axis), LEFT_X | LEFT_Y | RIGHT_X | RIGHT_Y) = (axis, src) {
                 // 22m: right-stick entries too; remember which right axis (mouse pointing
                 // fallback in feed_axes when no key of the axis is held).
+                if let Some(slot) = AXIS_STICK.get(axis.wrapping_sub(AXIS_BASE) as usize) {
+                    slot.store((src - LEFT_X + 1) as u8, Ordering::Relaxed);
+                }
                 if let Some(slot) = AXIS_RIGHT.get(axis.wrapping_sub(AXIS_BASE) as usize) {
                     match src {
                         RIGHT_X => slot.store(1, Ordering::Relaxed),
@@ -1108,7 +1123,11 @@ fn patch_seconds(m: u64, entries: &[(u32, u32, u32)], table: &[Native], alloc: e
                     return (src, second, mode);
                 }
                 changed = true;
-                return (src, combo_source(&ks), mode);
+                // A trigger's second source carries the pad's trigger too: with one, the entry no
+                // longer heard the pad (1.3 RC4: R2 on INPUT_ATTACK's threshold mapping, no shot).
+                // The buttons likewise: the pad's button in the combo with the keys.
+                let combo = trigger_combo_source(&ks, src).or_else(|| button_combo_source(&ks, src));
+                return (src, combo.unwrap_or_else(|| combo_source(&ks)), mode);
             }
             let Some((_, _, pairs)) = table.iter().find(|t| t.0 == src) else { return (src, second, mode) };
             let Some(&(first, neg)) = pairs.first() else { return (src, second, mode) };
@@ -1222,10 +1241,33 @@ fn pointing_active() -> bool {
     maps.iter().any(|&(m, ctl)| copy(m + 0x18, 0x30).is_some_and(|b| u16::from_le_bytes([b[0], b[1]]) == ctl && b[0x29] == 1))
 }
 
+/// The camera's sources (the right stick's entries) with the pad's right stick `pad(true)` added
+/// outside the weapon wheel and pointing (`held`): the mouse and a pad together, neither lost.
+/// Before 1.3 RC4 the pad's stick got there only while the mouse's values were exactly 0.
+fn with_pad_stick(values: [f32; 2], held: bool, pad: impl FnOnce(bool) -> [f32; 2]) -> [f32; 2] {
+    if held {
+        return values;
+    }
+    let stick = pad(true);
+    [values[0] + stick[0], values[1] + stick[1]]
+}
+
+#[cfg(test)]
+#[test]
+fn the_pads_right_stick_adds_to_the_mouse_outside_the_wheel() {
+    let pad = |right: bool| if right { [0.5, -1.0] } else { [0.0; 2] };
+    assert_eq!(with_pad_stick([0.0; 2], false, pad), [0.5, -1.0], "pad only");
+    assert_eq!(with_pad_stick([0.25, 0.0], false, |_| [0.0; 2]), [0.25, 0.0], "mouse only");
+    assert_eq!(with_pad_stick([0.25, 0.5], false, pad), [0.75, -0.5], "both");
+    assert_eq!(with_pad_stick([0.3, 0.4], true, pad), [0.3, 0.4], "the wheel points with the mouse alone");
+}
+
 fn feed_wheel() {
-    let Some(lb_key) = native_bindings().iter().find(|t| t.0 == 0x3008).and_then(|t| t.2.first()).map(|p| p.0) else { return };
+    // No key for LB (the weapon wheel) is no wheel key; the camera's sources are fed all the same
+    // (before 1.3 RC4 this returned, and a pad's right stick never reached the camera).
+    let lb_key = native_bindings().iter().find(|t| t.0 == 0x3008).and_then(|t| t.2.first()).map_or(0, |p| p.0);
     // SAFETY: a plain query.
-    let wheel_key = our_window_in_front() && lb_key < 0x100 && unsafe { GetAsyncKeyState(lb_key as i32) } < 0;
+    let wheel_key = our_window_in_front() && lb_key != 0 && lb_key < 0x100 && unsafe { GetAsyncKeyState(lb_key as i32) } < 0;
     let pointing = pointing_active();
     static WAS_POINTING: AtomicBool = AtomicBool::new(false);
     if WAS_POINTING.swap(pointing, Ordering::Relaxed) != pointing {
@@ -1253,6 +1295,9 @@ fn feed_wheel() {
         }
         None => [x, -y],
     };
+    // Outside the wheel and pointing: the pad's right stick added, whose entries these sources
+    // took over (issue 240: the camera's and the menus' right stick).
+    let values = with_pad_stick(values, held, crate::native::pad_stick);
     // 22m: the pointing position for right-stick axis sources (feed_axes, no key held).
     let point = if pointing { [x, -y] } else { [0.0, 0.0] };
     for (slot, v) in POINT_FED.iter().zip(point) {
@@ -2781,8 +2826,106 @@ fn note_action_found(hash: u32) {
 static COMBOS: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new(Vec::new());
 static COMBO_STATE: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
 
+/// In a combo's key set: the host pads' left / right trigger ([`crate::native::pad_trigger`]),
+/// not a key (outside the virtual keys and the sources).
+const PAD_LT_VK: u32 = 0x1_0000;
+const PAD_RT_VK: u32 = 0x1_0001;
+
 fn combo_source(keys: &[u32]) -> u32 {
-    let vks: Vec<u32> = keys.iter().map(|&k| source_vk(k)).filter(|v| *v != 0).collect();
+    combo_of(keys.iter().map(|&k| source_vk(k)).filter(|v| *v != 0).collect())
+}
+
+/// For a pad trigger entry (`src` LT or RT): the combo of `keys` and that pad trigger, so the
+/// pad's trigger still reaches the entry once the keys are its second source; `None` for others.
+fn trigger_combo_source(keys: &[u32], src: u32) -> Option<u32> {
+    let pad = match src {
+        LT_SOURCE => PAD_LT_VK,
+        RT_SOURCE => PAD_RT_VK,
+        _ => return None,
+    };
+    let mut vks: Vec<u32> = keys.iter().map(|&k| source_vk(k)).filter(|v| *v != 0).collect();
+    vks.push(pad);
+    Some(combo_of(vks))
+}
+
+/// In a combo's key set: a pad button, `PAD_BUTTON_VK | ` its GameInput bit ([`NATIVE_PAD`]'s), held while the
+/// title's pad has it ([`crate::native::pad_button`]).
+const PAD_BUTTON_VK: u32 = 0x2_0000;
+
+/// For a pad button entry (`src` one of [`NATIVE_PAD`]'s sources): the combo of `keys` and that button, so the
+/// pad's button still reaches the entry once the keys are its second source (the R2 lesson of 1.3 RC4 for the
+/// buttons: an INPUT_ action's by-name keys, such as the weapon wheel's, go on its LB entry); `None` for others.
+fn button_combo_source(keys: &[u32], src: u32) -> Option<u32> {
+    let bit = NATIVE_PAD.iter().find(|p| p.1 == src)?.0;
+    let mut vks: Vec<u32> = keys.iter().map(|&k| source_vk(k)).filter(|v| *v != 0).collect();
+    vks.push(PAD_BUTTON_VK | bit);
+    Some(combo_of(vks))
+}
+
+/// A combo's value: 1.0 while any of its keys is `held`, else the largest of its pad triggers.
+#[cfg(test)]
+fn combo_value(vks: &[u32], held: impl Fn(u32) -> bool, trigger: impl Fn(bool) -> f32) -> f32 {
+    combo_value_with(vks, held, trigger, |_| false)
+}
+
+/// [`combo_value`], its pad buttons `button(bit)` too (1.0 while held).
+fn combo_value_with(vks: &[u32], held: impl Fn(u32) -> bool, trigger: impl Fn(bool) -> f32, button: impl Fn(u32) -> bool) -> f32 {
+    vks.iter().fold(0.0, |v: f32, &vk| {
+        v.max(match vk {
+            PAD_LT_VK => trigger(false),
+            PAD_RT_VK => trigger(true),
+            _ if vk & PAD_BUTTON_VK != 0 => f32::from(u8::from(button(vk & !PAD_BUTTON_VK))),
+            _ if held(vk) => 1.0,
+            _ => 0.0,
+        })
+    })
+}
+
+/// Every pad entry `patch_seconds` gives a second source still hears the pad input it replaced: the triggers and
+/// the buttons through their combo, the sticks through the sources fed with the pad's sticks (issue 240).
+#[cfg(test)]
+#[test]
+fn every_second_source_hears_its_pad_input() {
+    for &(bit, src, name) in &NATIVE_PAD {
+        let combo = button_combo_source(&[0x51], src).unwrap();
+        let vks = COMBOS.lock().unwrap()[(combo - 0x2200) as usize].clone();
+        assert_eq!(vks, vec![0x51, PAD_BUTTON_VK | bit], "{name}");
+        // The pad's button alone, the key alone, neither.
+        assert_eq!(combo_value_with(&vks, |_| false, |_| 0.0, |b| b == bit), 1.0, "{name}: the pad");
+        assert_eq!(combo_value_with(&vks, |vk| vk == 0x51, |_| 0.0, |_| false), 1.0, "{name}: the key");
+        assert_eq!(combo_value_with(&vks, |_| false, |_| 0.0, |b| b != bit), 0.0, "{name}: another button");
+    }
+    // The triggers keep theirs (1.3 RC4); the sticks are no button.
+    assert_eq!(button_combo_source(&[0x01], RT_SOURCE), None);
+    assert!(trigger_combo_source(&[0x01], RT_SOURCE).is_some());
+    for src in [LEFT_X, LEFT_Y, RIGHT_X, RIGHT_Y] {
+        assert_eq!(button_combo_source(&[0x51], src), None);
+        assert!(is_stick(src));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_trigger_combo_hears_the_pad_and_the_mouse() {
+    let rt = [0x01, PAD_RT_VK];
+    // The pad's R2 alone, the mouse and keyboard idle: R2's value reaches the entry (RC4: none did).
+    assert_eq!(combo_value(&rt, |_| false, |right| if right { 0.7 } else { 0.0 }), 0.7);
+    // Mouse1 alone still shoots.
+    assert_eq!(combo_value(&rt, |vk| vk == 0x01, |_| 0.0), 1.0);
+    // Both, and neither.
+    assert_eq!(combo_value(&rt, |vk| vk == 0x01, |_| 0.4), 1.0);
+    assert_eq!(combo_value(&rt, |_| false, |_| 0.0), 0.0);
+    // L2 is not R2's; a key-only combo hears no pad.
+    assert_eq!(combo_value(&rt, |_| false, |right| if right { 0.0 } else { 1.0 }), 0.0);
+    assert_eq!(combo_value(&[0x01], |_| false, |_| 1.0), 0.0);
+    // Only the trigger entries get the pad in their combo.
+    assert_eq!(trigger_combo_source(&[0x1000], 0x3007), None);
+    let with_pad = trigger_combo_source(&[0x1000], RT_SOURCE).unwrap();
+    assert_ne!(with_pad, combo_source(&[0x1000]), "Mouse1 alone elsewhere stays a key-only combo");
+    assert_eq!(COMBOS.lock().unwrap()[(with_pad - 0x2200) as usize], vec![0x01, PAD_RT_VK]);
+}
+
+fn combo_of(vks: Vec<u32>) -> u32 {
     let mut combos = COMBOS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(i) = combos.iter().position(|c| *c == vks) {
         return 0x2200 + i as u32;
@@ -2801,8 +2944,8 @@ fn feed_combos() {
     let front = our_window_in_front();
     let combos = COMBOS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     for (n, vks) in combos.iter().enumerate() {
-        let any = front && vks.iter().any(|&vk| vk_down(vk));
-        let value: f32 = if any { 1.0 } else { 0.0 };
+        // Keys while the game is in front; a pad trigger or button as the title's pad has it (as the sticks).
+        let value = combo_value_with(vks, |vk| front && vk_down(vk), crate::native::pad_trigger, crate::native::pad_button);
         let mut state = f32::from_bits(COMBO_STATE[n].load(Ordering::Relaxed));
         if state == value {
             continue;

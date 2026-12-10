@@ -74,22 +74,58 @@ namespace Larp
             return t;
         }
 
-        // The newest other larp-dilih folder beside `here` with a data\ folder (with saves in it if `saves`); null: none.
-        public static string Newest(string here, bool saves)
+        static string[] Dirs(string dir)
         {
-            string parent = Path.GetDirectoryName(Full(here)), best = null;
-            if (parent == null) return null;
-            try
-            {
-                foreach (string dir in Directory.GetDirectories(parent))
-                {
-                    string data = Path.Combine(dir, "data");
-                    if (Refuse(dir, here) != null || !Directory.Exists(data) || (saves && !HasSaves(data))) continue;
-                    if (best == null || Built(dir) > Built(best)) best = dir;
-                }
-            }
+            try { return Directory.GetDirectories(dir); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+            return new string[0];
+        }
+
+        // Where an older larp-dilih folder may be: beside `here`, and one level inside each folder beside it. A release
+        // is often unpacked into a folder of its own (Downloads\Larp-dilih-1.2.4.1\larp-dilih-c02ab34dc\ beside
+        // Downloads\Larp-dilih-1.3\larp-dilih-...\; players reported the bring-over finding nothing): when `here` is
+        // the only larp-dilih in its folder, the folders beside that folder are looked in too.
+        static List<string> Around(string here)
+        {
+            List<string> found = new List<string>();
+            string parent = Path.GetDirectoryName(Full(here));
+            if (parent == null) return found;
+            foreach (string dir in Dirs(parent))
+            {
+                found.Add(dir);
+                found.AddRange(Dirs(dir));
+            }
+            string grand = Path.GetDirectoryName(parent);
+            bool alone = found.TrueForAll(d => string.Equals(Full(d), Full(here), StringComparison.OrdinalIgnoreCase) || !IsInstall(d));
+            if (grand != null && alone)
+                foreach (string dir in Dirs(grand))
+                    if (!string.Equals(Full(dir), Full(parent), StringComparison.OrdinalIgnoreCase)) found.AddRange(Dirs(dir));
+            return found;
+        }
+
+        // A picked folder that is no larp-dilih folder itself but holds one (the folder a release was unpacked into):
+        // the newest one in it; else the folder as it is.
+        public static string Resolve(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir) || IsInstall(dir)) return dir;
+            string best = null;
+            foreach (string sub in Dirs(dir))
+                if (IsInstall(sub) && (best == null || Built(sub) > Built(best))) best = sub;
+            return best ?? dir;
+        }
+
+        // The newest other larp-dilih folder near `here` ([`Around`]) with a data\ folder (with saves in it if `saves`);
+        // null: none.
+        public static string Newest(string here, bool saves)
+        {
+            string best = null;
+            foreach (string dir in Around(here))
+            {
+                string data = Path.Combine(dir, "data");
+                if (Refuse(dir, here) != null || !Directory.Exists(data) || (saves && !HasSaves(data))) continue;
+                if (best == null || Built(dir) > Built(best)) best = dir;
+            }
             return best;
         }
 
@@ -277,6 +313,7 @@ namespace Larp
         // What was found and what to bring, with checkboxes; then the carry-over with a progress bar.
         public static void Ask(IWin32Window owner, Store store, string source, Action<string> done)
         {
+            source = Resolve(source);
             string here = Here(), why = Refuse(source, here);
             if (why != null) { MessageBox.Show(owner, why, "Bring over", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
             if (Process.GetProcessesByName("larp").Length > 0) { MessageBox.Show(owner, "larp is running: close it first.", "Bring over", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
@@ -291,7 +328,7 @@ namespace Larp
                 CheckBox cache = Check(Directory.Exists(oldCache) ? "Shaders (cache\\, " + Bytes(cacheSize) + "): makes the first start fast. " + (move ? "Moved: same drive, instant." : "Copied: another drive.") : "Shaders: no cache\\ there (moved already, or never made)", Directory.Exists(oldCache), 84);
                 bool own = ControlsDiffer(oldControls, Path.Combine(here, "controls.ini"));
                 CheckBox controls = Check(own ? "Controls (controls.ini): keep your own controls" : File.Exists(oldControls) ? "Controls: the old controls.ini is the same as this one" : "Controls: no controls.ini there", own, 112);
-                Label note = Theme.Label("Launcher settings (the game's .exe, folders, rows) are shared by every version already. Nothing in the old folder is deleted (moved shaders are made again if it is started). What is replaced here is kept as <name>.before-carry-over-<date>.", Theme.Small, Theme.Dim);
+                Label note = Theme.Label("Launcher settings are shared by every version. Old shaders are safe: a shader an update changed is made again, the rest are reused; delete cache\\ only to troubleshoot. Nothing in the old folder is deleted; what is replaced here is kept as <name>.before-carry-over-<date>.", Theme.Small, Theme.Dim);
                 note.AutoSize = false; note.SetBounds(16, 148, 488, 72);
                 Button go = Theme.Button("Bring over", true), cancel = Theme.Button("Cancel", false);
                 go.SetBounds(316, 248, 104, 34);
@@ -361,7 +398,7 @@ namespace Larp
             long total = 1 + (data ? Size(Path.Combine(source, "data")) : 0) + (controls ? Size(Path.Combine(source, "controls.ini")) : 0) + (cache && !move ? cacheSize : 0), copied = 0;
             bool stop = false;
             List<string> came = new List<string>(), kept = new List<string>();
-            string error = null;
+            string error = null, topped = "";
             DateTime now = DateTime.Now;
             using (Form f = Dialog("Bringing over", 440, 112))
             {
@@ -397,6 +434,8 @@ namespace Larp
                                 came.Add(what);
                             };
                             if (controls) one("controls.ini", "your controls", false, "Copying controls.ini...");
+                            // An older version's controls.ini: brought up to 1.3's keymap (KeyBindings.TopUp).
+                            if (controls && !Settings.KeymapTopUpOff(store)) topped = KeyBindings.TopUp(Path.Combine(here, "controls.ini"));
                             if (data)
                             {
                                 one("data", "settings and saves", false, "Copying settings and saves (data\\)...");
@@ -418,6 +457,7 @@ namespace Larp
             if (error == "cancelled") report += ". Cancelled: what was not finished stays in the old folder";
             else if (error != null) report += ". Stopped: " + error;
             if (kept.Count > 0) report += ". What was here is kept as " + string.Join(", ", kept.ToArray());
+            if (topped.Length > 0) report += ". controls.ini brought up to 1.3's keymap: " + topped;
             done(report + ".");
         }
     }

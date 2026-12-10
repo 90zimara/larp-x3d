@@ -169,8 +169,11 @@ pub(super) fn default_text() -> String {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
-            if let Some(var) = s.env {
-                tail.push_str(&format!(" {var} wins over it."));
+            match s.env {
+                // The file's cap wins over the variable (`super::load`).
+                Some(var) if s.key == "frame_rate" => tail.push_str(&format!(" {var} is used only while this is default.")),
+                Some(var) => tail.push_str(&format!(" {var} wins over it.")),
+                None => {}
             }
             out.push_str(&format!("; {tail}\n"));
             out.push_str(&format!("{} = default\n", s.key));
@@ -182,6 +185,13 @@ pub(super) fn default_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_rate_comment_says_the_file_wins() {
+        let text = default_text();
+        assert!(text.contains("LARP_FRAME_RATE is used only while this is default."));
+        assert!(text.contains("LARP_UPSCALER wins over it."));
+    }
 
     #[test]
     fn the_new_keys_round_trip_through_the_file() {

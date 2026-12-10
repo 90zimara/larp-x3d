@@ -44,7 +44,7 @@ impl Default for HostPolicy {
             "ole32.dll",
             "advapi32.dll",
             "iphlpapi.dll",
-            // The title's crash handler writes minidumps with it (loaded by name).
+            // The title's crash handler loads it by name; its minidump is refused in `modules::net`.
             "dbghelp.dll",
             // Same APIs as the console's (XAudio2 ordinal 1 is XAudio2Create
             // on both); Media Foundation reads local media files.
@@ -119,7 +119,23 @@ mod imp {
         proc.map(|f| f as *const () as usize)
     }
 
+    /// `LARP_HOST_LOAD_UNLOCKED=1` (off by default; read once): a host DLL
+    /// is loaded with the cache's lock let go. Loading takes the system's
+    /// loader lock, and code that runs under that one (a DLL's thread
+    /// attach, a title TLS callback) may look a function up here while
+    /// another thread holds the cache's lock for its load: each waits for
+    /// the other, and the process hangs (it cannot even exit). A thread that
+    /// loaded the same DLL meanwhile got the same module, which stays loaded.
+    /// From the earlier DILIH runtime (c719d0cf2).
+    fn load_unlocked() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LARP_HOST_LOAD_UNLOCKED").is_some_and(|v| v == "1"))
+    }
+
     fn module(dll: &str) -> Option<usize> {
+        if load_unlocked() {
+            return module_unlocked(dll);
+        }
         let key = dll.to_ascii_lowercase();
         let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&m) = cache.get(&key) {
@@ -136,5 +152,27 @@ mod imp {
             )
         } as usize;
         (handle != 0).then(|| *cache.entry(key).or_insert(handle))
+    }
+
+    /// [`module`] under `LARP_HOST_LOAD_UNLOCKED=1`: the load runs without
+    /// the cache's lock.
+    fn module_unlocked(dll: &str) -> Option<usize> {
+        let key = dll.to_ascii_lowercase();
+        let cache = || MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = cache().get(&key).copied();
+        if cached.is_some() {
+            return cached;
+        }
+        let name = CString::new(key.as_str()).ok()?;
+        // System32 only: never pick up a same-named DLL from the current folder or PATH.
+        // SAFETY: NUL-terminated DLL name; only allow-listed system DLLs get here.
+        let handle = unsafe {
+            LoadLibraryExA(
+                name.as_ptr().cast(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        } as usize;
+        (handle != 0).then(|| *cache().entry(key).or_insert(handle))
     }
 }

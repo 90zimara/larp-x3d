@@ -7,6 +7,8 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod fov;
+mod graphics_menu;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -24,9 +26,11 @@ mod precompile;
 mod run;
 mod shader;
 mod subrender;
+mod temporal_scale;
 mod tintfix;
 mod translate;
 mod weather;
+mod weather_pick;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -161,6 +165,16 @@ enum Command {
         #[arg(long)]
         test: bool,
     },
+    /// Delete what no run will use again from the cache folder
+    /// (`LARP_CACHE_DIR`): shader sets of other translators and switch
+    /// combinations, pipeline folders of other drivers, old pipelines and
+    /// temporary files, by the rule a run's start uses (`larp_pipeline::prune`,
+    /// `LARP_CACHE_MAX_GB`). Prints one line. The launcher's Clean old cache.
+    CleanCache {
+        /// Only say what would be deleted (as `LARP_CACHE_PRUNE=dry`).
+        #[arg(long)]
+        dry: bool,
+    },
     /// Make the game's pipelines before play, outside the game: translate
     /// the shaders in the given files (the game's shaders.rpf, its exe and
     /// DLLs) and create every pipeline earlier runs listed, on every
@@ -201,6 +215,7 @@ fn main() -> Result<()> {
     larp_core::logging::init();
     // SAFETY: no other thread runs yet.
     unsafe { larp_core::sense::scrub_env() };
+    larp_core::sense::say_dev();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -264,6 +279,19 @@ fn main() -> Result<()> {
                 println!("testing your controller: rumble then light bar colours");
             }
             larp_hle::modules::gameinput::list_pads(test, &mut |line| println!("{line}"));
+            Ok(())
+        }
+        Command::CleanCache { dry } => {
+            let cfg = larp_core::Config::load()?;
+            larp_core::ensure_outside_repo(&cfg.cache_dir)?;
+            let dry = dry || larp_pipeline::prune::Mode::from_env() == larp_pipeline::prune::Mode::Dry;
+            let options = larp_pipeline::prune::Options {
+                dry,
+                max_bytes: larp_pipeline::prune::max_bytes_from_env(),
+                current: Vec::new(),
+                now: std::time::SystemTime::now(),
+            };
+            println!("{}", larp_pipeline::prune::prune(&cfg.cache_dir, &options).line());
             Ok(())
         }
         Command::Precompile { paths, used_only, if_needed, jobs, progress } => precompile::run(paths, used_only, if_needed, jobs, progress),

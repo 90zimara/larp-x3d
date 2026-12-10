@@ -336,7 +336,46 @@ fn look() -> (Option<Figures>, u64) {
     let (figures, heaps) = (l.figures, l.heaps);
     drop(l);
     crate::texheap::keep_spares(spare_blocks(figures));
+    note_pressure(figures);
     (figures, heaps)
+}
+
+/// The share of the budget, percent, at which the card counts as near it
+/// ([`near_budget`]).
+pub(crate) const NEAR_PCT: u64 = 90;
+
+/// Whether the card's use is near or over its budget: at [`NEAR_PCT`] of it,
+/// or past the target (lower than that on a budget under 4 GB). The memory
+/// watch's trim holds the budget at the use (`press`), so a held budget is
+/// near too.
+pub(crate) fn near_budget(f: &Figures) -> bool {
+    f.used >= f.budget / 100 * NEAR_PCT || f.used > f.target()
+}
+
+/// [`near_budget`] at the last look, and the use and budget then (bytes; 0
+/// before figures): read by the layer's heaps of placed buffers
+/// (`crate::heaps`, `LARP_HEAPS_GIVE_BACK`) with no lock and no call.
+static NEAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NEAR_USED: AtomicU64 = AtomicU64::new(0);
+static NEAR_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+fn note_pressure(figures: Option<Figures>) {
+    NEAR.store(figures.as_ref().is_some_and(near_budget), Relaxed);
+    if let Some(f) = figures {
+        NEAR_USED.store(f.used, Relaxed);
+        NEAR_BUDGET.store(f.budget, Relaxed);
+    }
+}
+
+/// Whether the card was near or over its budget at the last look
+/// ([`near_budget`]); false with no figures. One atomic load.
+pub(crate) fn pressed() -> bool {
+    NEAR.load(Relaxed)
+}
+
+/// The use and the budget at the last look, bytes (0 before figures).
+pub(crate) fn pressure_figures() -> (u64, u64) {
+    (NEAR_USED.load(Relaxed), NEAR_BUDGET.load(Relaxed))
 }
 
 /// Empty heaps each of the streamed textures' pools keeps while the use is
@@ -433,11 +472,31 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
+    if place_atomic() {
+        return place_counted(f.used, f.budget / 10 * 8, bytes);
+    }
     let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// `LARP_PLACE_ATOMIC=1` (off; after LarpCeption f23fa82, from NoxVI):
+/// [`may_place`]'s check and its count of what it allowed are one step, so
+/// threads making copies at once cannot each pass the check on the same
+/// count and together go past four fifths of the budget.
+fn place_atomic() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PLACE_ATOMIC").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// With [`place_atomic`]: whether `bytes` more stay within `limit` with `used`
+/// and what was allowed since the look, counted if so.
+fn place_counted(used: u64, limit: u64, bytes: u64) -> bool {
+    PLACED_SINCE
+        .fetch_update(Relaxed, Relaxed, |since| (used + since + bytes <= limit).then_some(since + bytes))
+        .is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -594,6 +653,23 @@ mod tests {
     #[test]
     fn few_heaps_are_kept_with_no_figures() {
         assert_eq!(spare_blocks(None), SPARES_TIGHT);
+    }
+
+    #[test]
+    fn near_the_budget_from_90_percent_or_past_the_target() {
+        use super::near_budget;
+        let near = |budget: u64, used: u64| near_budget(&figures(budget, used).unwrap());
+        assert!(!near(16 * GB, 16 * GB / 100 * 89));
+        assert!(near(16 * GB, 16 * GB / 100 * 90));
+        assert!(near(16 * GB, 17 * GB), "over the budget");
+        // The 3070 of the parlour log: 7,735 of 7,250 MB.
+        assert!(near(7_250 << 20, 7_735 << 20));
+        // A small budget: the target (budget less 256 MB) is under 90%.
+        let f = figures(2 * GB, 2 * GB - (230 << 20)).unwrap();
+        assert!(f.used < f.budget / 100 * 90 && f.used > f.target());
+        assert!(near_budget(&f));
+        // The memory watch's hold: the budget is the use.
+        assert!(near(9 * GB, 9 * GB));
     }
 
     #[test]

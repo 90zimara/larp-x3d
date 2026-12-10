@@ -182,6 +182,11 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
+/// (`LARP_EARLY_COPY_KICK`) Whether tile mappings wait for [`send`].
+pub(crate) fn pending() -> bool {
+    PENDING.load(Ordering::Acquire)
+}
+
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
 
@@ -265,6 +270,23 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// `size` (0 taken as 1) rounded up to whole chunks; `None` where that overflows.
+fn round_up_to_chunk(size: u64, chunk: u64) -> Option<u64> {
+    size.max(1).checked_next_multiple_of(chunk)
+}
+
+/// The chunks, first and last, that the `len` bytes at `at` touch in a buffer `width` bytes
+/// wide: a zero-length use still holds the byte at `at`, and a span past the end (or one
+/// whose end overflows) is cut at it instead of wrapping back to an earlier chunk. From
+/// larp-amd 4.6.1, via larp-frontier v2026.12.08-exp2.
+fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> {
+    if chunk == 0 || at >= width {
+        return None;
+    }
+    let end = at.saturating_add(len.max(1)).min(width);
+    Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -275,7 +297,7 @@ impl Sparse {
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
-        let width = size.max(1).next_multiple_of(chunk);
+        let width = round_up_to_chunk(size, chunk)?;
         if width / chunk > u64::from(u32::MAX) {
             return None;
         }
@@ -325,11 +347,7 @@ impl Sparse {
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
     /// reached: its users' ranges lie in it).
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
-        if at >= self.width {
-            return None;
-        }
-        let end = (at + len.max(1)).min(self.width);
-        let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
+        let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
         let mut r = registry();
         let Registry { buffers, to_map, .. } = &mut *r;
@@ -459,6 +477,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
+    // Whether any mapping or unmapping is of the pieces' buffers, which the copy queue writes.
+    let mut geometry_any = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -472,6 +492,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             k.mapped = true;
             geometry |= e.class == Class::Geometry;
+            geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -492,6 +513,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -502,6 +524,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
+            geometry_any |= e.class == Class::Geometry;
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -516,6 +539,15 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
+    // The copy queue writes other chunks of the pieces' buffers while the graphics queue maps
+    // or unmaps theirs; D3D12's debug layer calls a mapping of a resource while another queue
+    // has writes to it in the air a race (message 1047; larp-amd issue 698 saw 41 of them before
+    // a page fault on an RX 9070 XT). The graphics queue goes behind the copies sent so far
+    // first; the copy queue only waits for mappings signalled before this, so neither waits for
+    // the other. From larp-amd 4.6.1, via larp-frontier v2026.12.08-exp2.
+    if geometry_any && (!unmaps.is_empty() || !maps.is_empty()) && tiles_after_copies() {
+        host.behind_copies(crate::queues::GRAPHICS);
+    }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
@@ -529,6 +561,17 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+/// Whether the pieces' mappings go behind the copy queue's writes ([`send`]): on unless
+/// `LARP_TILES_AFTER_COPIES=0`.
+fn tiles_after_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tiles_after_copies_of(std::env::var("LARP_TILES_AFTER_COPIES").ok().as_deref()))
+}
+
+fn tiles_after_copies_of(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
@@ -601,5 +644,40 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::{round_up_to_chunk, span_chunks, tiles_after_copies_of};
+
+    #[test]
+    fn rounds_nonempty_width_without_overflow() {
+        assert_eq!(round_up_to_chunk(0, 4), Some(4));
+        assert_eq!(round_up_to_chunk(4, 4), Some(4));
+        assert_eq!(round_up_to_chunk(5, 4), Some(8));
+        assert_eq!(round_up_to_chunk(u64::MAX, 4), None);
+        assert_eq!(round_up_to_chunk(1, 0), None);
+    }
+
+    #[test]
+    fn span_uses_one_byte_for_zero_length_and_clamps_to_width() {
+        assert_eq!(span_chunks(16, 4, 3, 0), Some((0, 0)));
+        assert_eq!(span_chunks(16, 4, 3, 2), Some((0, 1)));
+        assert_eq!(span_chunks(16, 4, 12, 100), Some((3, 3)));
+        assert_eq!(span_chunks(16, 4, 16, 1), None);
+    }
+
+    #[test]
+    fn overflowing_span_end_saturates_at_buffer_end() {
+        assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
+        assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn tiles_wait_for_copies_unless_turned_off() {
+        assert!(tiles_after_copies_of(None));
+        assert!(tiles_after_copies_of(Some("1")));
+        assert!(!tiles_after_copies_of(Some(" 0 ")));
     }
 }

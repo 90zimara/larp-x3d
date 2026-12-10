@@ -61,10 +61,37 @@ const TITLE: [Words; 25] = [
     [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
+/// `LARP_ANISO_16=1` (`crate::aniso16`): the 16x forms of [`TITLE`]'s
+/// anisotropic samplers (10, 14, 16 and 17, 18), made after [`TITLE`] at
+/// places 25 to 28 only with it on, so that their pipelines' blobs are kept
+/// apart from the 2x to 8x ones and read again in later runs. Append only.
+const TITLE_ANISO16: [Words; 4] = [
+    [0x55, 0x1, 0x1, 0x1, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x4, 0x4, 0x4, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x3, 0x3, 0x3, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+];
+
+/// The samplers [`prime`] makes, in their order: [`TITLE`], then
+/// [`TITLE_ANISO16`] with `LARP_ANISO_16=1`.
+fn seeded(aniso16: bool) -> Vec<Words> {
+    if aniso16 { TITLE.iter().chain(&TITLE_ANISO16).copied().collect() } else { TITLE.to_vec() }
+}
+
+/// The sampler [`prime`] made at `place`, of the first `seeded` it made.
+fn seeded_at(place: usize, seeded: usize) -> Option<&'static Words> {
+    if place >= seeded {
+        return None;
+    }
+    TITLE.get(place).or_else(|| TITLE_ANISO16.get(place - TITLE.len()))
+}
+
 /// The samplers made, by place, and their root signatures: kept, so that the
 /// driver keeps the places.
 struct Made {
     samplers: Vec<Words>,
+    /// How many of `samplers` [`prime`] made ([`seeded`]).
+    seeded: usize,
     _roots: Vec<ID3D12RootSignature>,
 }
 
@@ -80,26 +107,28 @@ pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let mut roots = Vec::with_capacity(TITLE.len());
-    for w in &TITLE {
+    let first = seeded(crate::aniso16::on());
+    let mut roots = Vec::with_capacity(first.len());
+    for w in &first {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => {
                 // The places after it would be off: [`places`] then names
                 // every blob for this run alone.
                 tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
+                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), seeded: 0, _roots: roots }));
                 return;
             }
         }
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    let _ = MADE.set(Mutex::new(Made { seeded: first.len(), samplers: first, _roots: roots }));
 }
 
 /// What the name of a blob takes besides its root signature: the places of
 /// its samplers. Empty without samplers and where the order does not matter.
-/// For a sampler not in [`TITLE`] the place is this run's own, and so is the
+/// For a sampler not in [`TITLE`] (nor, with `LARP_ANISO_16=1`, in
+/// [`TITLE_ANISO16`]) the place is this run's own, and so is the
 /// name: a later run never reads the blob. Call before the root signature is
 /// made.
 pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
@@ -120,7 +149,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
             made.samplers.len() - 1
         });
         name.extend((place as u32).to_le_bytes());
-        if TITLE.get(place) != Some(&w) {
+        if seeded_at(place, made.seeded) != Some(&w) {
             name.extend(run().to_le_bytes());
         }
     }
@@ -207,8 +236,37 @@ mod tests {
 
     #[test]
     fn the_titles_samplers_are_distinct() {
-        let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
-        assert_eq!(distinct.len(), TITLE.len());
+        let all: Vec<_> = TITLE.iter().chain(&TITLE_ANISO16).collect();
+        let distinct: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), all.len());
+    }
+
+    /// Off, the places are [`TITLE`]'s alone: a 16x form is not taken as
+    /// seeded. On, [`TITLE`]'s keep theirs and the 16x forms of its five
+    /// anisotropic ones are the four of [`TITLE_ANISO16`].
+    #[test]
+    fn the_16x_forms_are_seeded_only_with_the_switch() {
+        assert_eq!(seeded(false), TITLE.to_vec());
+        let on = seeded(true);
+        assert!(on.starts_with(&TITLE) && on.len() == TITLE.len() + TITLE_ANISO16.len());
+        for (i, w) in TITLE.iter().enumerate() {
+            assert_eq!(seeded_at(i, TITLE.len()), Some(w));
+            assert_eq!(seeded_at(i, on.len()), Some(w));
+        }
+        assert_eq!(seeded_at(TITLE.len(), TITLE.len()), None);
+        let mut promoted = 0;
+        for w in &TITLE {
+            let s = crate::aniso16::promote(&sampler(w));
+            if !crate::aniso16::anisotropic(w[0]) {
+                assert_eq!(s, sampler(w));
+                continue;
+            }
+            promoted += 1;
+            let p = on.iter().position(|m| *m == words(&s)).expect("a 16x form is seeded");
+            assert!(p >= TITLE.len());
+            assert_eq!(seeded_at(p, on.len()), Some(&words(&s)));
+        }
+        assert_eq!(promoted, 5);
     }
 
     /// Needs an NVIDIA card: every listed sampler is accepted and has its

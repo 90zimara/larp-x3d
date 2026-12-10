@@ -242,7 +242,7 @@ impl Caps {
             ),
             (
                 self.rt_tier >= D3D12_RAYTRACING_TIER_1_1.0,
-                "ray tracing tier 1.1: host ray tracing is off, the programs that trace rays are not run",
+                "ray tracing tier 1.1: host ray tracing is off, the programs that trace rays are not run unless LARP_SOFTWARE_RT=1",
             ),
             (
                 self.barycentrics,
@@ -250,7 +250,9 @@ impl Caps {
             ),
             (
                 self.upload_heaps,
-                "GPU upload heaps (Resizable BAR): scratch memory is in the PC's memory, read over the bus",
+                "GPU upload heaps: scratch memory is in the PC's memory, read over the bus (they need Windows 11 24H2 or newer \
+                 with Resizable BAR on and a current driver; on older Windows builds they are missing even with Resizable \
+                 BAR on, nothing to fix in larp)",
             ),
         ];
         for (_, what) in lacks.iter().filter(|(has, _)| !has) {
@@ -270,7 +272,22 @@ pub(crate) fn of(device: &ID3D12Device) -> &'static Caps {
     static CAPS: OnceLock<Caps> = OnceLock::new();
     CAPS.get_or_init(|| {
         let caps = Caps::query(device);
-        if pretend_pascal() { caps.into_pascal() } else { caps }
+        let caps = if pretend_pascal() { caps.into_pascal() } else { caps };
+        // Software walks are opt-in (`larp_shader::emit::sites::host_ray_queries`): untested on
+        // cards without DXR 1.1, where the programs with host queries are refused as in 1.2.4.2.
+        if larp_shader::emit::sites::host_ray_queries() {
+            if caps.rt_tier < D3D12_RAYTRACING_TIER_1_1.0 {
+                tracing::info!(
+                    "ray-traced effects are left out on this card (no DXR 1.1); LARP_SOFTWARE_RT=1 runs them in software (slow, untested)"
+                );
+            }
+        } else {
+            tracing::info!(
+                tier = format_args!("{}.{}", caps.rt_tier / 10, caps.rt_tier % 10),
+                "ray tracing in software (LARP_SOFTWARE_RT=1): the game's own structure walks are kept in its shaders; slow"
+            );
+        }
+        caps
     })
 }
 

@@ -98,6 +98,7 @@ pub(crate) enum Pool {
     /// The heaps the title's alias pool's host copies share
     /// (`crate::poolheap`); without sharing those copies are with the
     /// texture objects and the title memory copies.
+    #[allow(clippy::enum_variant_names)] // named for the title's alias pool, not for this enum
     AliasPool,
 }
 
@@ -381,7 +382,8 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    // The line is debug, or info with `LARP_VRAM_LINE=1` ([`line`]): nothing to do without either.
+    if !tracing::enabled!(tracing::Level::DEBUG) && !vram_line() { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
@@ -431,7 +433,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let text = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -468,4 +470,16 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    // `LARP_VRAM_LINE=1` shows it in a release build too (info).
+    if vram_line() {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
+}
+
+/// `LARP_VRAM_LINE=1`: the account's line at info, in a release build too.
+fn vram_line() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_VRAM_LINE").is_ok_and(|v| v == "1"))
 }

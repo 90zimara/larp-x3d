@@ -29,7 +29,8 @@
 //! past each 256 records, resets seen, the first approach as
 //! `recset_guard_would` (what `1` would have done), and a line every 5 s.
 //!
-//! With `LARP_RECSET_CHECK` on too: this module hooks only 0x144e4e010,
+//! With upstream's `LARP_RECSET_CHECK` on too (this port does not read
+//! it; kept for when the check is ported): this module hooks only 0x144e4e010,
 //! which the check does not; it is installed BEFORE the check (its byte
 //! checks see the original bytes); its calls into compact / release go
 //! through the check's hooks like any title call.

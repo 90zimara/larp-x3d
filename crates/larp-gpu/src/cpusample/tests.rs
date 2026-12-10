@@ -24,6 +24,17 @@ fn the_switches_are_read() {
         ("LARP_CPU_SAMPLE_SECONDS", "30"),
     ];
     assert_eq!(of(&all), Some((500.0, 90, 30)));
+    let start = |set: &[(&str, &str)]| {
+        asked(&|name| set.iter().find(|s| s.0 == name).map(|s| s.1.to_owned())).and_then(|a| a.start)
+    };
+    assert_eq!(start(&[("LARP_CPU_SAMPLE", "250")]), None);
+    assert_eq!(start(&[("LARP_CPU_SAMPLE", "250"), ("LARP_CPU_SAMPLE_START", " ")]), None);
+    assert_eq!(
+        start(&[("LARP_CPU_SAMPLE", "250"), ("LARP_CPU_SAMPLE_START", "E:\\runs\\go")]),
+        Some(std::path::PathBuf::from("E:\\runs\\go"))
+    );
+    // Without LARP_CPU_SAMPLE nothing is asked for, whatever START says.
+    assert_eq!(start(&[("LARP_CPU_SAMPLE_START", "go")]), None);
 }
 
 #[test]

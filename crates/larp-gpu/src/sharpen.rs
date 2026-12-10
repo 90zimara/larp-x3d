@@ -494,6 +494,7 @@ impl Pass {
             }
         };
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+        crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
         MADE.fetch_add(1, Relaxed);
         tracing::info!(
             size = format_args!("{}x{}", desc.Width, desc.Height),
@@ -528,6 +529,18 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
 pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+    record_as(list, state, output, hdr, None);
+}
+
+/// Whether the pass can sharpen a picture of `format` on this host (`crate::gametaa` asks first, so
+/// that a picture the pass cannot take gives nothing up).
+pub(crate) fn sharpens(format: DXGI_FORMAT) -> bool {
+    crate::host::host().is_some_and(|host| usable(&host.device, format))
+}
+
+/// [`record`], with the output's views (and our copy) of `format` where given: a typed format of a
+/// typeless texture (the game's TAA output, `crate::gametaa`).
+pub(crate) fn record_as(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool, format: Option<DXGI_FORMAT>) {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
@@ -542,7 +555,10 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let mode = mode();
     let Some(pipeline) = pass.pipeline(&host.device, mode, hdr) else { return };
     // SAFETY: a live resource.
-    let desc = unsafe { output.GetDesc() };
+    let mut desc = unsafe { output.GetDesc() };
+    if let Some(format) = format {
+        desc.Format = format;
+    }
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
     let (nis, cas) = (config(strength, width, height, hdr), cas_config(strength, width, height));
@@ -618,7 +634,7 @@ pub fn status() -> String {
         crate::dlss::DLSS | crate::dlss::DLSS_RR => format!("{name} on DLSS's picture."),
         crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
         crate::dlss::DITTO => "DittoSR sharpens by its own dittosr.ini (sharpness).".to_owned(),
-        _ => "The title's own upscaler is not sharpened.".to_owned(),
+        _ => crate::gametaa::sharpen_status(name),
     }
 }
 

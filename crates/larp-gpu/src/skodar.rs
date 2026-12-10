@@ -37,6 +37,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
@@ -125,15 +126,106 @@ static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// The most frames the card generates to each of the title's, as the driver
 /// last said (1 until it says).
 static MOST: AtomicU32 = AtomicU32::new(1);
+/// The driver said its most since the start ([`MOST`] is no longer the 1
+/// it starts at).
+static MOST_KNOWN: AtomicBool = AtomicBool::new(false);
 
 /// What the options last given say: on, and frames generated to each of the
-/// title's (0 off). One caller at a time.
+/// title's (0 off) as sent to Streamline. One caller at a time.
 struct Given {
     on: bool,
+    /// Frames generated to each of the title's, as sent (0 off).
     count: u32,
+    /// The count [`present`] was asked for when they were sent.
+    asked: u32,
+    /// Streamline's state could not be read when they were sent, so `count`
+    /// is short of `asked`: sent again once [`RETRY`] has passed (twice as
+    /// long after each try still short, up to 32 times).
+    short: bool,
+    /// Tries in a row sent short of the same count asked.
+    tries: u32,
+    /// When they were sent.
+    at: Option<Instant>,
 }
 
-static GIVEN: Mutex<Given> = Mutex::new(Given { on: false, count: 0 });
+impl Given {
+    const OFF: Given = Given { on: false, count: 0, asked: 0, short: false, tries: 0, at: None };
+
+    /// The options for `asked` frames generated to each (0 off) are sent
+    /// again: on or off changes, the count asked changes, or the last were
+    /// sent short of what was asked and [`RETRY`] has passed since.
+    fn send_now(&self, on: bool, asked: u32, now: Instant) -> bool {
+        let wait = RETRY * (1 << self.tries.min(5));
+        on != self.on
+            || asked != self.asked
+            || (self.short && self.at.is_none_or(|at| now.saturating_duration_since(at) >= wait))
+    }
+
+    /// Streamline took options for `asked` frames generated to each, `sent`
+    /// of them as sent; `short` where its state could not be read.
+    fn took(&mut self, on: bool, asked: u32, sent: u32, short: bool, now: Instant) {
+        let short = on && short && sent < asked;
+        self.tries = if short && self.short && self.on && self.asked == asked { self.tries + 1 } else { 0 };
+        self.on = on;
+        self.count = if on { sent } else { 0 };
+        self.asked = asked;
+        self.short = short;
+        self.at = Some(now);
+    }
+}
+
+/// Options sent short of what was asked because Streamline's state could not
+/// be read are sent again this long after.
+const RETRY: Duration = Duration::from_secs(2);
+
+static GIVEN: Mutex<Given> = Mutex::new(Given::OFF);
+
+/// The driver's most frames generated to each of the title's, where
+/// Streamline's state was read with `code` (filled also with the out-of-VRAM
+/// warning: [`abi::state_filled`]); none where it was not.
+fn most_read(code: i32, max: u32) -> Option<u32> {
+    abi::state_filled(code).then_some(max.max(1))
+}
+
+/// Frames generated to each of the title's for `count` asked: up to the
+/// driver's most where it was `read`, else 1; up to `lifted` (the RTX 40
+/// unlock's most) where that is more.
+fn each_for(count: u32, read: Option<u32>, lifted: Option<u32>) -> u32 {
+    let most = read.unwrap_or(1);
+    count.min(lifted.map_or(most, |lifted| most.max(lifted)))
+}
+
+/// Streamline says the card is out of video memory (its out-of-VRAM
+/// warning), as last heard; and the changes said in the log.
+static OUT_OF_VRAM: AtomicBool = AtomicBool::new(false);
+static OUT_OF_VRAM_SAID: AtomicU32 = AtomicU32::new(0);
+/// Changes of [`OUT_OF_VRAM`] said in the log at most (a card at its budget
+/// may go over and back often).
+const OUT_OF_VRAM_LINES: u32 = 20;
+
+/// A call that read Streamline's frame generation state answered `code`: a
+/// line when its out-of-VRAM warning comes or goes.
+fn heard(code: i32) {
+    let short = code == abi::RESULT_WARN_OUT_OF_VRAM;
+    if !short && code != abi::RESULT_OK {
+        return;
+    }
+    if OUT_OF_VRAM.swap(short, Relaxed) == short {
+        return;
+    }
+    let said = OUT_OF_VRAM_SAID.fetch_add(1, Relaxed);
+    if said >= OUT_OF_VRAM_LINES {
+        return;
+    }
+    let last = if said + 1 == OUT_OF_VRAM_LINES { " (further changes are not logged)" } else { "" };
+    if short {
+        tracing::warn!(
+            "Skodar frame generation: Streamline reports the card out of video memory; generation may drop{last}"
+        );
+    } else {
+        tracing::info!("Skodar frame generation: Streamline no longer reports the card out of video memory{last}");
+    }
+}
 
 fn given() -> std::sync::MutexGuard<'static, Given> {
     GIVEN.lock().unwrap_or_else(|e| e.into_inner())
@@ -536,6 +628,12 @@ pub fn offered() -> Result<u32, String> {
     Ok(MOST.load(Relaxed).max(1))
 }
 
+/// The driver has said the most frames it generates ([`offered`] is 1
+/// before, whatever the card).
+pub fn most_known() -> bool {
+    MOST_KNOWN.load(Relaxed)
+}
+
 // Reflex, for `crate::reflex` while Streamline is in: Streamline's
 // frame generation needs its sleep and markers to come through Streamline.
 
@@ -820,7 +918,8 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
     };
     let on = tagged && count > 0;
     let wanted = if on { count } else { 0 };
-    if on != given.on || wanted != given.count {
+    let now = Instant::now();
+    if given.send_now(on, wanted, now) {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers;
@@ -828,16 +927,32 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         options.color_height = size[1];
         options.on_error_callback = Some(present_error);
         options.num_frames_to_generate = 1;
+        let mut short = false;
         if on {
             // The most the driver makes for these back buffers and size.
             let mut state = abi::DlssgState::default();
             // SAFETY: a structure to fill, with the options it reads.
             let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, &options) };
-            let most = if code == abi::RESULT_OK { state.num_frames_to_generate_max.max(1) } else { 1 };
-            MOST.store(most, Relaxed);
+            heard(code);
+            // Out of VRAM is a warning, the state filled: its most stands.
+            // Not read: 1 for now, sent again after `RETRY`, and the most
+            // the driver said before kept.
+            let read = most_read(code, state.num_frames_to_generate_max);
+            if let Some(most) = read {
+                MOST.store(most, Relaxed);
+                MOST_KNOWN.store(true, Relaxed);
+            } else {
+                short = true;
+                once!(
+                    warn,
+                    code,
+                    result = abi::result_name(code),
+                    "Streamline frame generation: its state could not be read; 1 generated to each frame for now"
+                );
+            }
             // Past the driver's most with the RTX 40 unlock on (`crate::mfg_unlock`).
-            let most = if crate::mfg_unlock::unlocked_now() { most.max(crate::dlssfg::MOST_GENERATED) } else { most };
-            options.num_frames_to_generate = crate::mfg_unlock::allowed(count.min(most));
+            let lifted = crate::mfg_unlock::unlocked_now().then_some(crate::dlssfg::MOST_GENERATED);
+            options.num_frames_to_generate = crate::mfg_unlock::allowed(each_for(count, read, lifted));
         }
         // SAFETY: filled options for the viewport, on the presenting thread.
         let code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
@@ -848,9 +963,9 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             result = abi::result_name(code),
             "Streamline frame generation switched"
         );
-        if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
-            given.on = on;
-            given.count = wanted;
+        if abi::state_filled(code) {
+            // What was sent, so that a count sent short is raised again.
+            given.took(on, wanted, options.num_frames_to_generate, short, now);
             if !on {
                 SHOWN.store(0, Relaxed);
             }
@@ -888,10 +1003,10 @@ pub(crate) fn presented() {
     let viewport = abi::ViewportHandle::new(VIEWPORT);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
+    heard(code);
     // Once the card's use passes its budget, Streamline answers with the out-of-VRAM warning;
-    // the state is still filled in and frame generation goes on, as `present` already takes
-    // that code when the options are given.
-    if code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
+    // the state is still filled in and frame generation goes on (`abi::state_filled`).
+    if !abi::state_filled(code) {
         return;
     }
     SHOWN.store(state.num_frames_actually_presented, Relaxed);
@@ -899,6 +1014,7 @@ pub(crate) fn presented() {
     crate::overlay::perf::presented_more(u64::from(state.num_frames_actually_presented.saturating_sub(1)));
     if state.num_frames_to_generate_max > 0 {
         MOST.store(state.num_frames_to_generate_max, Relaxed);
+        MOST_KNOWN.store(true, Relaxed);
     }
     let before = STATUS.swap(state.status, Relaxed);
     if state.status != before {
@@ -924,8 +1040,7 @@ pub(crate) fn resizing() {
         let viewport = abi::ViewportHandle::new(VIEWPORT);
         // SAFETY: filled options.
         unsafe { (functions.dlssg_set_options)(&viewport, &options) };
-        given.on = false;
-        given.count = 0;
+        *given = Given::OFF;
         SHOWN.store(0, Relaxed);
     }
 }
@@ -940,4 +1055,86 @@ pub fn shown_each() -> u32 {
 pub(crate) fn generating() -> u32 {
     let given = given();
     if given.on { given.count.min(MOST.load(Relaxed)) } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Out of VRAM fills the state: the driver's most stands (the 2x of #297
+    /// came from taking it as a failure). Real errors read nothing.
+    #[test]
+    fn the_out_of_vram_warning_keeps_the_most() {
+        assert_eq!(most_read(abi::RESULT_WARN_OUT_OF_VRAM, 3), Some(3));
+        assert_eq!(most_read(abi::RESULT_OK, 3), Some(3));
+        assert_eq!(most_read(abi::RESULT_OK, 0), Some(1));
+        assert_eq!(each_for(3, most_read(abi::RESULT_WARN_OUT_OF_VRAM, 3), None), 3);
+        // Errors: 1 for now.
+        for error in [1, abi::RESULT_FEATURE_NOT_SUPPORTED, 38] {
+            assert_eq!(most_read(error, 3), None);
+            assert_eq!(each_for(3, most_read(error, 3), None), 1);
+        }
+        // The card's own most still caps; the unlock lifts past it.
+        assert_eq!(each_for(3, Some(1), None), 1);
+        assert_eq!(each_for(3, Some(1), Some(3)), 3);
+        assert_eq!(each_for(2, None, Some(3)), 2);
+    }
+
+    /// What is kept is what was sent, not what was asked.
+    #[test]
+    fn the_count_given_is_the_count_sent() {
+        let now = Instant::now();
+        let mut given = Given::OFF;
+        given.took(true, 3, 1, true, now);
+        assert_eq!((given.on, given.count, given.asked, given.short), (true, 1, 3, true));
+        given.took(true, 3, 3, false, now);
+        assert_eq!((given.count, given.short), (3, false));
+        given.took(false, 0, 1, false, now);
+        assert_eq!((given.on, given.count, given.short), (false, 0, false));
+        // Sent all that was asked: not short, whatever the state read.
+        given.took(true, 1, 1, true, now);
+        assert!(!given.short);
+    }
+
+    /// A count sent short while the state could not be read goes back to
+    /// 3x at a later frame once it reads again; one sent in full stays.
+    #[test]
+    fn a_later_frame_raises_a_short_count_again() {
+        let start = Instant::now();
+        let mut given = Given::OFF;
+        assert!(given.send_now(true, 3, start));
+        // The state not read: 1 sent of 3.
+        let read = most_read(38, 3);
+        given.took(true, 3, each_for(3, read, None), read.is_none(), start);
+        assert_eq!(given.count, 1);
+        // Not every frame: after `RETRY`, then twice as long while still short.
+        assert!(!given.send_now(true, 3, start + RETRY / 2));
+        let retry = start + RETRY;
+        assert!(given.send_now(true, 3, retry));
+        given.took(true, 3, 1, true, retry);
+        assert_eq!(given.tries, 1);
+        assert!(!given.send_now(true, 3, retry + RETRY));
+        let later = retry + RETRY * 2;
+        assert!(given.send_now(true, 3, later));
+        // Out of VRAM now: the state is filled, 3 sent.
+        let read = most_read(abi::RESULT_WARN_OUT_OF_VRAM, 3);
+        given.took(true, 3, each_for(3, read, None), read.is_none(), later);
+        assert_eq!((given.count, given.tries), (3, 0));
+        assert!(!given.send_now(true, 3, later + RETRY * 100));
+        // A change of the count asked, or off, is sent at once.
+        assert!(given.send_now(true, 2, later));
+        assert!(given.send_now(false, 0, later));
+    }
+
+    /// The card's own most (1 on an RTX 40) is not a shortfall: not sent
+    /// again and again.
+    #[test]
+    fn the_cards_own_most_is_not_retried() {
+        let start = Instant::now();
+        let mut given = Given::OFF;
+        let read = most_read(abi::RESULT_OK, 1);
+        given.took(true, 3, each_for(3, read, None), read.is_none(), start);
+        assert_eq!(given.count, 1);
+        assert!(!given.send_now(true, 3, start + RETRY * 10));
+    }
 }

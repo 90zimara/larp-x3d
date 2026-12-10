@@ -12,6 +12,12 @@
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
+//!
+//! Each translator key has a folder of its own under the cache folder, named
+//! by the key's first 16 hex digits ([`set`]): a translator or a switch
+//! combination is a set the start of a run can delete whole once it is not
+//! used any more (`crate::cache_prune`, `larp_pipeline::prune`). Before 1.3
+//! the entries of every key were mixed under the cache folder itself.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -22,18 +28,41 @@ use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
-static CACHE: OnceLock<Cache> = OnceLock::new();
+/// The shaders' folder of the cache (`<LARP_CACHE_DIR>\shaders`).
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
-        Ok(cache) => {
-            let _ = CACHE.set(cache);
+    match Cache::open(&dir) {
+        Ok(_) => {
+            let _ = ROOT.set(dir);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
     }
+}
+
+/// This translator's set: the folder of its key ([`key_hex`], 16 digits) under
+/// [`ROOT`], opened at the first translation (the key needs the host's view
+/// heap) and marked used then (`larp_pipeline::prune::mark_used`).
+fn set() -> Option<&'static Cache> {
+    static SET: OnceLock<Option<Cache>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let dir = ROOT.get()?.join(&key_hex()[..16]);
+        match Cache::open(&dir) {
+            Ok(cache) => {
+                let before = larp_pipeline::prune::mark_used(&dir);
+                crate::cache_prune::current(dir, before);
+                Some(cache)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh");
+                None
+            }
+        }
+    })
+    .as_ref()
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -86,6 +115,8 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::mad64_carry_dwords()),
             u8::from(larp_shader::emit::i64_compare_dwords()),
         ]);
+        // And `LARP_NO_LIVE_QUADS` as this host takes it (on by default on AMD under Windows).
+        key_no_live_quads(&mut hash, larp_shader::emit::no_live_quads_key().as_deref());
         // And whether its waves are all of one size, where the conservative translation
         // leaves the wave-size pin out (`host_shader_conservative`).
         hash.update(&[u8::from(larp_shader::emit::pin_droppable(32)), u8::from(larp_shader::emit::pin_droppable(64))]);
@@ -104,6 +135,19 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// The part of [`build`]'s key for `LARP_NO_LIVE_QUADS` (`larp_shader::emit::no_live_quads_key`):
+/// its effective value on this host, the vendor's default included, so the translations of an
+/// AMD card's default (pixel programs with live-quad kills leaving at the kill) and of
+/// another card's, or of the switch's on and off arms, are never served for each other.
+/// `SWITCHES` alone keys only what the environment says.
+fn key_no_live_quads(hash: &mut blake3::Hasher, effective: Option<&str>) {
+    hash.update(b"LARP_NO_LIVE_QUADS(host)=");
+    if let Some(value) = effective {
+        hash.update(value.as_bytes());
+    }
+    hash.update(&[0]);
 }
 
 /// `LARP_INTERP_HIGH_HALF` (`report` or `1`, GIMZZY's larp fork v3.0.0): the translation
@@ -158,7 +202,15 @@ pub fn translate_into_cache(container: &[u8]) -> bool {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let r = larp_shader::emit::translate(c).map_err(|e| e.to_string());
+        // (logged when translated, not on a cache hit: a translator change translates again)
+        if r.is_ok() && larp_shader::emit::last_approximate() {
+            let h = u64::from_be_bytes(blake3::hash(c).as_bytes()[..8].try_into().expect("8 bytes"));
+            tracing::info!(program = format!("{h:016x}"), "shader: wave64 program in an approximate 32-lane form (each half-wave its own wave-wide results)");
+        }
+        r
+    };
     translation(container, "shader.dxil", translate)
 }
 
@@ -183,7 +235,7 @@ fn translation(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     interp_report_start();
-    match CACHE.get() {
+    match set() {
         Some(cache) => cached(
             cache,
             id,
@@ -234,6 +286,7 @@ const KEYED: usize = 32 + 1 + 1 + 32;
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`larp_shader::emit::rules_for`).
+#[allow(clippy::too_many_arguments)] // each part of the cache key, named
 fn cached(
     cache: &Cache,
     id: &'static str,
@@ -534,4 +587,23 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+#[test]
+fn the_key_differs_by_the_effective_no_live_quads() {
+    let key = |effective: Option<&str>| {
+        let mut hash = blake3::Hasher::new();
+        key_no_live_quads(&mut hash, effective);
+        *hash.finalize().as_bytes()
+    };
+    // NVIDIA and Intel, and AMD with `LARP_NO_LIVE_QUADS=0`: nothing taken.
+    let off = key(None);
+    // AMD's default, and `=1` on any card.
+    let all = key(Some("all"));
+    let list = key(Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
+    assert_ne!(off, all);
+    assert_ne!(off, list);
+    assert_ne!(all, list);
+    assert_eq!(all, key(Some("all")));
 }

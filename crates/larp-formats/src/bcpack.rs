@@ -16,6 +16,7 @@ use std::fmt;
 
 // shortcut: x86_64 only, like the rest of the workspace (rust-toolchain.toml); gate it if another target is ever built.
 mod avx2;
+mod bc7_fast;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -117,6 +118,9 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    /// `LARP_BCPACK_BC7=fast`'s control layouts and dictionary, made at its
+    /// first block ([`bc7_fast`]).
+    packed_bc7: std::sync::OnceLock<(Vec<bc7_fast::Control>, Vec<bc7_fast::History>)>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -285,6 +289,7 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            packed_bc7: std::sync::OnceLock::new(),
         })
     }
 }
@@ -300,6 +305,12 @@ pub fn old_bc7_reading() -> bool {
 /// else (or with `LARP_BCPACK_SCALAR=1`) `scalar`.
 pub fn lanes_in_use() -> &'static str {
     if avx2::on() { "AVX2" } else { "scalar" }
+}
+
+/// Whether BC7 blocks are made with BMI2 (`LARP_BCPACK_BC7=fast`, off;
+/// needs BMI2), for the log.
+pub fn bc7_fast() -> bool {
+    bc7_fast::on()
 }
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
@@ -340,6 +351,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
         5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
         6 => bc6(records, out, &t.bc6),
+        _ if bc7_fast::on() => bc7_fast::blocks(records, out, t),
         _ => bc7(records, out, t),
     }
 }
@@ -1626,5 +1638,72 @@ mod tests {
             }
         }
         println!("all layouts: {:.2}x", all_scalar / all_avx2);
+    }
+
+    /// `LARP_BCPACK_BC7=fast` makes the same bytes as the scalar BC7 path,
+    /// or refuses the same block, on noise records with the shipped tables
+    /// (both dictionaries' readings) and with ours.
+    #[test]
+    fn bc7_fast_matches_bc7() {
+        if !std::arch::is_x86_feature_detected!("bmi2") {
+            return;
+        }
+        let ours = Tables::parse(&tables()).unwrap();
+        let shipped = [
+            Tables::parse_with(BUILTIN, false).unwrap(),
+            Tables::parse_with(BUILTIN, true).unwrap(),
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for t in shipped.iter().chain([&ours]) {
+            for round in 0..64 {
+                let blocks = 512;
+                let records: Vec<u8> = (0..blocks * 32)
+                    .map(|k| {
+                        let b = next() as u8;
+                        // Mostly near references, some far into the dictionary.
+                        match k % 32 {
+                            0..4 if round % 2 == 0 => b & 3,
+                            _ => b,
+                        }
+                    })
+                    .collect();
+                let mut slow = vec![0u8; blocks * 16];
+                let mut fast = vec![0u8; blocks * 16];
+                let a = bc7(records.chunks_exact(32), slow.chunks_exact_mut(16), t);
+                let b = bc7_fast::blocks(records.chunks_exact(32), fast.chunks_exact_mut(16), t);
+                assert_eq!(a.map_err(|e| e.0), b.map_err(|e| e.0), "round {round}");
+                assert!(slow == fast, "round {round}: blocks differ");
+            }
+            // Every control word, one block each, references to the dictionary.
+            let records: Vec<u8> = (0..512u32)
+                .flat_map(|c| {
+                    let mut r = [0u8; 32];
+                    for b in &mut r {
+                        *b = next() as u8;
+                    }
+                    r[30] = (c & 31) as u8;
+                    r[31] = (c >> 5) as u8;
+                    r
+                })
+                .collect();
+            for chunk in records.chunks_exact(32) {
+                let (mut slow, mut fast) = ([0u8; 16], [0u8; 16]);
+                let a = bc7(std::iter::once(chunk), std::iter::once(&mut slow[..]), t);
+                let b = bc7_fast::blocks(std::iter::once(chunk), std::iter::once(&mut fast[..]), t);
+                assert_eq!(a.map_err(|e| e.0), b.map_err(|e| e.0));
+                assert_eq!(
+                    slow,
+                    fast,
+                    "control {}",
+                    u16::from(chunk[31]) << 5 | u16::from(chunk[30])
+                );
+            }
+        }
     }
 }

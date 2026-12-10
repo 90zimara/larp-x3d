@@ -44,11 +44,28 @@ pub fn dump_stacks_on_schedule() {
     let start = std::time::Instant::now();
     std::thread::spawn(move || {
         for t in times {
-            let at = std::time::Duration::from_secs_f64(t.max(0.0));
-            std::thread::sleep(at.saturating_sub(start.elapsed()));
+            std::thread::sleep(at(t).saturating_sub(start.elapsed()));
             dump_stacks();
         }
     });
+}
+
+/// `t` seconds as a duration: below 0 (or NaN) at once, past what a duration holds (or
+/// infinite) never, where `from_secs_f64` panicked and the thread printed no stacks at all
+/// (LarpCity #3250, via larp-frontier).
+fn at(t: f64) -> std::time::Duration {
+    std::time::Duration::try_from_secs_f64(t.max(0.0)).unwrap_or(std::time::Duration::MAX)
+}
+
+#[cfg(test)]
+#[test]
+fn schedule_times_never_panic() {
+    use std::time::Duration;
+    assert_eq!(at(2.5), Duration::from_millis(2500));
+    assert_eq!(at(-1.0), Duration::ZERO);
+    assert_eq!(at(f64::NAN), Duration::ZERO);
+    assert_eq!(at(f64::INFINITY), Duration::MAX);
+    assert_eq!(at(1e30), Duration::MAX);
 }
 
 /// `THREAD_BASIC_INFORMATION` (ntddk).

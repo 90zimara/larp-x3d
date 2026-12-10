@@ -70,6 +70,71 @@ unsafe extern "C" {
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64);
+    fn larp_d3d12ma_texture_heap(texture: *mut c_void, own: *mut i32) -> u64;
+    fn larp_d3d12ma_heap_used(heap: u64) -> u64;
+    fn larp_d3d12ma_set_modes(pack: i32, track: i32);
+    fn larp_d3d12ma_set_cache(cache: i32);
+    fn larp_d3d12ma_texture_late(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        state: i32,
+        late: extern "C" fn(u64) -> i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+    ) -> HRESULT;
+}
+
+/// `LARP_TEXHEAP_FAST=1|cache|late` (off; A/B; after LarpCeption f23fa82,
+/// from NoxVI): `cache`, the device's sizes of a texture description (and
+/// whether it may be placed on 4 KiB) kept per thread for the last 128
+/// descriptions, instead of one or two `GetResourceAllocationInfo` calls a
+/// texture; `late`, the card's budget (`crate::cardmem::may_grow`) asked
+/// only when the heaps there are have no room for the texture, instead of
+/// before every texture. `1`: both. The textures land where they did.
+fn fast() -> (bool, bool) {
+    static ASKED: OnceLock<(bool, bool)> = OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("LARP_TEXHEAP_FAST").as_deref().map(str::trim) {
+        Ok("1") => (true, true),
+        Ok("cache") => (true, false),
+        Ok("late") => (false, true),
+        _ => (false, false),
+    })
+}
+
+/// `late`'s word, for the shim: whether a heap of `bytes` may be made.
+extern "C" fn may_grow_late(bytes: u64) -> i32 {
+    i32::from(crate::cardmem::may_grow(bytes))
+}
+
+/// `LARP_TEXHEAP_PACK=1` (off by default; GIMZZY's guide fixes): pieces cut
+/// from the pools' heaps by best fit (the allocator's `STRATEGY_MIN_MEMORY`).
+fn pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TEXHEAP_PACK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// [`heap_of`] for a texture with a heap of its own.
+pub(crate) const OWN_HEAP: u64 = 1;
+
+/// The heap `texture` is placed in, [`OWN_HEAP`] for one with a heap of its
+/// own; 0 if not known (not the allocator's, or `LARP_KEPT_BY_HEAP` off).
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> u64 {
+    let mut own = 0;
+    // SAFETY: a query of a live texture's private data; the out pointer is ours.
+    let heap = unsafe { larp_d3d12ma_texture_heap(texture.as_raw(), &mut own) };
+    if heap == 0 && own != 0 { OWN_HEAP } else { heap }
+}
+
+/// The bytes the pieces of `heap` (from [`heap_of`]) take.
+pub(crate) fn heap_used(heap: u64) -> u64 {
+    if heap <= OWN_HEAP {
+        return 0;
+    }
+    // SAFETY: a map lookup under the shim's lock.
+    unsafe { larp_d3d12ma_heap_used(heap) }
 }
 
 /// The size of a heap of the pools' by default: textures of up to this are
@@ -138,6 +203,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(host), &mut allocator).ok()?;
                     larp_d3d12ma_spares(allocator, SPARES.load(Ordering::Relaxed));
+                    larp_d3d12ma_set_modes(i32::from(pack()), i32::from(crate::mips::kept_by_heap()));
+                    if fast().0 {
+                        larp_d3d12ma_set_cache(1);
+                    }
                     Ok(Allocator(allocator))
                 })()
             };
@@ -148,6 +217,17 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                          layer's pools, a heap made while the card's budget allows",
                         block(host) >> 20
                     );
+                    if fast() != (false, false) {
+                        let (cache, late) = fast();
+                        tracing::info!(cache, late, "placed textures: LARP_TEXHEAP_FAST (sizes kept per thread, budget asked late)");
+                    }
+                    if pack() || crate::mips::kept_by_heap() {
+                        tracing::info!(
+                            "placed textures: LARP_TEXHEAP_PACK={} (best fit), LARP_KEPT_BY_HEAP={} (kept textures                              dropped from the emptiest heaps first)",
+                            u8::from(pack()),
+                            u8::from(crate::mips::kept_by_heap())
+                        );
+                    }
                     Some(allocator)
                 }
                 Err(e) => {
@@ -172,21 +252,39 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(block(host));
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
-    let made = unsafe {
-        larp_d3d12ma_texture(
-            allocator.0,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            grow.into(),
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
+    let made = if fast().1 {
+        unsafe {
+            larp_d3d12ma_texture_late(
+                allocator.0,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                may_grow_late,
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        }
+    } else {
+        let grow = crate::cardmem::may_grow(block(host));
+        // SAFETY: the allocator and the device are live; `desc` is a whole
+        // description the caller holds; the out pointers are ours.
+        unsafe {
+            larp_d3d12ma_texture(
+                allocator.0,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow.into(),
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        }
     };
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();

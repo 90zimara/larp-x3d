@@ -9,7 +9,7 @@
 //! switch the lowering wrote the low half whatever op_sel said, and ignored
 //! the instruction's clamp and output modifier.
 //!
-//! Modes (unset, `0`, `off`: today's translation byte for byte):
+//! Modes (`0`, `off`: the old translation byte for byte; unset is `1` since 1.3):
 //! - `report`: translation unchanged; each program translated this run is
 //!   scanned once and its `v_interp_p2_f16` counted (with op_sel[3], with
 //!   clamp, with an output modifier, reading the attribute's high half),
@@ -57,7 +57,8 @@ impl InterpHigh {
 /// when it is none of the known ones (then off).
 fn parse(v: Option<&str>) -> (InterpHigh, Option<String>) {
     let Some(v) = v else {
-        return (InterpHigh::Off, None);
+        // on unless asked off: the fix the larp forks ship (larpcity/larp #2095, 7b6f7c77)
+        return (InterpHigh::Live, None);
     };
     let v = v.trim().to_ascii_lowercase();
     match v.as_str() {
@@ -177,7 +178,7 @@ mod tests {
 
     #[test]
     fn the_switch_parses_or_stays_off() {
-        assert_eq!(parse(None).0, InterpHigh::Off);
+        assert_eq!(parse(None).0, InterpHigh::Live);
         assert_eq!(parse(Some("0")).0, InterpHigh::Off);
         assert_eq!(parse(Some(" Report ")).0, InterpHigh::Report);
         assert_eq!(parse(Some("1")).0, InterpHigh::Live);

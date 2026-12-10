@@ -133,23 +133,64 @@ namespace Larp
         public string Env;      // the variable larp reads it from (null: none)
         public string[] Sets;   // the variable's text for each of Values (null: the value itself; a null entry: not set)
         public string Disabled; // why the row is greyed out and not used (null: it is not)
+        public string Held;     // the one value a player's run offers and runs at, the others held back until DEV=1 is in Further switches (null: every value)
+        public string HeldWhy;  // with Held: why, the greyed-out row's tooltip
         public Kind Kind;
         public string[] Notes;  // a line about each value, shown in the open list (null, or a null entry: none)
         public string[] Tags;   // a word beside each value ("RTX 50"); a list also tags the default (null: none)
         public Func<Store, string[]> NamesFor;   // names that depend on another row's value (null: Names stay)
         public Func<string, bool> Takes;   // a value outside Values the row also keeps (resolution's own WxH; null: none)
         public Func<string, string> Custom;   // asks for such a value when "custom" is picked: the new one, or null (kept)
+        public string[] PlayerValues;   // with some values locked in a player's run: the ones it takes (null: every value)
         public Opt(Group group, string key, string label, string otherwise, string[] values, string[] names, string hint)
         {
             Group = group; Key = key; Label = label; Otherwise = otherwise; Values = values; Names = names; Hint = hint;
             Kind = values.Length == 2 ? Kind.Segments : Kind.List;
         }
 
-        // The row's value: the stored one if the list has it, else the default. What the list shows and what
-        // a run gets both come from here.
+        // The row's value: the stored one if the list has it, else the default; a held row's Held, unless DEV=1
+        // is in Further switches. What the list shows and what a run gets both come from here.
         public string Of(Store s)
         {
-            return Has(s.Get(Key, Otherwise)) ? s.Get(Key, Otherwise) : Otherwise;
+            bool dev = Settings.Dev(s);
+            if (Held != null && !dev) return Held;
+            string v = s.Get(Key, Otherwise);
+            return Has(v) && Offers(v, dev) ? v : Otherwise;
+        }
+
+        // Locked in a player's run, so a player cannot change it: held to one value (Held: the launcher's mirror of
+        // what larp holds in a player's run; since the console defaults larp-game settings.rs holds no settings.ini
+        // value back, which the launcher tests check) or a list of one value (Screen gradient, held On for #203).
+        // Shown only in Developer mode (DEV=1), owner for 1.3: "if there is a locked setting dont advertise it unless
+        // in dev mode".
+        public bool Locked { get { return Held != null || Values.Length == 1; } }
+
+        // Whether `v` is offered: every value in Developer mode, else those of PlayerValues (null: all).
+        public bool Offers(string v, bool dev)
+        {
+            return dev || PlayerValues == null || Array.IndexOf(PlayerValues, v) >= 0 || (Takes != null && Takes(v));
+        }
+
+        // The row as it is shown: null when it is locked and Developer mode is off; with some values locked, a
+        // copy offering only the others; else the row itself. No hint or greyed entry says what is left out.
+        public Opt Shown(bool dev)
+        {
+            if (dev) return this;
+            if (Locked) return null;
+            if (PlayerValues == null) return this;
+            List<int> keep = new List<int>();
+            for (int n = 0; n < Values.Length; n++) if (Offers(Values[n], false)) keep.Add(n);
+            if (keep.Count == Values.Length) return this;
+            if (keep.Count <= 1) return null;
+            Func<string[], string[]> only = a => a == null ? null : keep.ConvertAll(n => a[n]).ToArray();
+            Opt full = this;
+            Opt o = new Opt(Group, Key, Label, Otherwise, only(Values), only(Names), Hint);
+            o.Ini = Ini; o.Inis = Inis; o.Env = Env; o.Sets = only(Sets); o.Disabled = Disabled; o.HeldWhy = HeldWhy;
+            o.Kind = Kind == Kind.Segments && keep.Count > 3 ? Kind.List : Kind; o.Notes = only(Notes); o.Tags = only(Tags);
+            o.Presets = Presets == null ? null : keep.ConvertAll(n => Presets[n]).ToArray();
+            o.NamesFor = NamesFor == null ? null : (Func<Store, string[]>)(st => only(full.NamesFor(st)));
+            o.Takes = Takes; o.Custom = Custom; o.PlayerValues = PlayerValues;
+            return o;
         }
 
         // Whether the row keeps `v`: one of its values, or one it Takes.
@@ -1171,6 +1212,13 @@ namespace Larp
     // a row puts it back to its default.
     class OptionsPanel : Panel
     {
+        // The render-value warning's question (RenderMarks): a pop-up with Cancel the default; the launcher tests
+        // answer it themselves, so no window waits on a click.
+        public static Func<IWin32Window, string, string, bool> AskRender = delegate (IWin32Window owner, string text, string title)
+        {
+            return MessageBox.Show(owner, text, title, MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK;
+        };
+
         readonly Store store;
         readonly Opt[] options;
         readonly Dictionary<string, IPick> picks = new Dictionary<string, IPick>();
@@ -1178,8 +1226,14 @@ namespace Larp
         readonly HelpPane help;   // the card with the text of the setting in hand: the window's
         readonly ToolTip tips = new ToolTip();
         readonly Dictionary<string, Label> labels = new Dictionary<string, Label>();
-        public const int LabelWidth = 140, RowHeight = 28, RowPitch = 36;
+        // Each row as it is shown (Opt.Shown: null while it is locked and Developer mode is off; else the row, or a
+        // copy with only the values a player's run takes).
+        readonly Dictionary<string, Opt> shown = new Dictionary<string, Opt>();
+        public const int LabelWidth = 140, RowHeight = 28, RowPitch = 36, LabelGap = 8;
+        readonly int designWidth;   // the width given, in the 96-DPI layout's pixels (the form scales it later)
         readonly Action changed;
+        // After the rows were laid out again with another height (a locked row shown or hidden): by how much.
+        public event Action<int> HeightChanged;
 
         // `changed`: after a row's new value is in the store. Every window's panel writes the game's
         // settings.ini there (a panel that did not lost its choice to the file's old value: Advanced, 1.2.x).
@@ -1191,32 +1245,85 @@ namespace Larp
             options = list;
             BackColor = Theme.Surface;
             Width = width;
-            int y = 0;
+            designWidth = width;
             foreach (Opt o in options)
             {
                 Opt row = o;
-                Label l = Theme.RowLabel(o.Label, 0, y, RowHeight);
-                Controls.Add(l);
-                Control c = o.Kind == Kind.Slider ? new Slider(o) : o.Kind == Kind.Segments ? (Control)new Segmented(o) : new ThemedCombo(o);
-                c.SetBounds(LabelWidth, y, width - LabelWidth, RowHeight);
-                IPick pick = (IPick)c;
-                pick.PickedChanged += delegate { OnPick(row, pick.Picked); };
-                c.Enter += delegate { help.Set(row.Label, row.Hint); };
+                Label l = Theme.RowLabel(o.Label, 0, 0, RowHeight);
+                // A label wider than its column ("Render scale (upscaler off)") ran under the row's control: it is
+                // set in the small face, wrapped onto two lines where it needs them, inside the column.
+                if (Theme.Unscaled(l.PreferredWidth) > LabelWidth - LabelGap)
+                {
+                    l.AutoSize = false;
+                    l.Font = Theme.Small;
+                    int open = o.Label.IndexOf(" (", StringComparison.Ordinal);
+                    if (open > 0) l.Text = o.Label.Substring(0, open) + "\n" + o.Label.Substring(open + 1);   // its words in brackets on the second line
+                    l.TextAlign = ContentAlignment.MiddleLeft;
+                    l.Size = new Size(LabelWidth - LabelGap, RowHeight);
+                }
                 MouseEventHandler reset = delegate(object sender, MouseEventArgs e)
                 {
-                    if (e.Button == MouseButtons.Right && c.Enabled) pick.Picked = Array.IndexOf(row.Values, row.Otherwise);
+                    Opt now = shown[row.Key];
+                    Control c = (Control)picks[row.Key];
+                    if (e.Button == MouseButtons.Right && c.Enabled && now != null) picks[row.Key].Picked = Array.IndexOf(now.Values, now.Otherwise);
                 };
-                c.MouseUp += reset;
                 l.MouseUp += reset;
-                // A greyed-out control shows no tooltip of its own: the label carries it.
-                if (o.Disabled != null) { tips.SetToolTip(l, o.Disabled); c.Enabled = false; l.ForeColor = Theme.Faint; }
-                Controls.Add(c);
-                picks[o.Key] = pick;
+                Controls.Add(l);
                 labels[o.Key] = l;
-                y += RowPitch;
+                shown[o.Key] = null;
+                Make(o, o.Shown(Settings.Dev(store)), reset);
             }
-            Height = y - (RowPitch - RowHeight);
+            Lay();
             Fill();
+        }
+
+        // The control of row `o` for `view` (its shown copy), in place of the one it had.
+        void Make(Opt o, Opt view, MouseEventHandler reset)
+        {
+            IPick old;
+            if (picks.TryGetValue(o.Key, out old)) { Controls.Remove((Control)old); ((Control)old).Dispose(); }
+            Opt row = view ?? o;
+            Control c = row.Kind == Kind.Slider ? new Slider(row) : row.Kind == Kind.Segments ? (Control)new Segmented(row) : new ThemedCombo(row);
+            IPick pick = (IPick)c;
+            pick.PickedChanged += delegate { OnPick(row, pick.Picked); };
+            c.Enter += delegate { help.Set(row.Label, row.Hint); };
+            c.MouseUp += reset;
+            // A greyed-out control shows no tooltip of its own: the label carries it.
+            Label l = labels[o.Key];
+            if (o.Disabled != null) { tips.SetToolTip(l, o.Disabled); c.Enabled = false; l.ForeColor = Theme.Faint; }
+            Controls.Add(c);
+            picks[o.Key] = pick;
+            shown[o.Key] = view;
+            c.Tag = reset;
+        }
+
+        // The rows shown (Opt.Shown) one under the other; the panel as tall as they are. The form may have been
+        // scaled since: the 96-DPI layout's places times the panel's own scale.
+        void Lay()
+        {
+            float k = (float)Width / designWidth;
+            bool dev = Settings.Dev(store);
+            int y = 0, n = 0;
+            foreach (Opt o in options)
+            {
+                Opt view = o.Shown(dev);
+                Opt had = shown[o.Key];
+                if (view != null && (had == null || had.Values.Length != view.Values.Length))
+                    Make(o, view, (MouseEventHandler)((Control)picks[o.Key]).Tag);
+                else shown[o.Key] = view;
+                Control c = (Control)picks[o.Key];
+                Label l = labels[o.Key];
+                c.Visible = l.Visible = view != null;
+                if (view == null) continue;
+                int top = (int)Math.Round(y * k), h = (int)Math.Round(RowHeight * k);
+                if (l.AutoSize) l.Top = top + (int)Math.Round((RowHeight - Theme.Unscaled(l.PreferredHeight)) / 2f * k); else l.SetBounds(0, top, (int)Math.Round((LabelWidth - LabelGap) * k), h);
+                c.SetBounds((int)Math.Round(LabelWidth * k), top, Width - (int)Math.Round(LabelWidth * k), h);
+                y += RowPitch;
+                n++;
+            }
+            int was = Height;
+            Height = n == 0 ? 0 : (int)Math.Round((y - (RowPitch - RowHeight)) * k);
+            if (Height != was && HeightChanged != null && IsHandleCreated) HeightChanged(Height - was);
         }
 
         // What the controls show, from the store (and the names that depend on another row, made again).
@@ -1225,10 +1332,12 @@ namespace Larp
             filling = true;
             foreach (Opt o in options)
             {
+                Opt view = shown[o.Key];
+                if (view == null) continue;
                 IPick pick = picks[o.Key];
-                if (o.NamesFor != null) o.Names = o.NamesFor(store);
-                int at = Array.IndexOf(o.Values, o.Of(store));
-                pick.Picked = at < 0 && o.Custom != null ? Array.IndexOf(o.Values, "custom") : at;
+                if (view.NamesFor != null) view.Names = view.NamesFor(store);
+                int at = Array.IndexOf(view.Values, o.Of(store));
+                pick.Picked = at < 0 && view.Custom != null ? Array.IndexOf(view.Values, "custom") : at;
                 ((Control)pick).Invalidate();
             }
             filling = false;
@@ -1243,15 +1352,20 @@ namespace Larp
                 v = o.Custom(o.Of(store));
                 if (v == null) { Fill(); return; }
             }
+            // A render value the consoles don't use asks first, Cancel the default (RenderMarks); Cancel keeps the old.
+            string warn = RenderMarks.Warning(o, v);
+            if (warn != null && !AskRender(FindForm(), warn, o.Label)) { Fill(); return; }
             store.Set(o.Key, v);
             store.Save();
             help.Set(o.Label, o.Hint);
             changed();
         }
 
-        // The rows greyed out or not again, after a row's Disabled changed (the Controls page, by the pad found).
+        // The rows greyed out or not again, after a row's Disabled changed (the Controls page, by the pad found),
+        // and shown or hidden again after Developer mode changed (a locked row: Opt.Shown).
         public void Grey()
         {
+            Lay();
             foreach (Opt o in options)
             {
                 ((Control)picks[o.Key]).Enabled = o.Disabled == null;

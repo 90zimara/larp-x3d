@@ -1,17 +1,18 @@
-larp-dilih: CNF's larp (release build) for GTA VI, Xbox Series files, with DropItLikeItsHot's changes.
+larp-dilih: CNF's larp (release build) for the game's Xbox Series files, with DropItLikeItsHot's changes.
 BUILD.txt says which commit this is. You need your own copy of the game; nothing of it is in here.
 
 New here? Read HOW-TO-PLAY.txt first.
 
 What is new compared to CNF's larp (larp-dilih 1.2.2; full list in CHANGELOG.md)
-- Ray-traced sun shadows Medium at least (the game's own value is Low).
+- Ray-tracing and shadow settings default to the console's own (Series S or Series X; soft shadows and ray-tracing
+  detail Low); picking a value the consoles don't use asks first, naming its known issue.
 - Fixes: a GPU hang ("gun shop" crash), black flickering textures and trees, cascade shadow staircases,
   AMD / Intel fixes with an FSR fallback, safer behaviour on GeForce GTX 10 cards.
 - Memory: the NVIDIA driver's shader cache no longer fills RAM.
 - Shaders prepared before play (launcher button + automatic step), a pipeline cache, no compile freezes.
 - DirectStorage: decoded data kept in a bounded disk cache across runs.
-- The larp launcher: vignette off by default, CAS / luma sharpen / vibrance (off by default), low-end
-  auto-scaling, keyboard and mouse (controls.ini), audio stutter fix.
+- The larp launcher: vignette on by default (as the game ships), CAS / luma sharpen / vibrance (off by default), low-end
+  auto-scaling, keyboard and mouse (controls.ini; a simple controller layout in bin\bindings.ini), audio stutter fix.
 Same in-game menus as CNF's larp (F9, F10), same folders, same scripts.
 
 Start, with the launcher
@@ -22,7 +23,8 @@ Start, with the launcher
    Its settings: %LOCALAPPDATA%\larp-launcher\launcher.ini; its logs: %LOCALAPPDATA%\larp-launcher\logs.
 
 Start, the way CNF's larp does (no launcher)
-1. configure.cmd   once: asks for the game's folder (the one with game_scarlett_master.exe).
+1. configure.cmd   once: asks for the game's folder (the one with game_scarlett_master.exe), then
+                   sets the NVIDIA shader heap (one Windows prompt for administrator rights).
 2. series-x.cmd    starts the game; it sees an Xbox Series X.
    series-s.cmd    the same, as an Xbox Series S. Either keeps the intro video with -Intro.
 options.ini        the frame-rate cap and the game's budget for streamed textures; read at each launch.

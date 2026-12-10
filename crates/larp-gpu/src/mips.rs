@@ -614,6 +614,9 @@ fn levels_of(r: &Record) -> u32 {
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
     add(if range.kind == Kind::Whole { HANDED_WHOLE } else { HANDED_IN_PLACE }, 1);
+    // The Atlas mid-layer (`LARP_TEX_LINKS`, `LARP_MIDLAYER_BUDGET`; off: a flag's check each).
+    crate::texlinks::handed(range);
+    crate::texplaces::seen(range.content, range.first);
     let key = crate::resource::placed_desc_key(&range.desc);
     if range.content.is_none() && !range.cpu_read {
         let texinfo = range.texinfo;
@@ -687,15 +690,22 @@ fn free(m: &mut Mips, handle: u64) {
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
 pub fn set_levels(handle: u64, first: u32) {
-    with_mips(|m| {
+    let grown = with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return None;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
+        let content = r.range.content;
         open_change(&mut m.store, r, first, (first, before.max(first)));
+        (first < before).then_some(content)
     });
+    // (`LARP_MIDLAYER_BUDGET=atlas`: a growth to a fine level, learned off the handles' lock)
+    if let Some(content) = grown {
+        crate::texplaces::grown(content, first);
+    }
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -1082,6 +1092,15 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            // `LARP_TEX_EARLY=1`: the texture its upload goes into is given to the one thread
+            // that makes them ahead of the drain (`crate::texearly`). Else `LARP_TEX_AHEAD=1`:
+            // it is made here, with no lock held, before the upload is queued, so the
+            // submission's drain finds it made.
+            if d.upload.is_some() && crate::texearly::on() {
+                crate::texearly::give(&hosted);
+            } else if d.upload.is_some() && tex_ahead() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1574,6 +1593,9 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// With [`kept_by_heap`], while kept: the heap it is placed in
+    /// (`crate::texheap::heap_of`).
+    heap: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1585,6 +1607,8 @@ struct Store {
     by_name: HashMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
+    /// With [`kept_by_heap`]: the kept side by heap, its kept bytes and ticks.
+    by_heap: HashMap<u64, (u64, BTreeSet<u64>)>,
     tick: u64,
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
@@ -1592,7 +1616,21 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    /// `LARP_MIDLAYER_BUDGET=1` (`crate::texplaces`): the drop order, the
+    /// next to go last, each with its `since` then, its class and distance;
+    /// and the frame it was made at. Empty with the switch off.
+    order: Vec<(Name, u64, u8, f32)>,
+    order_frame: u64,
+    /// `LARP_MIDLAYER_BUDGET=atlas`: (tick, frame) once a frame, for the kept
+    /// textures' age in frames, the last [`TICK_SAMPLES`].
+    ticks: VecDeque<(u64, u64)>,
 }
+
+/// Frames of (tick, frame) samples kept ([`Store::ticks`]).
+const TICK_SAMPLES: usize = 2048;
+
+/// Frames a mid-layer drop order is used before it is made again (about a second).
+const ORDER_FRAMES: u64 = 30;
 
 impl Store {
     /// The texture of `name` for a change of a handle of description `key`
@@ -1601,6 +1639,7 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            crate::texplaces::asked_again((name.path, name.index, name.first));
             return None;
         };
         if s.key != *key {
@@ -1615,15 +1654,16 @@ impl Store {
             add(NOT_FOUND, 1);
             return None;
         }
-        if s.users == 0 {
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-            add(FROM_KEPT, 1);
-        } else {
-            add(FROM_SHOWN, 1);
-        }
         s.users += 1;
-        Some((s.hosted.clone(), s.hashes.clone()))
+        let (found, kept) = ((s.hosted.clone(), s.hashes.clone()), (s.users == 1).then_some((s.since, s.heap, s.bytes)));
+        match kept {
+            Some((since, heap, bytes)) => {
+                self.unkeep(since, heap, bytes);
+                add(FROM_KEPT, 1);
+            }
+            None => add(FROM_SHOWN, 1),
+        }
+        Some(found)
     }
 
     /// `hosted`, a complete texture of `name` that a handle shows from now
@@ -1632,16 +1672,15 @@ impl Store {
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
     fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
-        if let Some(s) = self.by_name.get(&name) {
-            if s.users > 0 {
+        if let Some(&Stored { users, since, heap, bytes, .. }) = self.by_name.get(&name) {
+            if users > 0 {
                 add(NOT_INDEXED, 1);
                 return false;
             }
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            self.unkeep(since, heap, bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, heap: 0, hashes });
         true
     }
 
@@ -1659,9 +1698,15 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        let heap = if kept_by_heap() { s.hosted.made().map_or(0, crate::texheap::heap_of) } else { 0 };
+        (s.since, s.bytes, s.heap) = (self.tick, bytes, heap);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        if kept_by_heap() {
+            let (kept, ticks) = self.by_heap.entry(heap).or_default();
+            *kept += bytes;
+            ticks.insert(self.tick);
+        }
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1681,6 +1726,13 @@ impl Store {
             return;
         }
         self.looked = frame;
+        let v2 = crate::texplaces::mode() == crate::texplaces::Mode::Atlas;
+        if v2 {
+            self.ticks.push_back((self.tick, frame));
+            if self.ticks.len() > TICK_SAMPLES {
+                self.ticks.pop_front();
+            }
+        }
         let figures = crate::cardmem::figures();
         if figures.is_none() {
             premise(KEPT_NO_BUDGET, || {
@@ -1690,11 +1742,16 @@ impl Store {
         }
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let cap = kept_cap(kept_cap_setting(), auto_cap(), figures.map(|f| f.target()));
+        let setting = kept_cap_setting();
+        let cap = kept_cap(setting, auto_cap(), figures.map(|f| f.target()));
+        let cap = if midlayer_cap() { midlayer_kept_cap(cap, setting, figures, self.kept_bytes) } else { cap };
         CAP_NOW.store(cap.unwrap_or(u64::MAX), Relaxed);
+        if v2 {
+            KEPT_BYTES_NOW.store(self.kept_bytes, Relaxed);
+        }
         if let Some(cap) = cap {
             while self.kept_bytes > cap {
-                let Some(bytes) = self.drop_oldest(frame) else { break };
+                let Some(bytes) = self.drop_next(frame) else { break };
                 DROPPED_BY[0].fetch_add(bytes, Relaxed);
             }
         }
@@ -1706,19 +1763,139 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        if kept_by_heap() && free < asked {
+            let dropped = self.drop_by_heap(frame, asked - free);
+            DROPPED_BY[1].fetch_add(dropped, Relaxed);
+            return;
+        }
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_next(frame) else { break };
             DROPPED_BY[1].fetch_add(bytes, Relaxed);
             free += bytes;
         }
     }
 
+    /// Takes a texture off the kept side.
+    fn unkeep(&mut self, since: u64, heap: u64, bytes: u64) {
+        self.kept.remove(&since);
+        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        if let Some((kept, ticks)) = self.by_heap.get_mut(&heap) {
+            *kept = kept.saturating_sub(bytes);
+            ticks.remove(&since);
+            if ticks.is_empty() {
+                self.by_heap.remove(&heap);
+            }
+        }
+    }
+
+    /// [`kept_by_heap`]: kept textures leave from the emptiest heaps first
+    /// ([`heap_plan`]) until `need` bytes are dropped; the bytes dropped.
+    fn drop_by_heap(&mut self, frame: u64, need: u64) -> u64 {
+        let heaps = self
+            .by_heap
+            .iter()
+            .map(|(&heap, (kept, ticks))| {
+                let used = match heap {
+                    0 => u64::MAX,
+                    crate::texheap::OWN_HEAP => 0,
+                    h => crate::texheap::heap_used(h),
+                };
+                let whole = heap > crate::texheap::OWN_HEAP && used <= *kept;
+                let ticks = ticks.iter().map(|&t| (t, self.kept.get(&t).and_then(|n| self.by_name.get(n)).map_or(0, |s| s.bytes)));
+                (used, whole, ticks.collect())
+            })
+            .collect();
+        heap_plan(heaps, need).into_iter().filter_map(|since| self.drop_at(since, frame)).sum()
+    }
+
+    /// The next kept texture leaves the store, by `LARP_MIDLAYER_BUDGET`
+    /// (`crate::texplaces::Mode`): unset or `atlas`, budget v2
+    /// ([`Store::drop_v2`]); `0` or `age`, the least recently kept
+    /// ([`Store::drop_oldest`], as before RC4); `hybrid`, the oldest not near
+    /// among the oldest few ([`Store::drop_hybrid`]); `1`, the package's
+    /// order (far first, near last). Its bytes, none with nothing kept.
+    fn drop_next(&mut self, frame: u64) -> Option<u64> {
+        use crate::texplaces::Mode;
+        match crate::texplaces::mode() {
+            Mode::Off | Mode::Age => return self.drop_oldest(frame),
+            Mode::Hybrid => return self.drop_hybrid(frame),
+            Mode::Atlas => return self.drop_v2(frame),
+            Mode::Place => {}
+        }
+        for pass in 0..2 {
+            if pass == 1 || self.order.is_empty() || frame >= self.order_frame + ORDER_FRAMES {
+                let kept: Vec<(Name, u64)> = self.kept.iter().map(|(&since, &name)| (name, since)).collect();
+                let rank: Vec<((u32, u32), u64)> = kept.iter().map(|(n, since)| ((n.path, n.index), *since)).collect();
+                self.order = crate::texplaces::order(&rank)
+                    .into_iter()
+                    .map(|(i, class, d)| (kept[i].0, kept[i].1, class, d))
+                    .collect();
+                self.order_frame = frame;
+            }
+            // Entries no longer kept (found again, replaced) are passed over.
+            while let Some((name, since, class, d)) = self.order.pop() {
+                if self.kept.get(&since) == Some(&name) {
+                    return self.drop_at_as(since, frame, class, d);
+                }
+            }
+            if self.kept.is_empty() {
+                return None;
+            }
+        }
+        self.drop_oldest(frame)
+    }
+
+    /// `LARP_MIDLAYER_BUDGET=atlas`: by the newest order the place thread
+    /// made (`crate::texplaces::tick`, off this lock), entries no longer kept
+    /// passed over; with none left, the least recently kept, and a new order
+    /// is asked for.
+    fn drop_v2(&mut self, frame: u64) -> Option<u64> {
+        if let Some(order) = crate::texplaces::take_order() {
+            self.order = order
+                .into_iter()
+                .map(|((path, index, first), since, class, d)| (Name { path, index, first }, since, class, d))
+                .collect();
+        }
+        while let Some((name, since, class, d)) = self.order.pop() {
+            if self.kept.get(&since) == Some(&name) {
+                return self.drop_at_as(since, frame, class, d);
+            }
+        }
+        crate::texplaces::want_order();
+        self.drop_oldest(frame)
+    }
+
+    /// `LARP_MIDLAYER_BUDGET=hybrid`: of the oldest kept textures (at most
+    /// 64, `crate::texplaces::window`), the oldest whose places are not all
+    /// near the player or the point ahead leaves; all near, the oldest.
+    fn drop_hybrid(&mut self, frame: u64) -> Option<u64> {
+        let window = crate::texplaces::window(self.kept.len());
+        let oldest: Vec<((u32, u32), u64)> =
+            self.kept.iter().take(window).map(|(&since, n)| ((n.path, n.index), since)).collect();
+        let (i, class, d) = crate::texplaces::pick(&oldest)?;
+        self.drop_at_as(oldest[i].1, frame, class, d)
+    }
+
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let since = *self.kept.first_key_value()?.0;
+        self.drop_at(since, frame)
+    }
+
+    /// The texture kept at `since` leaves the store (counted): its bytes.
+    fn drop_at(&mut self, since: u64, frame: u64) -> Option<u64> {
+        self.drop_at_as(since, frame, crate::texplaces::AGE, f32::NAN)
+    }
+
+    /// [`Store::drop_at`], the drop noted for the mid-layer in `class`, its
+    /// nearest place `d` m away (`crate::texplaces::dropped`; nothing with
+    /// its switches off).
+    fn drop_at_as(&mut self, since: u64, frame: u64, class: u8, d: f32) -> Option<u64> {
+        let name = *self.kept.get(&since)?;
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        crate::texplaces::dropped((name.path, name.index, name.first), class, s.bytes, d);
+        self.unkeep(since, s.heap, s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -1726,6 +1903,51 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// The kept textures to drop for `need` bytes, of `heaps`: each its bytes
+/// in use, whether all of them are kept textures, and its kept textures
+/// (tick, bytes) oldest first. The emptiest heap first, oldest first within
+/// it; a heap all kept is emptied whole (its heap can go back) even past
+/// `need`.
+fn heap_plan(mut heaps: Vec<(u64, bool, Vec<(u64, u64)>)>, mut need: u64) -> Vec<u64> {
+    heaps.sort_unstable_by_key(|h| h.0);
+    let mut plan = Vec::new();
+    for (_, whole, ticks) in heaps {
+        if need == 0 {
+            break;
+        }
+        for (since, bytes) in ticks {
+            if need == 0 && !whole {
+                break;
+            }
+            plan.push(since);
+            need = need.saturating_sub(bytes);
+        }
+    }
+    plan
+}
+
+/// `LARP_KEPT_BY_HEAP=1` (off by default; GIMZZY's guide fixes): kept textures
+/// dropped for the card's budget from the emptiest heaps first, so whole heaps
+/// empty and go back; off, least recently kept first. The cap
+/// (`LARP_KEPT_MAX_MB`, the automatic cap) still drops the oldest.
+pub(crate) fn kept_by_heap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_KEPT_BY_HEAP").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+#[test]
+fn kept_leave_the_emptiest_heap_first_and_all_kept_heaps_whole() {
+    // (used, whole, [(tick, bytes)])
+    let heaps = || vec![(50, false, vec![(1, 10), (4, 10)]), (10, true, vec![(2, 4), (3, 6)]), (30, false, vec![(5, 20)])];
+    assert_eq!(heap_plan(heaps(), 3), vec![2, 3], "the all-kept heap whole, past the need");
+    assert_eq!(heap_plan(heaps(), 15), vec![2, 3, 5]);
+    assert_eq!(heap_plan(heaps(), 31), vec![2, 3, 5, 1]);
+    assert_eq!(heap_plan(heaps(), 41), vec![2, 3, 5, 1, 4]);
+    assert_eq!(heap_plan(heaps(), 0), Vec::<u64>::new());
+    assert_eq!(heap_plan(vec![(5, false, vec![(9, 10), (7, 10)])], 5), vec![9], "only what is needed");
 }
 
 /// settings.ini's `kept_textures` (MiB as text) and `kept_auto_cap`
@@ -1744,6 +1966,7 @@ pub fn ask_auto_cap(on: bool) {
 }
 
 /// `LARP_KEPT_MAX_MB` (or CNF's name for it, `LARP_KEPT_MIPS_MB`), else
+/// the mid-layer A/B's `LARP_MIDLAYER_KEEP` ([`midlayer_keep`]), else
 /// settings.ini's `kept_textures`, read once: a cap on the kept textures'
 /// bytes besides the trim to the card's budget ([`kept_cap`]).
 fn kept_cap_setting() -> Option<&'static str> {
@@ -1752,9 +1975,31 @@ fn kept_cap_setting() -> Option<&'static str> {
         ["LARP_KEPT_MAX_MB", "LARP_KEPT_MIPS_MB"]
             .into_iter()
             .find_map(|n| std::env::var(n).ok())
+            .or_else(|| midlayer_keep(std::env::var("LARP_MIDLAYER_KEEP").ok().as_deref()))
             .or_else(|| ASKED_KEPT.lock().unwrap_or_else(|e| e.into_inner()).clone())
     })
     .as_deref()
+}
+
+/// `LARP_MIDLAYER_KEEP=<MB>` (off by default): the kept textures' cap for
+/// the mid-layer's A/B (a larger kept store on a 12-16 GB card), as a
+/// `LARP_KEPT_MAX_MB` number; anything but a whole number above 0 leaves
+/// today's cap. The trim to the card's budget still holds.
+fn midlayer_keep(value: Option<&str>) -> Option<String> {
+    let mb = value?.trim().parse::<u64>().ok().filter(|&mb| mb > 0)?;
+    tracing::info!(mb, "mid-layer: kept textures' cap set (LARP_MIDLAYER_KEEP)");
+    Some(mb.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn midlayer_keep_takes_a_whole_number_of_mb_only() {
+    assert_eq!(midlayer_keep(None), None);
+    assert_eq!(midlayer_keep(Some("0")), None);
+    assert_eq!(midlayer_keep(Some("off")), None);
+    assert_eq!(midlayer_keep(Some("auto")), None);
+    assert_eq!(midlayer_keep(Some(" 2048 ")).as_deref(), Some("2048"));
+    assert_eq!(kept_cap(midlayer_keep(Some("2048")).as_deref(), true, Some(10_000 << 20)), Some(2048 << 20));
 }
 
 /// Whether the automatic cap holds (`LARP_KEPT_AUTO_CAP=0` or
@@ -1793,6 +2038,93 @@ fn kept_cap(setting: Option<&str>, auto: bool, target: Option<u64>) -> Option<u6
         Some(t) if auto || setting.is_some_and(|s| s.eq_ignore_ascii_case("auto")) => Some(twenty_fourth(t)),
         Some(_) => None,
     }
+}
+
+/// `LARP_MIDLAYER_CAP` (on by default since 1.3 RC4, `=0` turns it off; the
+/// Atlas package's C37): the kept textures' cap grows into the card's unused
+/// room ([`midlayer_kept_cap`]). A `LARP_KEPT_MAX_MB` number still wins.
+fn midlayer_cap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch_on("LARP_MIDLAYER_CAP");
+        if on {
+            tracing::info!(
+                "mid-layer: the kept textures' cap grows into the card's unused room, a 12th of the target at most (LARP_MIDLAYER_CAP on by default (=0 turns it off))"
+            );
+        }
+        on
+    })
+}
+
+/// [`midlayer_cap`]: with no number of MiB asked for (`setting`) and a cap
+/// `base_cap` of the card's target, the cap is the room the card has left
+/// for kept textures: the target less what is used besides them, the
+/// reserve and a 32nd of the target, within `base_cap` (the floor) and a
+/// 12th of the target in 256 MiB..1 GiB (the ceiling). It falls back to the
+/// floor as soon as the card fills. Uncapped (`None`) stays uncapped.
+fn midlayer_kept_cap(
+    base_cap: Option<u64>,
+    setting: Option<&str>,
+    figures: Option<crate::cardmem::Figures>,
+    kept_bytes: u64,
+) -> Option<u64> {
+    if setting.and_then(|s| s.trim().parse::<u64>().ok()).is_some() {
+        return base_cap;
+    }
+    let (Some(floor), Some(f)) = (base_cap, figures) else {
+        return base_cap;
+    };
+    let target = f.target();
+    let margin = target / 32;
+    let non_kept = (f.used + f.reserve()).saturating_sub(kept_bytes);
+    let room = target.saturating_sub(non_kept.saturating_add(margin));
+    let ceiling = (target / 12).clamp(256 << 20, 1 << 30).max(floor);
+    Some(room.clamp(floor, ceiling))
+}
+
+/// Kept bytes at the last trim (`LARP_MIDLAYER_BUDGET=atlas`, [`kept_near_cap`]).
+static KEPT_BYTES_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the kept textures are at 75 % of their cap or more (or uncapped):
+/// `crate::texplaces::tick` orders only then.
+pub(crate) fn kept_near_cap() -> bool {
+    let cap = CAP_NOW.load(Relaxed);
+    if cap == u64::MAX {
+        return true;
+    }
+    KEPT_BYTES_NOW.load(Relaxed) >= cap.saturating_mul(3) / 4
+}
+
+/// A copy of the kept side for the mid-layer's order (`crate::texplaces::tick`,
+/// on the place thread): (path, index, first) and `since` of each kept
+/// texture, the (tick, frame) samples, and the frame now.
+pub(crate) fn kept_snapshot() -> (Vec<((u32, u32, u32), u64)>, Vec<(u64, u64)>, u64) {
+    with_mips(|m| {
+        let kept = m.store.kept.iter().map(|(&since, n)| ((n.path, n.index, n.first), since)).collect();
+        let ticks = m.store.ticks.iter().copied().collect();
+        (kept, ticks, crate::frame::current())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn midlayer_kept_cap_grows_into_room_and_falls_back_when_full() {
+    const MB: u64 = 1 << 20;
+    let figures = |budget: u64, used: u64| crate::cardmem::Figures {
+        budget: budget * MB,
+        system: budget * MB,
+        used: used * MB,
+        bound: crate::cardmem::Bound::System,
+    };
+    let floor12 = Some(440 * MB);
+    let cap = midlayer_kept_cap(floor12, None, Some(figures(11_200, 9_000)), 400 * MB).unwrap();
+    assert!(cap > 440 * MB && cap <= 934 * MB, "12 GB: {} MB", cap / MB);
+    let cap8 = midlayer_kept_cap(Some(280 * MB), None, Some(figures(7_200, 5_400)), 200 * MB).unwrap();
+    assert!(cap8 > 280 * MB && cap8 <= 600 * MB, "8 GB: {} MB", cap8 / MB);
+    assert_eq!(midlayer_kept_cap(Some(860 * MB), None, Some(figures(22_000, 12_000)), 400 * MB), Some(1024 * MB));
+    assert_eq!(midlayer_kept_cap(floor12, None, Some(figures(11_200, 10_900)), 400 * MB), floor12);
+    assert_eq!(midlayer_kept_cap(Some(256 * MB), Some("256"), Some(figures(11_200, 9_000)), 400 * MB), Some(256 * MB));
+    assert_eq!(midlayer_kept_cap(None, None, Some(figures(11_200, 9_000)), 400 * MB), None);
 }
 
 /// The cap the last trim went by (`u64::MAX`: none), and the kept textures'
@@ -1859,6 +2191,24 @@ pub(crate) fn kept_bytes_now() -> Option<u64> {
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
+}
+
+/// `LARP_TEX_AHEAD=1` (off by default: held back after the 1.3 playtest's water reports; speed series 2
+/// 2026-12-09: 1% low 29.4 vs 26.0-26.5 fps, standing still): a mip handle's texture is made where
+/// its read lands and is detiled ([`landed`], on the storage worker that
+/// served the read), before its upload is queued, in place of at the first
+/// submission that drains the upload (`Host::mips_send`, under the
+/// submission's lock). The same texture, made once (whoever comes first makes
+/// it). From dsvk/bandaid (GPL-3.0-or-later).
+fn tex_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_TEX_AHEAD").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("mip handles: textures are made where their reads land, ahead of the submission (LARP_TEX_AHEAD=1)");
+        }
+        on
+    })
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -2021,6 +2371,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            if d.upload.is_some() && crate::texearly::on() {
+                crate::texearly::give(hosted);
+            }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2747,6 +3100,7 @@ pub(crate) fn remade(n: u64) {
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
+    crate::texearly::line(frames);
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);

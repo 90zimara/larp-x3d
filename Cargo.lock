@@ -235,6 +235,7 @@ dependencies = [
  "larp-hle",
  "larp-loader",
  "larp-pe",
+ "larp-pipeline",
  "larp-shader",
  "larp-tracy",
  "memchr",

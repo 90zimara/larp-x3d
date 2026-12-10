@@ -1,0 +1,14 @@
+GitHub "About" description (for the repository settings; apply by hand):
+
+Runs the Xbox Series version of the game on Windows PCs from your own copy: a D3D12 translation layer with DLSS/FSR, frame generation, HDR, keyboard and mouse, DualSense support and a launcher. A fork in the larp family. No game files included.
+
+Topics:
+
+d3d12
+directx-12
+compatibility-layer
+xbox-series
+dlss
+fsr
+frame-generation
+rust

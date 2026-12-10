@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::fs;
 
-use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
+use windows::Win32::Foundation::{E_ABORT, E_FAIL, E_INVALIDARG};
 
 use super::*;
 
@@ -298,4 +298,89 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         driver.request(&store, BLOB_A, false);
         driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     }
+}
+
+#[test]
+fn blob_only_never_compiles_and_says_so() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let compiled = std::cell::Cell::new(0);
+    let ask = |on: bool| {
+        blob_only(on, || {
+            let made = pipeline_in(
+                Some(&store),
+                PSO,
+                "mesh",
+                |cached| {
+                    if cached.is_none() {
+                        compiled.set(compiled.get() + 1);
+                    }
+                    Ok(Arc::<[u8]>::from(BLOB_A))
+                },
+                |pso| Ok(pso.clone()),
+            );
+            (made.is_ok(), passed_over())
+        })
+    };
+    // No entry: left unmade, passed over (not a refusal), nothing compiled.
+    assert_eq!(ask(true), ((false, true), true));
+    assert_eq!(compiled.get(), 0);
+    assert_eq!(take_scratch(), None);
+    // Off: compiled from scratch, said as such, its blob kept.
+    assert_eq!(ask(false), ((true, false), false));
+    assert_eq!(compiled.get(), 1);
+    assert_eq!(take_scratch().map(|(kind, _)| kind), Some("mesh"));
+    assert_eq!(take_scratch(), None);
+    // With its blob there: made from it under blob_only too.
+    assert_eq!(ask(true), ((true, false), false));
+    assert_eq!(compiled.get(), 1);
+}
+
+/// What `amdxc64.dll` did in #296: a null read inside the driver's compile.
+fn compiler_fault() -> ! {
+    // SAFETY: not safe: reads address 8 on purpose, for the compiler guard to catch.
+    unsafe { std::ptr::read_volatile(std::ptr::without_provenance::<u32>(8)) };
+    unreachable!("address 8 was read")
+}
+
+/// A driver compiler fault under the guard (#296) ends that pipeline's creation in `E_FAIL`, once
+/// per attempt (its cached blob's load, then one make), never in a loop, and writes no entry:
+/// the maker then keeps "no host pipeline" as its answer for the run (`make::Pending::make`).
+#[test]
+fn a_guarded_compiler_fault_fails_once_per_attempt() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let attempts = std::cell::Cell::new(Vec::new());
+    let faulting = || {
+        guard::guarded_for_test(|| {
+            pipeline_in(
+                Some(&store),
+                PSO,
+                "graphics",
+                |cached| -> windows::core::Result<Arc<[u8]>> {
+                    let mut seen = attempts.take();
+                    seen.push(if cached.is_some() { "load" } else { "make" });
+                    attempts.set(seen);
+                    compiler_fault()
+                },
+                |pso| Ok(pso.clone()),
+            )
+        })
+    };
+    let made_whole = || {
+        pipeline_in(Some(&store), PSO, "graphics", |_| Ok(Arc::<[u8]>::from(BLOB_A)), |pso| {
+            Ok(pso.clone())
+        })
+    };
+    // No blob: one make, caught.
+    assert_eq!(faulting().unwrap_err().code(), E_FAIL);
+    assert_eq!(attempts.take(), ["make"]);
+    assert!(!store.on_disk(PSO), "a faulted pipeline leaves no entry");
+    // A blob from an earlier make: its load faults, then one make, both caught.
+    assert_eq!(&*made_whole().unwrap(), BLOB_A);
+    await_persistence(&store, BLOB_A);
+    assert_eq!(faulting().unwrap_err().code(), E_FAIL);
+    assert_eq!(attempts.take(), ["load", "make"]);
+    // The guard is off again outside: a normal creation passes its result through.
+    assert_eq!(&*made_whole().unwrap(), BLOB_A);
 }

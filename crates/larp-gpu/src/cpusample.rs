@@ -8,6 +8,9 @@
 //! - `LARP_CPU_SAMPLE=250`: looks a second (10 to 2000; `1` is 250; `0` or unset: off).
 //! - `LARP_CPU_SAMPLE_FROM=120`: seconds after the process started the window begins.
 //! - `LARP_CPU_SAMPLE_SECONDS=60`: its length.
+//! - `LARP_CPU_SAMPLE_START=<file>`: the window begins when this file appears (checked four times
+//!   a second), in place of `LARP_CPU_SAMPLE_FROM`: for runs nobody plays, whose loading takes as
+//!   long as it takes; the script that runs them makes the file when the scene is up (Nipeno, PR #289).
 //! - `LARP_CPU_SAMPLE_OUT=<file>`: where the file goes. Unset:
 //!   `cpu-sample\cpu-sample-<unix time>.txt` in `LARP_CACHE_DIR` (or `%LOCALAPPDATA%\larp\cache`).
 //!
@@ -116,11 +119,13 @@ const COPIED: usize = 32 << 10;
 const FRAMES: usize = 48;
 
 /// What was asked for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Asked {
     hz: f64,
     from: Duration,
     length: Duration,
+    /// `LARP_CPU_SAMPLE_START`: a file whose appearance begins the window.
+    start: Option<std::path::PathBuf>,
 }
 
 fn asked(get: &dyn Fn(&str) -> Option<String>) -> Option<Asked> {
@@ -140,6 +145,7 @@ fn asked(get: &dyn Fn(&str) -> Option<String>) -> Option<Asked> {
         },
         from: seconds("LARP_CPU_SAMPLE_FROM", 120.0),
         length: seconds("LARP_CPU_SAMPLE_SECONDS", 60.0).max(Duration::from_secs(1)),
+        start: get("LARP_CPU_SAMPLE_START").filter(|p| !p.trim().is_empty()).map(std::path::PathBuf::from),
     })
 }
 
@@ -183,7 +189,15 @@ pub(crate) fn start() {
 }
 
 fn run(asked: Asked) {
-    std::thread::sleep(asked.from.saturating_sub(age()));
+    match &asked.start {
+        Some(file) => {
+            tracing::info!("LARP_CPU_SAMPLE: waits for {} to begin", file.display());
+            while !file.exists() {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        None => std::thread::sleep(asked.from.saturating_sub(age())),
+    }
     let from = age().as_secs_f64();
     tracing::warn!(
         "LARP_CPU_SAMPLE: sampling begins, {from:.0} s after the start, {} times a second for {:?}",

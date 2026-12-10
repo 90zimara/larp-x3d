@@ -501,6 +501,26 @@ pub struct RainHeightRange {
     pub range_at: usize,
 }
 
+/// Where the player's character stands, for the pipeline chunks
+/// (`larp_gpu::pipeline` `chunks`, `LARP_CHUNKS`). Offsets in the image of
+/// globals, from Menyoo DX12's `config\rvas.json` (schema 28) for this build
+/// (`game_scarlett_master.exe`), by way of the pipeline chunks package (larp
+/// v2.1.3 based, 2026-12-07); read only, from a thread of the layer's own,
+/// every read through `ReadProcessMemory`.
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerPosition {
+    /// The global holding a pointer to the local player's ped (`local_player_ped`).
+    pub ped: usize,
+    /// In the ped: its position, packed (`ped_pos_packed`): x and y as floats
+    /// within a 32 m sector ([-32, 0]), z as a float, then the sector's x (low)
+    /// and y (high) as two signed 16-bit numbers; world = sector * 32 + local.
+    pub position_at: usize,
+    /// The global holding the player's current vehicle, 0 on foot (`current_vehicle`).
+    pub vehicle: usize,
+    /// The camera's matrix global (`cam_mat_base`), for the position probe.
+    pub camera: usize,
+}
+
 /// Title functions the copy-back replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyBackCalls {
@@ -678,6 +698,22 @@ pub struct MipCounts {
     pub scales: usize,
     pub mip_bias: usize,
     pub motion: usize,
+}
+
+/// The title's own globals for the world LOD scale and the distance made of it
+/// (`larp_hle::settings` `lod_scale_once`): the scale is a f32 at +0xa15e200, reset to 1.0 by
+/// the LOD start-up (+0x1df5040, `vmovups [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a
+/// subsystem init (+0x5c7c855), while the layer's `lod_scale` option wanted another value for
+/// the whole session. The hold puts that value back where the title's per-frame consumer
+/// divides by it. The metres global at +0x6b520b0 is written only by the title's settings apply
+/// and never clobbered, so the hold never writes it. larpcity/larp #1937 (deebsy); the places
+/// and globals are ToLIManl/VIctory-Hydra's (ecbd78be7, "Stage 14").
+#[derive(Debug, Clone, Copy)]
+pub struct LodScale {
+    /// Offset in the image of the world LOD scale (a f32).
+    pub scale: usize,
+    /// Offset in the image of the distance made of it (a f32).
+    pub metres: usize,
 }
 
 /// The title's settings manager, through which the layer's settings
@@ -1237,6 +1273,26 @@ impl AudioMixUnlock {
     }
 }
 
+/// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
+/// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
+/// with the selected `IMMDevice*`. It runs `IMMDevice::Activate(ISpatialAudioClient)`,
+/// `GetSupportedAudioObjectFormatEnumerator`, `GetCount`,
+/// `IsAudioObjectFormatSupported` and `ActivateSpatialAudioStream`, and
+/// returns 0 when one fails (a virtual audio router as the default device):
+/// the title then runs silent. When `*force_stereo` (`title+0x9AE_A534`,
+/// `u8`) is non-zero it picks a stereo format. Detoured by
+/// `larp_hle::spatial_fallback` to say which call failed and retry in stereo
+/// or on another working endpoint; [`AudioMixUnlock`] stays the last-resort
+/// guard when no endpoint works. From larpcity/larp v1.2.6-rc.1.
+#[derive(Debug, Clone, Copy)]
+pub struct SpatialAudioInit {
+    /// `aud_spatial_init_q(this, device, headphones, device_changed, config) -> u32`
+    /// (`rcx`, `rdx`, `r8d`, `r9d`, `[rsp+0x28]`; 1 on success, 0 on failure).
+    pub init: Function,
+    /// Offset in the image of the title's `u8` force-stereo flag.
+    pub force_stereo_rva: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1313,15 +1369,31 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    /// The title's world LOD scale and the metres global beside it, which the layer's
+    /// `lod_scale` option holds (`apps/larp` `hooks.rs` `lod_scale`).
+    pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    pub player_position: Option<PlayerPosition>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
     pub weather: Option<Weather>,
+    /// The jump to where the title turns the last frame's camera towards this one when the
+    /// turn between them is above a rate (about 330 degrees a second) times the frame's time.
+    /// The motion vectors are made from that last camera, so a fast turn's are far too short
+    /// (at 30 degrees a frame 105 pixels where 530 are true), and the upscaler and frame
+    /// generation draw things twice and break up what the camera follows. Made nops of its
+    /// length: the way of a slow turn. larpcity/larp PR #3362 (moistman7), found by SASKOMANDO
+    /// (SAS CNF LARP LAUNCHER 1.4.2, GPL-3.0, its `sas` branch, 3c3ed03).
+    pub turn_limit: Option<Load>,
+    /// PR #248's (sov87) ray-tracing tuning: the Ultra row's QNaN guard, GI High+ and the
+    /// denoisers' clarity (`larp_hle::rt_clarity`), each off unless asked.
+    pub rt_clarity: Option<RtClarity>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2011,6 +2083,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         range_at: 0xF50,
     }),
+    player_position: Some(PlayerPosition { ped: 0xAB5_6E38, position_at: 0x70, vehicle: 0xAB7_60C8, camera: 0xA02_CF40 }),
     speech: Some(Speech {
         // push r15, r14, r13 / push r15, r14, r12 / push r14, rsi, rdi, rbp, rbx.
         line_play: Function { rva: 0x1AA_9BB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
@@ -2030,6 +2103,15 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
+    spatial_audio_init: Some(SpatialAudioInit {
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
+        init: Function {
+            rva: 0x1E7_F580,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        force_stereo_rva: 0x9AE_A534,
     }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
@@ -2109,6 +2191,16 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
             rip_relative: &[],
         },
+        // mov [rip + 0x087D5432], ecx; mov [rip + 0x087D5430], edx; vmovss [rip + 0x087D542C], xmm2
+        // (script_trans_prev, script_trans_next and the float after them): the force-weather routine.
+        rain_check: Load {
+            rva: 0x237_0DB0,
+            old: &[
+                0x89, 0x0D, 0x32, 0x54, 0x7D, 0x08, 0x89, 0x15, 0x30, 0x54, 0x7D, 0x08, 0xC5, 0xFA, 0x11, 0x15, 0x2C,
+                0x54, 0x7D, 0x08,
+            ],
+            new: &[],
+        },
         calls: WeatherCalls {
             lock_mutex: 0x000_4B40,
             unlock_mutex: 0x4D9_DAB0,
@@ -2159,6 +2251,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             weather_set_count: 0xAB4_6540,
             active_cycle_idx: 0xAB4_6548,
             active_season_idx: 0xAB4_654C,
+            weather_type_count: 0xAB4_5E80,
+            weather_types_ptr: 0xAB4_5EB8,
         },
         // Opaque progression condition hashes -> minimum (cycle_idx, season_idx), checked highest first.
         story_stages: [
@@ -2169,7 +2263,137 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x0161_2DBB, 0, 1),
         ],
     }),
+    // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at +0x5c7c855) and the
+    // metres global it is made into. The latter is never clobbered: the hold does not write it.
+    lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
+    // ja +326h becomes nops.
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    // Ultra RT 2.0 (sov87; succeeds PR #248): `larp_hle::rt_clarity` checks each value
+    // against this build's stock data before writing.
+    rt_clarity: Some(RtClarity {
+        // push rbp, r15, r14, r13 (then r12, rsi, rdi, rbx). Whole instructions only: the eight
+        // bytes of the 1.3 RC ended on the REX prefix of `push r12` (`41 54`), which then ran as
+        // `push rsp`, so the frame reset that called it got a stack address back in r12 and
+        // called address 0 (owner playtest, 2026-12-09: a crash at the first frame reset after
+        // the hook's first run, with rt_clarity or gi_high_plus on).
+        sr_init_reset: Function {
+            rva: 0x1EE_A9E0,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        // push rsi; push rbx; sub rsp, 28h (6 bytes, whole instructions).
+        sr_frame_update: Function {
+            rva: 0x22_AEE0,
+            entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push r15; push r14; push r13; push r12 (8 bytes, whole instructions).
+        sr_destroy: Function {
+            rva: 0x358_D170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        q2_ssr_steps: 0x6B4_D9A0,
+        q2_atlas_dim: 0x6B4_DA50,
+        q3_probe_spacing: 0x6B4_DA60,
+        q3_probe_mult: 0x6B4_DA64,
+        q3_probe_scale: 0x6B4_DA6C,
+        q3_rough_table: [0x6B4_DAC0, 0x6B4_DAD0],
+        q3_nan_table: [0x6B4_DAE0, 0x6B4_DAF0, 0x6B4_DB00],
+        sr_live_rough: [0x6B4_DF70, 0x6B4_DF80, 0x6B4_DF90],
+        sr_live_vecs: [0x876_E160, 0x876_E170, 0x876_E180],
+        sr_active_gi_tier: 0x6B4_DEF4,
+        sr_upscale_mode: 0x6B4_DF58,
+        rtgi_probe_clamp: 0x6B4_DC88,
+        sr_tile_buf_a: 0x876_E640,
+        sr_tile_view_a: 0x876_E660,
+        sr_tile_buf_b: 0x876_E680,
+        sr_tile_view_b: 0x876_E6A0,
+        sr_min_alpha2: 0x6B4_DF00,
+        sr_temp_cap: [0x6B4_DF18, 0x6B4_DF1C],
+        sr_denoiser_enable: 0x6B4_DF28,
+        sr_min_blend_alpha: 0x6B4_DF40,
+        sr_temporal_ramp: 0x6B4_DF48,
+        sr_trace_dist4: 0x6B4_E010,
+        sr_spatial_steps: 0x6B4_E030,
+        rtgi_screen_weight: 0x6B4_DC94,
+        rtgi_screen_hyst: 0x6B4_DC98,
+        rtgi_hyst: [0x6B4_DD94, 0x6B4_DD9C, 0x6B4_DE28],
+        rtgi_iters: 0x6B4_DE20,
+        rtgi_batch: 0x6B4_DE24,
+    }),
 }];
+
+/// Ultra RT 2.0: the Ultra row's complete QNaN + full-res direct SR + `SR_Destroy` guards,
+/// decoupled Q3 ScreenProbes density, clean GI High+, and the RT denoisers' clarity
+/// (`larp_hle::rt_clarity`; sov87). Offsets in the image; the RT quality table is four rows of
+/// 0x100 bytes from title+0x6B4D760 (Low, Medium, High, Ultra).
+#[derive(Debug, Clone, Copy)]
+pub struct RtClarity {
+    /// The stochastic reflections' target and config init, run at the start and each frame reset:
+    /// it copies the row of the GI quality chosen into the live globals.
+    pub sr_init_reset: Function,
+    /// Per-frame stochastic reflections update on the render thread: re-enforces `sr_upscale_mode`
+    /// and live SR clarity globals so timecycle ticks cannot silently revert them.
+    pub sr_frame_update: Function,
+    /// Stochastic reflections resource teardown: pre-hook clears aliased Q3 tile buffer/view
+    /// pointers (`sr_tile_buf_a == sr_tile_buf_b`) before freeing to avoid a double-free.
+    pub sr_destroy: Function,
+    /// High's row: SSR max march steps (`24`; Ultra's `32`).
+    pub q2_ssr_steps: usize,
+    /// High's row: radiance cache world probe atlas size (`16`; Ultra's `32`).
+    pub q2_atlas_dim: usize,
+    /// Ultra's row: RTGI ScreenProbes spacing (`8` px stock; High's `32`), probes/cell multiplier
+    /// (`1` stock; High's `4`), and probe scale (`4.0` stock; High's `2.0`).
+    pub q3_probe_spacing: usize,
+    pub q3_probe_mult: usize,
+    pub q3_probe_scale: usize,
+    /// Ultra's row: the two `[1, 1, 1, 1]` roughness cutoff vectors (`+0x60/+0x70`).
+    pub q3_rough_table: [usize; 2],
+    /// Ultra's row: the three `[1, 1, 1, 1]` remap vectors (`+0x80..+0xA0`) that divide by zero.
+    pub q3_nan_table: [usize; 3],
+    /// The live copies of the roughness vectors (`0x6B4_DF70..DF90`).
+    pub sr_live_rough: [usize; 3],
+    /// The live copies of the remap vectors the reset makes (`0x876_E160..E180`).
+    pub sr_live_vecs: [usize; 3],
+    /// Active GI quality tier (`i32`, `0..=3`, stock `1`).
+    pub sr_active_gi_tier: usize,
+    /// Stochastic reflections upscaler switch (`u8`, stock `1` = half-res 2x upscaler; `0` =
+    /// full-res direct path required for clean Q3 reflections without the 8x8 dot grid).
+    pub sr_upscale_mode: usize,
+    /// Sticky minimum ScreenProbes spacing clamp (`i32`, stock `32`; lowered to `min(clamp, spacing)`
+    /// on Q3 init, so reset before re-init when decoupling Q3 ScreenProbes).
+    pub rtgi_probe_clamp: usize,
+    /// Stochastic reflections tile buffer/view pointer triplets (`[u64; 3]` each): Q3 aliases
+    /// `A` to `B`; cleared before `sr_destroy` frees both arrays.
+    pub sr_tile_buf_a: usize,
+    pub sr_tile_view_a: usize,
+    pub sr_tile_buf_b: usize,
+    pub sr_tile_view_b: usize,
+    /// Stochastic reflections' min temporal alpha pair (a qword: `[0.025, 0.05]`).
+    pub sr_min_alpha2: usize,
+    /// Stochastic reflections' temporal sample caps (written by the reset: `2` Low to High, `16` Ultra).
+    pub sr_temp_cap: [usize; 2],
+    /// Stochastic reflections' denoiser on (a byte written by the reset; `0` skips the spatial
+    /// filter and history).
+    pub sr_denoiser_enable: usize,
+    /// Stochastic reflections' min temporal blend alpha (`0.05`).
+    pub sr_min_blend_alpha: usize,
+    /// Stochastic reflections' temporal ramp in frames (`8.0`).
+    pub sr_temporal_ramp: usize,
+    /// Stochastic reflections' max trace distances (`[75, 150, 75, 75]`).
+    pub sr_trace_dist4: usize,
+    /// Stochastic reflections' spatial filter steps (written by the reset: `4` Low to High, `16` Ultra).
+    pub sr_spatial_steps: usize,
+    /// GI ScreenProbes filter weight (`8.0`) and temporal hysteresis (`0.995`).
+    pub rtgi_screen_weight: usize,
+    pub rtgi_screen_hyst: usize,
+    /// GI radiance cache probe hysteresis (`[0.995, 0.95, 0.95]`).
+    pub rtgi_hyst: [usize; 3],
+    /// GI probe update iterations (`1`) and batch (`8`).
+    pub rtgi_iters: usize,
+    pub rtgi_batch: usize,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a
@@ -2246,6 +2470,12 @@ pub struct Weather {
     /// and save-load season reconciliation trigger cleanly.
     pub weather_clock_save: Function,
     pub weather_clock_load: Function,
+    /// The rain fix's byte check (`old`; nothing is written there, `new` is
+    /// empty): the first bytes of the title's force-weather routine, whose
+    /// RIP-relative stores name `script_trans_prev` / `script_trans_next`.
+    /// Other bytes there: the weather block is not where the rain fix reads
+    /// it, and the fix stays off.
+    pub rain_check: Load,
     pub calls: WeatherCalls,
     pub globals: WeatherGlobals,
     /// Progression condition hashes mapped to minimum `(cycle_idx, season_idx)`
@@ -2308,6 +2538,11 @@ pub struct WeatherGlobals {
     pub weather_set_count: usize,
     pub active_cycle_idx: usize,
     pub active_season_idx: usize,
+    /// The weather types' count (u32) and their records (0x38 bytes each:
+    /// the precipitation preset at +0x28, the kind record at +0x30 whose
+    /// first u32 is the kind's name hash), for the rain fix.
+    pub weather_type_count: usize,
+    pub weather_types_ptr: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2340,6 +2575,39 @@ mod tests {
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
     }
 
+    #[test]
+    fn spatial_audio_init_prologue_meets_detour_invariants() {
+        for h in HOOKS {
+            let Some(s) = h.spatial_audio_init else { continue };
+            assert!((5..=19).contains(&s.init.entry.len()), "detour prologue length {}", s.init.entry.len());
+            assert!(s.init.rip_relative.is_empty(), "no RIP-relative operands in the prologue");
+            assert_ne!(s.force_stereo_rva, 0);
+        }
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.spatial_audio_init)
+            .expect("1.0.2.1 spatial_audio_init entry");
+        assert_eq!(s.init.rva, 0x1E7_F580);
+    }
+
+    /// `rt_clarity`'s detours displace whole instructions (its eight bytes on `sr_init_reset` in
+    /// the 1.3 RC ended on a prefix and lost the title's r12 at every frame reset).
+    #[test]
+    fn rt_clarity_prologue_is_whole_instructions() {
+        for h in HOOKS {
+            let Some(t) = h.rt_clarity.as_ref() else { continue };
+            for (name, f) in [
+                ("sr_init_reset", &t.sr_init_reset),
+                ("sr_frame_update", &t.sr_frame_update),
+                ("sr_destroy", &t.sr_destroy),
+            ] {
+                let entry = f.entry;
+                assert!((5..=19).contains(&entry.len()), "{name}: detour prologue length {}", entry.len());
+                assert!(larp_loader::whole_instructions(entry), "{name}'s prologue ends inside an instruction");
+                assert!(f.rip_relative.is_empty(), "{name}: unexpected RIP-relative operand");
+            }
+        }
+    }
+
     /// Weather detours' RIP-relative displacements point at the globals they
     /// name, and the overtime persist patch is a same-length 3-byte rewrite.
     #[test]
@@ -2360,5 +2628,106 @@ mod tests {
         let disp = i32::from_le_bytes(w.get_prev_day_pattern.entry[5..9].try_into().unwrap()) as isize;
         let target = (w.get_prev_day_pattern.rva + 9).wrapping_add_signed(disp);
         assert_eq!(target, w.globals.weather_sets_ptr);
+
+        // The rain fix's check: two 6-byte `mov [rip + disp32], reg` naming the script transition
+        // pair, nothing written.
+        let c = w.rain_check;
+        assert!(c.new.is_empty());
+        let at = |i: usize, len: usize| {
+            let disp = i32::from_le_bytes(c.old[i + len - 4..i + len].try_into().unwrap()) as isize;
+            (c.rva + i + len).wrapping_add_signed(disp)
+        };
+        assert_eq!(at(0, 6), w.globals.script_trans_prev);
+        assert_eq!(at(6, 6), w.globals.script_trans_next);
+        // The types' table lies in the same weather block, before the overrides.
+        assert!(w.globals.weather_type_count < w.globals.weather_types_ptr);
+        assert!(w.globals.weather_types_ptr < w.globals.over_type_idx);
+    }
+
+    /// Ultra RT 2.0's table: every hook entry can be displaced cleanly, the High row's fields lie
+    /// in High's row and the Ultra fields in Ultra's, every value in the image's data, apart from
+    /// one another.
+    #[test]
+    fn rt_clarity_table_is_consistent() {
+        let r = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.rt_clarity)
+            .expect("1.0.2.1 rt_clarity entry");
+        for f in [&r.sr_init_reset, &r.sr_frame_update, &r.sr_destroy] {
+            assert!((5..=19).contains(&f.entry.len()));
+            assert!(f.rip_relative.is_empty());
+        }
+        // What `larp_hle::rt_clarity` reads and writes with one atomic access each frame (the
+        // clarity values the timecycle writes, the GI tier) lies on 4 bytes, the tile pointers on 8.
+        for at in [r.sr_min_alpha2, r.sr_min_blend_alpha, r.sr_temporal_ramp, r.sr_trace_dist4, r.sr_active_gi_tier] {
+            assert_eq!(at % 4, 0, "{at:#x} not on 4 bytes");
+        }
+        for at in [r.sr_tile_buf_a, r.sr_tile_view_a, r.sr_tile_buf_b, r.sr_tile_view_b] {
+            assert_eq!(at % 8, 0, "{at:#x} not on 8 bytes");
+        }
+        const TABLE: usize = 0x6B4_D760;
+        let row = |at: usize| (at - TABLE) / 0x100;
+        for at in [r.q2_ssr_steps, r.q2_atlas_dim] {
+            assert_eq!(row(at), 2, "High's row: {at:#x}");
+        }
+        for at in [r.q3_probe_spacing, r.q3_probe_mult, r.q3_probe_scale] {
+            assert_eq!(row(at), 3, "Ultra's row: {at:#x}");
+        }
+        for at in r.q3_rough_table.into_iter().chain(r.q3_nan_table) {
+            assert_eq!(row(at), 3, "Ultra's row: {at:#x}");
+            assert_eq!((at - TABLE) % 0x10, 0);
+        }
+        // (offset, size) of every value read or written: none overlaps another.
+        let mut all: Vec<(usize, usize)> = vec![
+            (r.q2_ssr_steps, 4),
+            (r.q2_atlas_dim, 4),
+            (r.q3_probe_spacing, 4),
+            (r.q3_probe_mult, 4),
+            (r.q3_probe_scale, 4),
+            (r.sr_active_gi_tier, 4),
+            (r.sr_upscale_mode, 1),
+            (r.rtgi_probe_clamp, 4),
+            (r.sr_tile_buf_a, 24),
+            (r.sr_tile_view_a, 24),
+            (r.sr_tile_buf_b, 24),
+            (r.sr_tile_view_b, 24),
+            (r.sr_min_alpha2, 8),
+            (r.sr_denoiser_enable, 1),
+            (r.sr_min_blend_alpha, 4),
+            (r.sr_temporal_ramp, 4),
+            (r.sr_trace_dist4, 16),
+            (r.sr_spatial_steps, 4),
+            (r.rtgi_screen_weight, 4),
+            (r.rtgi_screen_hyst, 4),
+            (r.rtgi_iters, 4),
+            (r.rtgi_batch, 4),
+        ];
+        all.extend(r.q3_rough_table.map(|a| (a, 16)));
+        all.extend(r.q3_nan_table.map(|a| (a, 16)));
+        all.extend(r.sr_live_rough.map(|a| (a, 16)));
+        all.extend(r.sr_live_vecs.map(|a| (a, 16)));
+        all.extend(r.sr_temp_cap.map(|a| (a, 4)));
+        all.extend(r.rtgi_hyst.map(|a| (a, 4)));
+        all.sort();
+        for w in all.windows(2) {
+            assert!(w[0].0 + w[0].1 <= w[1].0, "{:#x} overlaps {:#x}", w[0].0, w[1].0);
+        }
+        assert!(all.iter().all(|&(a, _)| (0x600_0000..0xAC0_0000).contains(&a)));
+    }
+
+    /// The turn limit is one `ja rel32` made nops of the same length: the way of a slow turn,
+    /// with nothing else in the function moved.
+    #[test]
+    fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
+        for h in HOOKS {
+            let Some(l) = h.turn_limit else { continue };
+            assert_eq!(l.old.len(), l.new.len());
+            assert_eq!(l.old[..2], [0x0F, 0x87], "a ja rel32");
+            assert!(l.new.iter().all(|&b| b == 0x90));
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("1.0.2.1 turn_limit entry");
+        assert_eq!(l.rva, 0x87_52D4);
+        assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
     }
 }

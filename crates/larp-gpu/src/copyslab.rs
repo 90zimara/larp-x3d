@@ -1,7 +1,7 @@
 //! Host copies of small title buffers cut from standing heaps
 //! (`LARP_COPY_SLABS=report|verify|1`), and one maker per new copy
-//! (`LARP_ONE_MAKER=report|1`). Both off by default; unset, each hook is one
-//! cached load and today's code runs.
+//! (`LARP_ONE_MAKER=report|1`). Both on by default since 1.2.3 (`=0` turns
+//! each off; the readers below, `_ => 3` and `_ => 2`).
 //!
 //! Why (RESEARCH-SUBMIT-STALL-6DEC.md 0, 4; RESEARCH-CNF-ARCHITECTURE-6DEC.md
 //! 2 rule 7, problem 2.3): the 100-420 ms frames are a recording thread

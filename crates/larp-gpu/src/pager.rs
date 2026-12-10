@@ -166,8 +166,8 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio.
+/// the place of the title's, with the large category budgets lowered in
+/// its ratio and the small ones kept ([`category_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -232,8 +232,10 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
+            c[1] = category_budget(c[0], asked, own);
+            if c[1] != c[0] {
+                at.write_volatile(c[1]);
+            }
         }
     }
     // SAFETY: the title's pool budget, as above.
@@ -246,6 +248,26 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// The largest of the title's category budgets [`lower_budget`] leaves at
+/// the title's size.
+const SMALL_CATEGORY: u64 = 16 << 20;
+
+/// One of the title's category budgets (`category`) once the pool's goes
+/// from `own` to `asked` ([`lower_budget`]; larpcity/larp #3895 by
+/// Akspro2006). A small category (at most [`SMALL_CATEGORY`]) keeps the
+/// title's budget, capped at the new pool budget: lowering those with the
+/// pool (1 to 16 MB at the title's, halved at a 2000 MB pool) left the map
+/// screen on its loading screen for good. A larger one is lowered by the
+/// pool's ratio, a multiple of 64 KiB, so that the largest does not take
+/// most of a lowered pool.
+fn category_budget(category: u64, asked: u64, own: u64) -> u64 {
+    if category <= SMALL_CATEGORY {
+        category.min(asked)
+    } else {
+        ((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+    }
 }
 
 /// The least [`auto_stream_budget`] asks for: below it a card shared with other programs
@@ -427,7 +449,7 @@ impl Buddy {
         while at < pages {
             let order = (0..=MAX_ORDER as u32)
                 .rev()
-                .find(|&k| at % (1 << k) == 0 && at as u64 + (1u64 << k) <= pages as u64)
+                .find(|&k| at.is_multiple_of(1 << k) && at as u64 + (1u64 << k) <= pages as u64)
                 .unwrap_or(0);
             free[order as usize].insert(at);
             at += 1 << order;
@@ -488,6 +510,80 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// Pages free again but left committed (`LARP_ARENA_KEEP`).
+    kept: Kept,
+}
+
+/// `LARP_ARENA_KEEP=<MB>` (off by default; from dsvk/bandaid,
+/// GPL-3.0-or-later): up to that many MB of the arena's pages given back
+/// stay committed, in place of a decommit (`VirtualFree`) at each block given
+/// back and a commit of fresh, zero-filled pages at the next hand-out there.
+/// A hand-out still commits its pages (for pages still committed that only
+/// sets them read-write), so the title finds them as before but for their
+/// bytes: the last owner's, as on the console, whose pool pages are not
+/// cleared either. Kept pages count as committed.
+fn keep_pages() -> u32 {
+    static PAGES: OnceLock<u32> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let mb: u64 = std::env::var("LARP_ARENA_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let pages = (mb.min(1 << 20) << 20) / PAGE as u64;
+        if pages > 0 {
+            tracing::info!(mb, "streamed memory: up to {mb} MB of the arena given back stays committed (LARP_ARENA_KEEP)");
+        }
+        pages as u32
+    })
+}
+
+/// The arena's pages free again but left committed ([`keep_pages`]): a bit
+/// each, and how many.
+struct Kept {
+    bits: Vec<u64>,
+    count: u32,
+}
+
+impl Kept {
+    fn new(pages: u32) -> Kept {
+        Kept { bits: vec![0; (pages as usize).div_ceil(64)], count: 0 }
+    }
+
+    /// The `pages` committed pages from `page` of a block going back to the
+    /// free ones: kept committed while `room` ([`keep_pages`]) allows (true),
+    /// else the caller decommits them (false).
+    fn keep(&mut self, page: u32, pages: u32, room: u32) -> bool {
+        if room == 0 || self.count + pages > room {
+            return false;
+        }
+        for p in page..page + pages {
+            let (w, b) = ((p / 64) as usize, p % 64);
+            if let Some(word) = self.bits.get_mut(w)
+                && *word & 1 << b == 0
+            {
+                *word |= 1 << b;
+                self.count += 1;
+            }
+        }
+        true
+    }
+
+    /// Pages from `page` handed out again: how many of them were kept
+    /// (committed and counted already).
+    fn take(&mut self, page: u32, pages: u32) -> u32 {
+        if self.count == 0 {
+            return 0;
+        }
+        let mut taken = 0;
+        for p in page..page + pages {
+            let (w, b) = ((p / 64) as usize, p % 64);
+            if let Some(word) = self.bits.get_mut(w)
+                && *word & 1 << b != 0
+            {
+                *word &= !(1 << b);
+                taken += 1;
+            }
+        }
+        self.count -= taken;
+        taken
+    }
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -526,6 +622,7 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            kept: Kept::new(pages),
         }
     }
 
@@ -564,7 +661,9 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            if !self.kept.keep(page, committed, keep_pages()) {
+                self.decommit(page, committed);
+            }
             self.buddy.give(page, order);
         }
     }
@@ -572,12 +671,14 @@ impl State {
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let (resting, buddy, kept) = (&mut self.resting, &mut self.buddy, &mut self.kept);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+                if !kept.keep(page, committed, keep_pages()) {
+                    Self::decommit_at(base, page, committed);
+                }
                 buddy.give(page, order);
             },
         );
@@ -585,7 +686,7 @@ impl State {
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
     /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
@@ -603,7 +704,9 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
-        COMMITTED.fetch_add(len as u64, Relaxed);
+        // Pages kept committed (`LARP_ARENA_KEEP`) were counted already.
+        let kept = u64::from(self.kept.take(page, pages)) * PAGE as u64;
+        COMMITTED.fetch_add(len as u64 - kept, Relaxed);
         true
     }
 
@@ -751,7 +854,7 @@ impl State {
             return;
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
-        if n == 0 || slot + n > 16 || address % SLOT != 0 {
+        if n == 0 || slot + n > 16 || !address.is_multiple_of(SLOT) {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
             ));
@@ -1125,6 +1228,39 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_category_budgets_keep_the_titles_and_large_ones_scale() {
+        const MB: u64 = 1 << 20;
+        // The title's ten budgets, and a pool lowered from its 3977 MB to 2000 MB.
+        let (own, asked) = (3977 * MB, 2000 * MB);
+        for c in [16 * MB, 8 * MB, MB, 0] {
+            assert_eq!(category_budget(c, asked, own), c, "a small category keeps the title's");
+        }
+        for c in [1029 * MB, 100 * MB, 96 * MB, 80 * MB] {
+            let got = category_budget(c, asked, own);
+            let exact = c * (asked / MB) / (own / MB);
+            assert!(got <= exact && exact - got < 64 * 1024, "{c}: {got} is not {exact} to 64 KiB");
+            assert_eq!(got & 0xFFFF, 0, "a multiple of 64 KiB");
+        }
+        // A small category never passes the pool's budget.
+        assert_eq!(category_budget(16 * MB, 8 * MB, own), 8 * MB);
+    }
+
+    #[test]
+    fn kept_pages_count_and_cap() {
+        let mut k = Kept::new(256);
+        assert!(!k.keep(0, 4, 0), "off: nothing kept");
+        assert!(k.keep(0, 4, 6));
+        assert!(!k.keep(10, 4, 6), "over the cap");
+        assert_eq!(k.count, 4);
+        assert_eq!(k.take(2, 8), 2, "pages 2 and 3 were kept");
+        assert_eq!(k.count, 2);
+        assert_eq!(k.take(0, 2), 2);
+        assert_eq!(k.take(0, 4), 0);
+        assert!(k.keep(200, 6, 6));
+        assert_eq!(k.count, 6);
+    }
 
     #[test]
     fn the_auto_budget_is_a_third_of_a_small_card_at_least_1536_mb() {

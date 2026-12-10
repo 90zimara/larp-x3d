@@ -145,12 +145,15 @@ fn start() {
     });
 }
 
+/// [`wanted`], once decided.
+static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// Whether the run loads the tone mapping's replacements (`<hash>.<stage>.hdr.dxil`,
 /// `crate::shader_replace`): HDR asked for (`LARP_HDR=1`) and a tone mapper asked for at the
 /// start (`LARP_HDR_TONEMAP`, else settings.ini's `hdr_tonemap`). Read once, before any program
-/// is translated; the settings change at any time after.
+/// is translated; the settings change at any time after, but a tone mapper turned on from off
+/// in a run without them takes effect at the next start ([`shaders_read`]).
 pub(crate) fn wanted() -> bool {
-    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WANTED.get_or_init(|| {
         let asked = match std::env::var("LARP_HDR_TONEMAP") {
             Ok(v) => tone_mapper_of(&v).is_some(),
@@ -162,6 +165,22 @@ pub(crate) fn wanted() -> bool {
         }
         on
     })
+}
+
+/// Whether this run read the tone mapping's replacements ([`wanted`], decided when the
+/// replacement shaders' folder was read at the start; false where it was not read). Only then
+/// does a tone mapper chosen in F10 take effect at once: loading them in a running game would
+/// mean translating their programs again and making every pipeline that uses them anew, under
+/// another root signature (the layer's constants), so F10 marks the choice for the next start
+/// (`larp_hle::settings`).
+pub fn shaders_read() -> bool {
+    WANTED.get().copied().unwrap_or(false)
+}
+
+/// Whether the settings file asked for a tone mapper (not off) so far
+/// ([`ask`]); for `larp_hle::settings::early_hdr`'s test.
+pub fn asked_in_file() -> bool {
+    FILE_ON.load(Relaxed)
 }
 
 /// The constants for a draw of a replacement that binds them.
@@ -233,8 +252,12 @@ pub fn ask(field: u8, value: Option<f64>) {
 
 /// For the F10 menu: whether the tone mapping runs in this run, and with what.
 pub fn status() -> String {
+    if !crate::hdr::hdr_enabled() {
+        return "Not in this run: it needs HDR on (the launcher's HDR, LARP_HDR=1).".to_owned();
+    }
     if !wanted() {
-        return "Not in this run: it needs HDR on and a tone mapper chosen at the start.".to_owned();
+        return "Not in this run: a tone mapper chosen now takes effect at the next start (its shaders are read once, at start)."
+            .to_owned();
     }
     let draws = DRAWS.load(Relaxed);
     let values = constants();
@@ -261,7 +284,7 @@ pub fn value(field: Field) -> f32 {
     get(field)
 }
 
-/// Draws of replacements given the constants, since the start (the log).
+/// Whether a replacement was given the constants yet (0 or 1; the F10 menu).
 pub(crate) static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]

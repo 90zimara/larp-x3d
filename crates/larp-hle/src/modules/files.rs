@@ -16,12 +16,16 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
+
+/// `LARP_FILES_BUFFERED`: the title's read opens through the file cache.
+mod opens;
 
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
@@ -45,6 +49,35 @@ fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
     DRIVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The mounted letters, bit `letter - 'A'` each: read without the lock (`LARP_FILES_FAST_DRIVES`).
+static MOUNTED: AtomicU32 = AtomicU32::new(0);
+
+/// `LARP_FILES_FAST_DRIVES` (on by default since 1.3; `=0` or `off` turns it off): a title path on
+/// a letter nothing mounted (`C:\..`) is passed to the host without taking the drives' lock or, for
+/// a narrow path, converting it to UTF-16 (RussianSanta12's #1952, by way of uwutaube's PR #272).
+/// The same paths either way.
+fn fast_drives() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = fast_drives_on(std::env::var("LARP_FILES_FAST_DRIVES").ok().as_deref());
+        if on {
+            tracing::info!("files: paths on unmounted letters skip the drives' lock (LARP_FILES_FAST_DRIVES, on unless =0)");
+        }
+        on
+    })
+}
+
+/// [`fast_drives`] from the switch's value: on unless `0`, `off`, `false` or `no`.
+fn fast_drives_on(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+/// Whether ASCII `letter` may name a mounted drive: a letter, and with [`fast_drives`] a mounted one.
+fn may_be_mounted(letter: u8) -> bool {
+    letter.is_ascii_alphabetic()
+        && (!fast_drives() || MOUNTED.load(Ordering::Acquire) >> (letter.to_ascii_uppercase() - b'A') & 1 != 0)
+}
+
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
@@ -60,6 +93,7 @@ pub fn mount(root: &Path) -> Option<char> {
     })?;
     tracing::debug!(drive = %char::from(letter), root = %root.display(), "virtual drive: mounted");
     drives.push((letter.into(), wide));
+    MOUNTED.fetch_or(1 << (letter - b'A'), Ordering::Release);
     Some(letter.into())
 }
 
@@ -80,6 +114,7 @@ pub fn mount_at(letter: char, root: &Path) {
     let mut drives = drives();
     drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
     drives.push((letter as u16, root_wide(root)));
+    MOUNTED.fetch_or(1 << index, Ordering::Release);
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
@@ -102,45 +137,77 @@ const LONG: usize = 248;
 
 /// `root` and the title's `tail` as a `\\?\` path. That form turns off the
 /// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
-/// here (`..` stops at the root).
+/// here (`..` stops at the root). A volume root, or a tail ending in a
+/// separator, keeps its final `\` (`\\?\C:` names the volume device, not its
+/// root folder).
 fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     let backslash = u16::from(b'\\');
-    let mut out = if root.starts_with(&VERBATIM) {
-        root.to_vec()
+    let mut out = Vec::with_capacity(root.len() + tail.len() + VERBATIM.len() + 6);
+    if root.starts_with(&VERBATIM) {
+        out.extend_from_slice(root);
     } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        let mut out = VERBATIM.to_vec();
+        out.extend_from_slice(&VERBATIM);
         out.extend("UNC\\".encode_utf16());
         out.extend_from_slice(unc);
-        out
     } else {
-        [&VERBATIM[..], root].concat()
-    };
+        out.extend_from_slice(&VERBATIM);
+        out.extend_from_slice(root);
+    }
     while out.last() == Some(&backslash) {
         out.pop();
     }
+    let root_end = out.len();
     let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
         match part {
             [] => {}
             [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
+            [d, e] if [*d, *e] == [dot; 2] => {
+                if let Some(i) = out[root_end..].iter().rposition(|&c| c == backslash) {
+                    out.truncate(root_end + i);
+                }
+            }
+            _ => {
+                out.push(backslash);
+                out.extend_from_slice(part);
+            }
         }
     }
-    for part in parts {
+    if out.len() == root_end || tail.last().is_some_and(|c| SEPARATORS.contains(c)) {
         out.push(backslash);
-        out.extend_from_slice(part);
     }
+    out
+}
+
+/// The host path, NUL-terminated, for the title's `tail` on the drive of host
+/// `root` (`is_verbatim`: the title's path had the `\\?\` form). The `\\?\`
+/// form ([`verbatim`]) when the title's path or the root has it, or from
+/// [`LONG`] characters on (the separator put between them counted); else the
+/// root, a separator unless the tail or root has one there, and the tail.
+fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
+    let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
+    if is_verbatim || root.starts_with(&VERBATIM) || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
+        let mut out = verbatim(root, tail);
+        out.push(0);
+        return out;
+    }
+    let mut out = Vec::with_capacity(root.len() + usize::from(needs_sep) + tail.len() + 1);
+    out.extend_from_slice(root);
+    // `X:` and `X:name` are relative to the root.
+    if needs_sep && !root.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        out.push(b'\\'.into());
+    }
+    out.extend_from_slice(tail);
+    out.push(0);
     out
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
 /// a virtual drive.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
-    let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
-        Some(rest) => (&VERBATIM[..], rest),
-        None => (&[][..], path),
+    let (is_verbatim, rest) = match path.strip_prefix(&VERBATIM[..]) {
+        Some(rest) => (true, rest),
+        None => (false, path),
     };
     let &[letter, colon, ..] = rest else {
         return None;
@@ -148,32 +215,11 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     if colon != u16::from(b':') {
         return None;
     }
-    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
+    let letter = u8::try_from(letter).ok().filter(|&l| may_be_mounted(l))?;
     let letter = u16::from(letter.to_ascii_uppercase());
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-    let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
-        let mut out = verbatim(root, tail);
-        out.push(0);
-        return Some(out);
-    }
-    let mut out = prefix.to_vec();
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
-        }
-    }));
-    out.push(0);
-    Some(out)
+    Some(rewrite_with_root(root, is_verbatim, &rest[2..]))
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
@@ -219,7 +265,7 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
     // The drive part is ASCII in every code page; decode only candidates.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-        [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
+        [letter, b':', ..] if may_be_mounted(*letter) => {}
         _ => {
             tracing::trace!(path = %String::from_utf8_lossy(bytes), "title path: passed to the host");
             return None;
@@ -262,6 +308,22 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
+    open_w_as_given(path, access, share, security, disposition, given, template)
+}
+
+/// `CreateFileW` with the flags as given, never rewritten by
+/// `LARP_FILES_BUFFERED`: for our own opens (DirectStorage's).
+pub(crate) fn open_w_as_given(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
     let p = wide(path);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
@@ -283,6 +345,9 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
+    let flags = given;
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -317,6 +382,22 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+    // The flags are the params' `dwFileFlags`; a rewrite goes in a copy, the title's left as
+    // they were. Only params of the size we know are copied.
+    let mut own = None;
+    // SAFETY: the title's params begin with their size.
+    if !params.is_null() && unsafe { params.cast::<u32>().read_unaligned() } as usize == size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() {
+        // SAFETY: the title's params, a struct of this layout and size.
+        let mut copy = unsafe { params.cast::<CREATEFILE2_EXTENDED_PARAMETERS>().read_unaligned() };
+        let given = opens::flags_for(access, copy.dwFileFlags, opens::buffered());
+        opens::note(access, copy.dwFileFlags, given);
+        if given != copy.dwFileFlags {
+            copy.dwFileFlags = given;
+            own = Some(copy);
+        }
+    }
+    let params = own.as_ref().map_or(params, |c| std::ptr::from_ref(c).cast());
     let p = wide(path);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
@@ -422,8 +503,9 @@ pub extern "system" fn GetDiskFreeSpaceW(
     clusters: *mut u32,
 ) -> i32 {
     let mut p = wide(root);
+    // (a root as the volume's `X:\`, also when the host path has the `\\?\` form)
     if let Some(host) = &mut p.1
-        && let [letter, colon, sep, ..] = host[..]
+        && let [letter, colon, sep, ..] = *host.strip_prefix(&VERBATIM[..]).unwrap_or(&host[..])
         && colon == u16::from(b':')
         && SEPARATORS.contains(&sep)
     {
@@ -793,5 +875,168 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn from_zutf16(w: &[u16]) -> String {
+        assert_eq!(w.last(), Some(&0), "translated path must be NUL-terminated");
+        assert!(!w[..w.len() - 1].contains(&0), "translated path must hold exactly one NUL, at the end");
+        String::from_utf16_lossy(&w[..w.len() - 1])
+    }
+
+    #[test]
+    fn verbatim_bare_drive_root_keeps_directory_and_file_tails_exact() {
+        // Tails as `translate` passes them: without the title's NUL.
+        let drive_root = utf16(r"C:\");
+        for (tail, expected) in [
+            ("", r"\\?\C:\"),
+            (r"\", r"\\?\C:\"),
+            (r"\data\", r"\\?\C:\data\"),
+            ("/data/", r"\\?\C:\data\"),
+            (r"\data\map.bin", r"\\?\C:\data\map.bin"),
+        ] {
+            let mut want = utf16(expected);
+            want.push(0);
+            assert_eq!(rewrite_with_root(&drive_root, true, &utf16(tail)), want, "tail {tail:?}");
+        }
+    }
+
+    #[test]
+    fn rewrite_normal_and_relative_paths() {
+        let root = utf16(r"C:\Games\Title");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&root, false, &utf16(r"\data\foo.rpf"))),
+            r"C:\Games\Title\data\foo.rpf"
+        );
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&root, false, &utf16("foo.rpf"))),
+            r"C:\Games\Title\foo.rpf"
+        );
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&root, false, &utf16(""))),
+            r"C:\Games\Title\"
+        );
+        // Bare drive root already ends with `\`, so relative `G:foo` must not double it.
+        let drive_root = utf16(r"C:\");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&drive_root, false, &utf16("foo.rpf"))),
+            r"C:\foo.rpf"
+        );
+    }
+
+    #[test]
+    fn rewrite_verbatim_and_unc_roots_without_double_prefix() {
+        // Already-verbatim host root must not become `\\?\\\?\C:\...`.
+        let vroot = utf16(r"\\?\C:\Games\Title");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(
+                &vroot,
+                true,
+                &utf16(r"\data/sub\file.bin")
+            )),
+            r"\\?\C:\Games\Title\data\sub\file.bin"
+        );
+
+        // UNC host root must become `\\?\UNC\server\share\...`, not `\\?\\\server\...`.
+        let unc_root = utf16(r"\\server\share\Title");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(
+                &unc_root,
+                true,
+                &utf16(r"\data\file.bin")
+            )),
+            r"\\?\UNC\server\share\Title\data\file.bin"
+        );
+
+        // Bare drive root in verbatim mode must preserve the trailing `\` so it names
+        // the root directory rather than the raw volume device `\\?\C:`.
+        let drive_root = utf16(r"C:\");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&drive_root, true, &utf16(""))),
+            r"\\?\C:\"
+        );
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&drive_root, true, &utf16(r"\"))),
+            r"\\?\C:\"
+        );
+
+        // `..` resolves inside the virtual drive root without escaping above it.
+        let root = utf16(r"C:\Games\Title");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&root, true, &utf16(r"\a\..\b/./c"))),
+            r"\\?\C:\Games\Title\b\c"
+        );
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&root, true, &utf16(r"\..\..\escape"))),
+            r"\\?\C:\Games\Title\escape"
+        );
+    }
+
+    #[test]
+    fn short_dos_paths_are_normalized_for_verbatim_host_roots() {
+        for root in [
+            r"\\?\C:\Games\Title",
+            r"\\?\UNC\server\share\Title",
+            r"\\?\Volume{12345678-0000-0000-0000-000000000000}",
+        ] {
+            let host = utf16(root);
+            for (tail, expected) in [
+                ("/data/map.bin", r"\data\map.bin"),
+                (r"\data\.\map.bin", r"\data\map.bin"),
+                ("/data/", r"\data\"),
+                ("map.bin", r"\map.bin"),
+                (r"\data\file.bin:", r"\data\file.bin:"),
+                (r"\data\..", r"\"),
+                ("", r"\"),
+            ] {
+                let path = rewrite_with_root(&host, false, &utf16(tail));
+                assert_eq!(from_zutf16(&path), format!("{root}{expected}"));
+            }
+        }
+    }
+
+    #[test]
+    fn long_path_boundary_accounts_for_inserted_separator() {
+        let root = utf16(r"C:\Games\Title");
+        // Without a leading separator, rewriting inserts `\`, reaching exactly `LONG`.
+        let tail_len = LONG - root.len() - 1;
+        let tail_str = "a".repeat(tail_len);
+        let rewritten = from_zutf16(&rewrite_with_root(&root, false, &utf16(&tail_str)));
+        assert!(
+            rewritten.starts_with(r"\\?\"),
+            "expected verbatim prefix at length {}, got {rewritten}",
+            root.len() + 1 + tail_len
+        );
+        assert_eq!(rewritten, format!(r"\\?\C:\Games\Title\{tail_str}"));
+    }
+
+    #[test]
+    fn fast_drives_are_on_unless_turned_off() {
+        assert!(fast_drives_on(None) && fast_drives_on(Some("1")) && fast_drives_on(Some("")));
+        assert!(!fast_drives_on(Some("0")) && !fast_drives_on(Some(" OFF ")));
+    }
+
+    #[test]
+    fn mount_at_translates_wide_and_narrow_and_skips_unmounted() {
+        // Use a dedicated drive letter unlikely to collide with host drives.
+        mount_at('Q', Path::new(r"C:\LarpTestRoot"));
+        assert_eq!(MOUNTED.load(Ordering::Acquire) >> (b'Q' - b'A') & 1, 1, "LARP_FILES_FAST_DRIVES' bit");
+        assert!(translate(&utf16(r"A:\windows\win.ini")).is_none());
+        let wide_out = translate(&utf16(r"q:\data\pack.rpf")).expect("mounted Q:");
+        assert_eq!(from_zutf16(&wide_out), r"C:\LarpTestRoot\data\pack.rpf");
+
+        let unmounted = std::ffi::CString::new(r"A:\windows\win.ini").unwrap();
+        assert!(narrow(unmounted.as_ptr()).is_none());
+        let mounted = std::ffi::CString::new(r"Q:\data\pack.rpf").unwrap();
+        let narrow_out = narrow(mounted.as_ptr()).expect("narrow Q:");
+        assert_eq!(from_zutf16(&narrow_out), r"C:\LarpTestRoot\data\pack.rpf");
     }
 }

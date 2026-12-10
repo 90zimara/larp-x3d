@@ -25,6 +25,14 @@
 //! menu item under it is selected, and the map's cursor follows it, a drag
 //! pans the map and the wheel zooms about it. The vehicle camera's
 //! auto-centre: `crate::vehicle`.
+//!
+//! Fast swipes ([`take_delta`]): a second look camera gets the counts the first took in the same
+//! engine tick ([`same_tick`]), and counts are kept for [`TAKE_STALE_US`] (350 ms) between runs of
+//! the look; with `LARP_MOUSE_THREAD=1` the raw counts come from a thread of their own
+//! (`gameinput::rawthread`). Adapted from LarpCeption d2f1ae8 (larpalpatin, GPL-3.0-or-later),
+//! by way of DelusionalWizard/Delusion d81f6c1 (GPL-3.0-or-later). The title's menus and weapon
+//! wheel are read once a poll for the raw counts ([`refresh_ui_state`]; the idea from
+//! Delusion's DelusionFix v1.7.2, 5651802).
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -55,21 +63,47 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
 
 /// Radians per mouse count at a zoom scale of 1 (Darner's default).
 pub const DEFAULT_SENS: f32 = 0.0015;
-/// Counts older than this when the look runs again are dropped: the
-/// cameras did not run (a map, a cut-scene), and the camera must not jump.
+/// The look counts as running ([`look_live`]: [`feed`] gives it the counts, not the stick) while
+/// it ran this recently; past it the cameras did not run (a map, a cut-scene).
 const STALE_US: u64 = 100_000;
+/// [`take_delta`]'s own staleness, apart from [`STALE_US`] (which still decides, in [`look_live`]
+/// for [`feed`], whether counts go to the look or the stick): the counts gathered since the look
+/// last ran are dropped only after a gap this long. At 100 ms a frame or streaming hitch dropped a
+/// whole fast swipe, the camera skipping it (LarpCeption d2f1ae8, via Delusion d81f6c1).
+const TAKE_STALE_US: u64 = 350_000;
+/// A second look camera (the orbit and the first-person camera both run while one blends into the
+/// other) gets the counts the first took when it runs in the same engine tick (the engine's clock,
+/// [`ENGINE_TIME_MS`], unchanged) within [`BLEND_MAX_US`], or within [`BLEND_US`] by the wall clock
+/// where the engine's clock reads 0. Before, 1.5 ms by the wall clock alone: a slow frame put the
+/// second camera past it, one camera turned by a fast swipe and the other not, and the character
+/// flicked between them (adapted from LarpCeption d2f1ae8, larpalpatin, GPL-3.0-or-later, by way of
+/// DelusionalWizard/Delusion d81f6c1, GPL-3.0-or-later).
+const BLEND_US: u64 = 2_500;
+const BLEND_MAX_US: u64 = 45_000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The image of [`BUILD`] even when the look hook is not in (a pad only), for
+/// [`menu_or_paused`] and [`radial_wheel_active`]: a DualSense goes quiet on
+/// menus (StrangerIX).
+static STATE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// [`BASE`], else [`STATE_BASE`].
+fn state_base() -> usize {
+    match BASE.load(Ordering::Acquire) {
+        0 => STATE_BASE.load(Ordering::Acquire),
+        b => b,
+    }
+}
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
-/// When the look last ran (µs since start), and the block and counts it
-/// took: a second camera blending in within 1.5 ms gets the same counts.
+/// When the look last ran (µs since start).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-static LATCH: std::sync::Mutex<(usize, u64, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0));
+/// The last hand-out of counts, for a second camera in the same engine tick ([`same_tick`]).
+static LATCH: std::sync::Mutex<Latch> = std::sync::Mutex::new(Latch::new());
 /// The window raw input was registered for.
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
 
@@ -96,6 +130,9 @@ pub fn installed() -> bool {
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
+    if blake3_hex == BUILD {
+        STATE_BASE.store(base, Ordering::Release);
+    }
     let Some(aim) = crate::modules::gameinput::aim_settings().or_else(crate::modules::gameinput::direct_aim) else {
         return;
     };
@@ -185,7 +222,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         // the engine clock lies in the image's data.
         unsafe {
             let zoom = |at: usize| (block as *const u8).add(at).cast::<f32>().read_unaligned();
-            let (dh, dp) = look_delta(dx, dy, sens, (zoom(0x30), zoom(0x34)), INVERT_Y.load(Ordering::Relaxed));
+            let zoom = first_person_car(zoom(0x30), zoom(0x34));
+            let (dh, dp) = look_delta(dx, dy, sens, zoom, INVERT_Y.load(Ordering::Relaxed));
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -198,6 +236,21 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x94).write(1);
         }
     });
+}
+
+/// The look's zoom scales as the turn uses them: the camera's own, but in a vehicle with the
+/// first-person option on (`crate::firstperson`) none below 1, so the car's first-person camera
+/// turns as fast as the camera on foot (Skodar's). The first values seen there are logged once.
+fn first_person_car(heading: f32, pitch: f32) -> (f32, f32) {
+    if !crate::firstperson::on() || crate::vehicle::seat_kind().is_none() {
+        return (heading, pitch);
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!("mouse aiming: first person in a vehicle: the camera's zoom scales {heading} {pitch}, none below 1 used");
+    }
+    let lift = |z: f32| if z.is_finite() && z < 1.0 { 1.0 } else { z };
+    (lift(heading), lift(pitch))
 }
 
 /// The look block the title's look last filled (0 before its first run), and how often it ran.
@@ -253,11 +306,14 @@ fn look_live(last: u64, now: u64) -> bool {
 /// title runs it, out of its menus, F10 and the weapon wheel; otherwise (`false`) the caller's stick
 /// has them. Marks the look captured, so [`take_delta`] hands them out.
 pub fn feed(dx: i32, dy: i32) -> bool {
+    // The menus and the wheel as the input poll last read them ([`refresh_ui_state`]): this runs
+    // for every raw mouse packet (1000-8000 a second, in bursts), and their reads walk the pause
+    // globals and the HUD table.
     if !installed()
         || crate::modules::gameinput::f10_open()
         || !look_live(LAST_LOOK_US.load(Ordering::Relaxed), now_us())
-        || menu_or_paused().is_some()
-        || radial_wheel_active()
+        || menu_now()
+        || wheel_now()
     {
         return false;
     }
@@ -267,24 +323,118 @@ pub fn feed(dx: i32, dy: i32) -> bool {
     true
 }
 
+/// The look last ran `last` (µs; 0 never) recently enough at `now` for the counts gathered since
+/// to be handed out ([`TAKE_STALE_US`]); else they are dropped.
+fn take_live(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) < TAKE_STALE_US
+}
+
+/// Whether a run of the look on `block` belongs to the engine tick of the last hand-out (on
+/// `last_block`, `elapsed_us` ago): it is another camera, the engine's clock (`engine_ms`; 0 where
+/// it cannot be read) unchanged since (`last_engine_ms`) within [`BLEND_MAX_US`], or within
+/// [`BLEND_US`] by the wall clock. It then gets the same counts.
+fn same_tick(block: usize, last_block: usize, engine_ms: u32, last_engine_ms: u32, elapsed_us: u64) -> bool {
+    if block == last_block || last_block == 0 || elapsed_us >= BLEND_MAX_US {
+        return false;
+    }
+    (engine_ms != 0 && engine_ms == last_engine_ms) || elapsed_us < BLEND_US
+}
+
+/// The last hand-out of counts: the look block it went to, when (µs), the engine's clock then, the
+/// counts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Latch {
+    block: usize,
+    at_us: u64,
+    engine_ms: u32,
+    dx: i32,
+    dy: i32,
+}
+
+impl Latch {
+    const fn new() -> Self {
+        Self { block: 0, at_us: 0, engine_ms: 0, dx: 0, dy: 0 }
+    }
+
+    /// The counts for a run of the look on `block` at `now` (µs), the engine's clock `engine_ms`:
+    /// the last hand-out's for another camera in its engine tick ([`same_tick`]), else those
+    /// `take` gathers, kept for such a camera. Each count is taken once: a camera's next tick
+    /// takes only what came since.
+    fn hand_out(&mut self, block: usize, now: u64, engine_ms: u32, take: impl FnOnce() -> (i32, i32)) -> (i32, i32) {
+        if same_tick(block, self.block, engine_ms, self.engine_ms, now.saturating_sub(self.at_us)) {
+            return (self.dx, self.dy);
+        }
+        let (dx, dy) = take();
+        *self = Self { block, at_us: now, engine_ms, dx, dy };
+        (dx, dy)
+    }
+}
+
+/// The engine's clock now (0 before the look hook is in).
+fn engine_ms() -> u32 {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    // SAFETY: the engine clock lies in the mapped image's data.
+    unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() }
+}
+
 /// The counts for one run of the look on `block`.
 fn take_delta(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if !CAPTURED.load(Ordering::Relaxed) || radial_wheel_active() || !look_live(last, now) {
+    if !CAPTURED.load(Ordering::Relaxed) || wheel_now() || !take_live(last, now) {
         RAW_DX.store(0, Ordering::Relaxed);
         RAW_DY.store(0, Ordering::Relaxed);
         return (0, 0);
     }
+    let engine = engine_ms();
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if last_block != 0 && block != last_block && now.saturating_sub(last_us) < 1_500 {
-        return (last_dx, last_dy);
+    latch.hand_out(block, now, engine, || (RAW_DX.swap(0, Ordering::AcqRel), RAW_DY.swap(0, Ordering::AcqRel)))
+}
+
+/// The title's menus or pause ([`menu_or_paused`] is some) and its weapon wheel
+/// ([`radial_wheel_active`]) as the input poll last read them: bit 0 and bit 1.
+static UI_STATE: AtomicU32 = AtomicU32::new(0);
+/// When the poll last read them (µs since start); 0: never.
+static UI_STATE_US: AtomicU64 = AtomicU64::new(0);
+/// Older than this (the poll held up), they are read again where asked.
+const UI_STATE_MAX_US: u64 = 50_000;
+
+/// Reads the title's menus and weapon wheel for the raw mouse counts ([`feed`], [`take_delta`],
+/// [`ui_mode`]) and the poll itself: once a poll (every 8 ms, `gameinput`'s poll thread), not at
+/// every raw mouse packet. Only with the look hook in, whose readers these are (without it
+/// nothing is read here that was not before).
+pub fn refresh_ui_state() {
+    if !installed() {
+        return;
     }
-    let dx = RAW_DX.swap(0, Ordering::AcqRel);
-    let dy = RAW_DY.swap(0, Ordering::AcqRel);
-    *latch = (block, now, dx, dy);
-    (dx, dy)
+    let bits = u32::from(menu_or_paused().is_some()) | (u32::from(radial_wheel_active()) << 1);
+    UI_STATE.store(bits, Ordering::Relaxed);
+    UI_STATE_US.store(now_us().max(1), Ordering::Release);
+}
+
+/// The bit `bit` of [`UI_STATE`] (`bits`), read at `read_at` (µs; 0 never), if still fresh at `now`.
+fn ui_state_of(bits: u32, bit: u32, read_at: u64, now: u64) -> Option<bool> {
+    (read_at != 0 && now.saturating_sub(read_at) <= UI_STATE_MAX_US).then_some(bits & (1 << bit) != 0)
+}
+
+fn ui_state(bit: u32) -> Option<bool> {
+    let read_at = UI_STATE_US.load(Ordering::Acquire);
+    ui_state_of(UI_STATE.load(Ordering::Relaxed), bit, read_at, now_us())
+}
+
+/// The title is on a menu, paused or the map ([`menu_or_paused`]), as the poll last read it; read
+/// now when the poll has not (in 50 ms).
+pub fn menu_now() -> bool {
+    ui_state(0).unwrap_or_else(|| menu_or_paused().is_some())
+}
+
+/// The weapon wheel shows ([`radial_wheel_active`]), as the poll last read it; read now when the
+/// poll has not (in 50 ms).
+pub fn wheel_now() -> bool {
+    ui_state(1).unwrap_or_else(radial_wheel_active)
 }
 
 /// Whether the mouse is captured for the look now.
@@ -295,6 +445,7 @@ pub fn captured() -> bool {
 /// Captures the mouse (`on`) for the look in `hwnd`, or lets it go: held in
 /// the client area while captured. Called every poll; the counts gathered
 /// while not captured are dropped.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // `hwnd` is only handed to Win32 as a handle, never dereferenced
 pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -321,8 +472,30 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
             return;
         }
         let clip = RECT { left: tl.x + 1, top: tl.y + 1, right: br.x - 1, bottom: br.y - 1 };
+        // `LARP_CLIP_ONCE` (on by default): set only when Windows does not hold this clip already (this runs at
+        // every poll of the title's input; a clip set again each time is a trip into win32k).
+        if clip_once() {
+            let mut now = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if windows_sys::Win32::UI::WindowsAndMessaging::GetClipCursor(&mut now) != 0
+                && (now.left, now.top, now.right, now.bottom) == (clip.left, clip.top, clip.right, clip.bottom)
+            {
+                return;
+            }
+        }
         ClipCursor(&clip);
     }
+}
+
+/// `LARP_CLIP_ONCE` (on by default since 1.3, `0` sets the clip at every poll as before; larp-frontier
+/// RC6): [`set_captured`] skips the clip Windows already holds.
+fn clip_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| clip_once_of(std::env::var("LARP_CLIP_ONCE").ok().as_deref()))
+}
+
+/// [`clip_once`] for the variable's text: on unless `0` / `off`.
+fn clip_once_of(given: Option<&str>) -> bool {
+    given.map(str::trim).is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
 /// A window message for the look: raw input registered for the window the
@@ -347,17 +520,37 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
 
 fn register_raw(hwnd: *mut std::ffi::c_void) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    // `LARP_MOUSE_THREAD=1`: the raw input thread has the mouse (registered again there), the window
+    // never: one registration a process, the last one taking the mouse from the others.
+    if crate::modules::gameinput::rawthread::take_over() {
+        return;
+    }
     // The mouse (generic desktop page, usage 2), its messages to `hwnd`.
     let rid = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: 0, hwndTarget: hwnd };
     // SAFETY: one device entry for a window of this process, on its thread.
     if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
         tracing::warn!(error = %std::io::Error::last_os_error(), "mouse aiming: raw mouse input not registered");
     } else {
+        crate::modules::gameinput::raw_registered();
         tracing::info!("mouse aiming: raw mouse input registered on the game window");
     }
 }
 
+/// Raw mouse input is registered again at the next message to a window in front (focus gained, or
+/// raw input gone quiet: `gameinput::kbmwatch`).
+pub fn forget_raw_window() {
+    RAW_WINDOW.store(0, Ordering::Relaxed);
+}
+
 fn raw_input(lparam: isize) {
+    if let Some((dx, dy)) = raw_motion(lparam) {
+        raw_counts(dx, dy);
+    }
+}
+
+/// A `WM_INPUT`'s (`lparam`) relative mouse motion, on the thread it came to; `None` for anything
+/// else (a tablet's absolute positions are left out).
+pub(crate) fn raw_motion(lparam: isize) -> Option<(i32, i32)> {
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
     };
@@ -368,23 +561,46 @@ fn raw_input(lparam: isize) {
         GetRawInputData(lparam as HRAWINPUT, RID_INPUT, buf.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
     };
     if read == u32::MAX || (read as usize) < size_of::<RAWINPUTHEADER>() {
-        return;
+        return None;
     }
     // SAFETY: aligned, and at least the header was read.
     let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
     if raw.header.dwType != RIM_TYPEMOUSE {
-        return;
+        return None;
     }
     // SAFETY: a mouse's input.
     let mouse = unsafe { &raw.data.mouse };
-    // Relative motion only (a tablet's absolute positions are left out).
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
-        if mouse.lLastX.unsigned_abs() + mouse.lLastY.unsigned_abs() > 2 {
-            MOVED_US.store(now_us(), Ordering::Relaxed);
-        }
+    (mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0).then_some((mouse.lLastX, mouse.lLastY))
+}
+
+/// `bindings.ini`'s raw counts (its window's `WM_INPUT`, or `gameinput::rawthread`'s): gathered for
+/// the look while it has the mouse captured.
+pub(crate) fn raw_counts(dx: i32, dy: i32) {
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
     }
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    note_motion(dx, dy);
+}
+
+/// Relative mouse motion from either keyboard and mouse, for [`moved_lately`] (`controls.ini`'s
+/// counts did not count before 1.3: its mouse alone never turned the prompts to the keyboard's).
+pub fn note_motion(dx: i32, dy: i32) {
+    let travel = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+    TRAVEL.fetch_add(travel.min(1 << 16), Ordering::Relaxed);
+    if travel > 2 {
+        MOVED_US.store(now_us(), Ordering::Relaxed);
+    }
+}
+
+/// The mouse's travel (raw counts, both axes added up) since the last [`take_travel`].
+static TRAVEL: AtomicU32 = AtomicU32::new(0);
+
+/// The mouse's travel since the last call, for the input used last (`gameinput`'s `lastused`:
+/// the button prompts follow the device in use, a burst of a few counts being no use).
+pub fn take_travel() -> u32 {
+    TRAVEL.swap(0, Ordering::Relaxed)
 }
 
 /// When the mouse last moved more than a jitter (raw input), microseconds.
@@ -455,11 +671,11 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 
 /// The weapon / equipment / radio wheel shows (and no pause or shop menu).
 pub fn radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = state_base();
     if base == 0 || map_active() {
         return false;
     }
-    // SAFETY: `BASE` is set only for the image of [`BUILD`].
+    // SAFETY: `BASE` and `STATE_BASE` are set only for the image of [`BUILD`].
     unsafe {
         let byte = |rva: usize| *((base + rva) as *const u8);
         if byte(UI_FRONTEND_ACTIVE) != 0
@@ -482,14 +698,14 @@ pub fn radial_wheel_active() -> bool {
 /// pause, no player yet, the pause or shop menu, a modal; `None` in the
 /// world (the weapon wheel included).
 pub fn menu_or_paused() -> Option<&'static str> {
-    let base = BASE.load(Ordering::Acquire);
+    let base = state_base();
     if base == 0 {
         return None;
     }
     if map_active() {
         return Some("map");
     }
-    // SAFETY: `BASE` is set only for the image of [`BUILD`].
+    // SAFETY: `BASE` and `STATE_BASE` are set only for the image of [`BUILD`].
     unsafe {
         let byte = |rva: usize| *((base + rva) as *const u8);
         if byte(UI_FRONTEND_ACTIVE) != 0 {
@@ -619,7 +835,8 @@ pub fn ui_mode() -> UiMode {
     if map_active() {
         return UiMode::Map;
     }
-    if menu_or_paused().is_some() { UiMode::Menu } else { UiMode::None }
+    // As the poll last read it (this runs at every window message, raw mouse packets included).
+    if menu_now() { UiMode::Menu } else { UiMode::None }
 }
 
 /// The wheel zooms the map about the cursor (else the triggers zoom it).
@@ -1312,6 +1529,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clip_once_is_on_unless_turned_off() {
+        assert!(clip_once_of(None));
+        assert!(clip_once_of(Some("1")));
+        assert!(!clip_once_of(Some("0 ")));
+        assert!(!clip_once_of(Some("off")));
+    }
+
+    #[test]
     fn counts_turn_the_look_linearly() {
         let s = DEFAULT_SENS;
         // Right turns clockwise (heading down), up raises the pitch; twice the counts, twice the turn.
@@ -1334,5 +1559,87 @@ mod tests {
         assert!(!look_live(1_000, 1_000 + STALE_US));
         // Without the hook (no title here) the counts stay the stick's.
         assert!(!feed(10, 10));
+    }
+
+    /// Hands out for `block` at `now` with the engine's clock `engine`; `take` the counts gathered
+    /// since the last take; also how often the counts were taken.
+    fn hand(latch: &mut Latch, block: usize, now: u64, engine: u32, take: (i32, i32), takes: &mut u32) -> (i32, i32) {
+        latch.hand_out(block, now, engine, || {
+            *takes += 1;
+            take
+        })
+    }
+
+    #[test]
+    fn the_second_camera_gets_the_same_counts_in_one_engine_tick() {
+        let (orbit, first) = (0x1000, 0x2000);
+        let mut l = Latch::new();
+        let mut takes = 0;
+        assert_eq!(hand(&mut l, orbit, 100_000, 5_000, (30, -4), &mut takes), (30, -4));
+        // 12 ms later in a slow frame, the engine's clock unchanged: the same tick, the same counts,
+        // nothing taken again (the old 1.5 ms by the wall clock gave this camera nothing).
+        assert_eq!(hand(&mut l, first, 112_000, 5_000, (99, 99), &mut takes), (30, -4));
+        assert_eq!(takes, 1);
+        // Where the engine's clock reads 0: 2.5 ms by the wall clock.
+        let mut l = Latch::new();
+        hand(&mut l, orbit, 100_000, 0, (7, 0), &mut takes);
+        assert_eq!(hand(&mut l, first, 102_000, 0, (99, 0), &mut takes), (7, 0));
+        let mut l = Latch::new();
+        hand(&mut l, orbit, 100_000, 0, (7, 0), &mut takes);
+        assert_eq!(hand(&mut l, first, 103_000, 0, (1, 0), &mut takes), (1, 0));
+        // Never past 45 ms, the clock unchanged or not (a paused clock).
+        let mut l = Latch::new();
+        hand(&mut l, orbit, 100_000, 5_000, (7, 0), &mut takes);
+        assert_eq!(hand(&mut l, first, 145_000, 5_000, (2, 0), &mut takes), (2, 0));
+    }
+
+    #[test]
+    fn no_count_is_handed_out_twice_across_ticks() {
+        let (orbit, first) = (0x1000, 0x2000);
+        let mut l = Latch::new();
+        let mut takes = 0;
+        // The gathered counts: 30 in the first tick, 5 in the second, 0 in the third.
+        let mut turned = [0, 0];
+        for (tick, (gathered, engine)) in [(30, 5_000), (5, 5_033), (0, 5_066)].into_iter().enumerate() {
+            let at = 100_000 + tick as u64 * 33_000;
+            turned[0] += hand(&mut l, orbit, at, engine, (gathered, 0), &mut takes).0;
+            turned[1] += hand(&mut l, first, at + 8_000, engine, (999, 0), &mut takes).0;
+        }
+        // Each camera turned by every count once: 35, not more.
+        assert_eq!(turned, [35, 35]);
+        assert_eq!(takes, 3, "taken once a tick");
+        // The same camera twice in one tick (no blend): the second run takes only what came since.
+        let mut l = Latch::new();
+        assert_eq!(hand(&mut l, orbit, 100_000, 5_000, (30, 0), &mut takes), (30, 0));
+        assert_eq!(hand(&mut l, orbit, 101_000, 5_000, (2, 0), &mut takes), (2, 0));
+        // A new tick of the clock: a fresh take for the other camera too.
+        assert_eq!(hand(&mut l, first, 110_000, 5_010, (3, 0), &mut takes), (3, 0));
+        assert!(!same_tick(first, 0, 5_000, 5_000, 1), "nothing handed out yet");
+    }
+
+    #[test]
+    fn counts_are_kept_350_ms_for_the_look_but_the_stick_decides_at_100() {
+        // A 200 ms hitch keeps a swipe's counts (it dropped them at 100 ms)...
+        assert!(take_live(1_000, 1_000 + 200_000));
+        assert!(take_live(1_000, 1_000 + TAKE_STALE_US - 1));
+        assert!(!take_live(1_000, 1_000 + TAKE_STALE_US));
+        assert!(!take_live(0, 50_000), "the look never ran");
+        // ...while whether counts go to the look or the stick still decides at 100 ms.
+        assert!(!look_live(1_000, 1_000 + 200_000));
+    }
+
+    #[test]
+    fn the_menus_and_wheel_are_taken_as_the_poll_read_them_while_fresh() {
+        // Bit 0 the menus, bit 1 the wheel; read at 1 000 µs.
+        assert_eq!(ui_state_of(0b10, 0, 1_000, 1_000), Some(false));
+        assert_eq!(ui_state_of(0b10, 1, 1_000, 1_000 + UI_STATE_MAX_US), Some(true));
+        assert_eq!(ui_state_of(0b01, 0, 1_000, 9_000), Some(true));
+        // Not read yet, or the poll held up past 50 ms: read again where asked.
+        assert_eq!(ui_state_of(0b11, 0, 0, 1_000), None);
+        assert_eq!(ui_state_of(0b11, 1, 1_000, 1_001 + UI_STATE_MAX_US), None);
+        // No title here: without the look hook the poll reads nothing, and a live read shows nothing.
+        refresh_ui_state();
+        assert_eq!(ui_state(0), None);
+        assert!(!menu_now() && !wheel_now());
     }
 }

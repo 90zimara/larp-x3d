@@ -599,7 +599,7 @@ fn collect_line(
             }
         }
     }
-    let (kind, rest) = parse::split_kind(&msg);
+    let (kind, rest) = parse::split_kind(msg);
     let section = section_of(&target, &kind);
     let group = format!("{target} · {kind}");
     for (name, v) in parse::numeric_fields(rest) {

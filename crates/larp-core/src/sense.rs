@@ -10,7 +10,13 @@
 //!   unless `LARP_DEV=1`, so no reader anywhere sees them.
 //!
 //! Each line is said once per key and asked value. The game is never stopped over a setting.
+//!
+//! **The developer override** (owner, 2026-12-09: "dev mode doesnt allow users to use locked out
+//! settings give me an override"): with `LARP_DEV=1` every guard lets the value or switch through.
+//! A guard asks [`refuse`] (or [`locked`]) before it holds a value back, so a new guard respects the
+//! override by default; what it lets through says so once ([`allowed`]).
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::sync::Mutex;
@@ -38,9 +44,61 @@ pub fn fixed(key: &str, asked: impl Display, why: &str, using: impl Display) {
     }
 }
 
-/// A developer's run (`LARP_DEV=1`): the switches in [`BREAKING`] take effect.
+/// A developer's run (`LARP_DEV=1`): every guard is off ([`locked`]) and the switches in
+/// [`BREAKING`] take effect. Read once (a thread's [`dev_for_this_thread`] wins, for tests).
 pub fn dev() -> bool {
-    crate::switch::on("LARP_DEV")
+    static DEV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    DEV_HERE.with(Cell::get).unwrap_or_else(|| *DEV.get_or_init(|| crate::switch::on("LARP_DEV")))
+}
+
+thread_local! {
+    /// [`dev_for_this_thread`]'s answer for this thread.
+    static DEV_HERE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// For tests: [`dev`] answers `on` on this thread (`None`: the environment's again), so a test of a
+/// guard with and without the override never races another test over the process's environment.
+#[doc(hidden)]
+pub fn dev_for_this_thread(on: Option<bool>) {
+    DEV_HERE.with(|d| d.set(on));
+}
+
+/// Whether the guards hold `key` to its safe values: in every player's run; not in a developer's
+/// run (`LARP_DEV=1`). The one check every guard of a setting or switch goes through (`key` names
+/// what is guarded, for a later rule that unlocks one key alone).
+pub fn locked(key: &str) -> bool {
+    let _ = key;
+    !dev()
+}
+
+/// A guard of `key` would refuse `asked`, which breaks `breaks`, for `safe`: whether it holds it
+/// back. In a player's run it does, with [`blocked`]'s line; in a developer's run (`LARP_DEV=1`)
+/// it does not, with [`allowed`]'s line, and `asked` runs.
+#[must_use]
+pub fn refuse(key: &str, asked: impl Display, breaks: &str, safe: impl Display) -> bool {
+    if locked(key) {
+        blocked(key, asked, breaks, safe);
+        true
+    } else {
+        allowed(key, asked, breaks);
+        false
+    }
+}
+
+/// A developer's run (`LARP_DEV=1`) let `key`'s `asked` through, which a player's run refuses
+/// because it breaks `breaks`: one warning, once per key and value.
+pub fn allowed(key: &str, asked: impl Display, breaks: &str) {
+    let asked = asked.to_string();
+    if first(&format!("dev\0{key}"), &asked) {
+        tracing::warn!("LARP_DEV=1: {key}={asked} allowed (normally refused: breaks {breaks})");
+    }
+}
+
+/// The start's line of a developer's run: one, at the start (`apps/larp` `main`).
+pub fn say_dev() {
+    if dev() {
+        tracing::info!("LARP_DEV=1: every settings guard is off (developer override)");
+    }
 }
 
 /// A `LARP_*` switch known to break the game, and the evidence.
@@ -92,6 +150,13 @@ pub const BREAKING: &[Breaking] = &[
         breaks: "the card: device removed at load",
         evidence: "runs PERF-SO-arm1 and PERF-SO-arm2 (with LARP_SHIFT_CLAMP), 2026-12-06",
     },
+    // Modes 3 and 4 (uwutaube's PR #272): PREFER_FAST_BUILD on bottom levels. 1 and 2 (fast trace) pass.
+    Breaking {
+        name: "LARP_RT_FAST_TRACE",
+        bad: &["3", "4"],
+        breaks: "reflections: PREFER_FAST_BUILD on bottom levels gives possibly blocky reflections",
+        evidence: "BLAS FAST_BUILD, run AO177 (2026-12-03)",
+    },
 ];
 
 /// Whether `value` of switch `b` is one that breaks.
@@ -118,12 +183,9 @@ fn held_back<'a>(env: impl Fn(&str) -> Option<String>) -> Vec<(&'a Breaking, Str
 /// # Safety
 /// Call at the start, before any other thread runs (it changes the environment).
 pub unsafe fn scrub_env() {
-    let dev = dev();
     for (b, value) in held_back(|name| std::env::var(name).ok()) {
-        if dev {
-            tracing::warn!("settings: {}={value} breaks {} ({}); used because LARP_DEV=1", b.name, b.breaks, b.evidence);
-        } else {
-            blocked(b.name, &value, b.breaks, "it unset (LARP_DEV=1 lets a developer try it)");
+        let breaks = format!("{} ({})", b.breaks, b.evidence);
+        if refuse(b.name, &value, &breaks, "it unset (LARP_DEV=1 lets a developer try it)") {
             // SAFETY: the caller's: no other thread yet.
             unsafe { std::env::remove_var(b.name) };
         }
@@ -173,6 +235,11 @@ mod tests {
         // Any on word of a plain switch.
         assert_eq!(names(&[("LARP_SHIFT_CLAMP", "on"), ("LARP_CLAMP_RANGE", "1")]), ["LARP_SHIFT_CLAMP", "LARP_CLAMP_RANGE"]);
         assert!(names(&[("LARP_SHIFT_CLAMP", "0"), ("LARP_CLAMP_RANGE", "off"), ("LARP_RT_FAST_TRACE", "1")]).is_empty());
+        // A mode of a switch: fast trace passes, fast build is held back.
+        assert!(names(&[("LARP_RT_FAST_TRACE", "2")]).is_empty());
+        assert!(names(&[("LARP_RT_FAST_TRACE", "0")]).is_empty());
+        assert_eq!(names(&[("LARP_RT_FAST_TRACE", "3")]), ["LARP_RT_FAST_TRACE"]);
+        assert_eq!(names(&[("LARP_RT_FAST_TRACE", " 4 ")]), ["LARP_RT_FAST_TRACE"]);
         assert!(names(&[]).is_empty());
     }
 
@@ -190,6 +257,17 @@ mod tests {
         assert_eq!(budget_mb("--card-budget", Some(64)), Some(LEAST_BUDGET_MB));
         assert_eq!(budget_mb("--stream-budget", Some(1536)), Some(1536));
         assert_eq!(budget_mb("--stream-budget", Some(6144)), Some(6144));
+    }
+
+    #[test]
+    fn the_developer_override_lets_a_refused_value_through() {
+        dev_for_this_thread(Some(false));
+        assert!(locked("rt_local_shadows"));
+        assert!(refuse("test_refuse", "high", "the test", "medium"));
+        dev_for_this_thread(Some(true));
+        assert!(!locked("rt_local_shadows"));
+        assert!(!refuse("test_refuse", "high", "the test", "medium"));
+        dev_for_this_thread(None);
     }
 
     #[test]

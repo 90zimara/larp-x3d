@@ -26,8 +26,9 @@ const TEXT_BUFFER_BYTES: usize = 512;
 /// a larger one costs a copy and a parse on the loading thread for nothing.
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
 /// The most redrawn copies kept in one run: the title has one icon movie, drawn as key caps
-/// for each situation with keys of its own (13 at most) and as PlayStation symbols.
-const MOST_DRAWN: usize = 32;
+/// for each situation with keys of its own (13 at most) and as PlayStation symbols, and again
+/// for each situation an F10 rebind changes (`super::replace_bound_keys`).
+const MOST_DRAWN: usize = 96;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
 /// A UI runtime string is a pointer to a block, with flags in these bits
@@ -93,17 +94,40 @@ enum Mode {
     /// Always this style.
     Fixed(Style),
     /// Key caps while the keyboard and mouse were used last
-    /// (`larp_core::pad::keyboard_last`), the pad's pictures otherwise: its
-    /// style, or the title's own (Xbox) for `None`. A movie that loads the
-    /// icon movie after the switch gets the other set.
+    /// (`larp_core::pad::keyboard_last`), the pad's pictures otherwise: the
+    /// pad used last's (PlayStation symbols for a PlayStation pad, the title's
+    /// own Xbox pictures for any other), before any pad was used `pad` (`None`:
+    /// Xbox). A movie that loads the icon movie after the switch gets the other set.
     Auto { pad: Option<Style> },
+}
+
+/// The pad's pictures in [`Mode::Auto`]: `last` the pad used last (`Some(true)` a PlayStation
+/// pad; `None` none yet), `start` the style before any pad was used. `None`: the title's own (Xbox).
+fn auto_pad_style(last: Option<bool>, start: Option<Style>) -> Option<Style> {
+    match last {
+        Some(true) => Some(Style::PlayStation),
+        Some(false) => None,
+        None => start,
+    }
 }
 
 static STYLE: OnceLock<Mode> = OnceLock::new();
 
-/// The set a style is drawn for: the key caps' situation ([`super::key_set`]), 0 for symbols.
-fn set_for(style: Style) -> usize {
-    if style == Style::KeyCaps { super::key_set() } else { 0 }
+/// The keys a drawing shows (`None`: the stand-in pad's, or symbols).
+type SetKeys = Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>>;
+
+/// The set a style is drawn for: the key caps' situation ([`super::key_set`]) and the keys it
+/// shows now, 0 and none for symbols. A drawing is kept by both, so after an F10 rebind the
+/// same movie at the same address is drawn again with the new keys (after
+/// DelusionalWizard/Delusion's `prompts/hook.rs`, DelusionFix v1.7.2, `5651802`,
+/// GPL-3.0-or-later, itself from gamingwithhomie/larp and Darner, TrustNo1, GPL-3.0).
+fn set_for(style: Style) -> (usize, SetKeys) {
+    if style == Style::KeyCaps {
+        let set = super::key_set();
+        (set, super::set_keys(set))
+    } else {
+        (0, None)
+    }
 }
 
 fn mode() -> Mode {
@@ -140,6 +164,7 @@ struct Drawn {
     original: Box<[u8]>,
     style: Style,
     set: usize,
+    keys: SetKeys,
     redrawn: &'static [u8],
 }
 
@@ -156,7 +181,7 @@ struct Stored {
 /// is never freed: the title may read it for as long as it runs.
 struct Kept {
     drawn: Vec<Drawn>,
-    refused: Vec<(Box<[u8]>, Style, usize)>,
+    refused: Vec<(Box<[u8]>, Style, usize, SetKeys)>,
     stored: Vec<Stored>,
 }
 
@@ -353,11 +378,11 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
 /// The redrawn copy of `original`, drawn once for each distinct original.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>, style: Style, set: usize) -> Option<&'static [u8]> {
+fn redrawn(original: Box<[u8]>, style: Style, (set, keys): (usize, SetKeys)) -> Option<&'static [u8]> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
-            .find(|drawn| drawn.original == original && drawn.style == style && drawn.set == set)
+            .find(|drawn| drawn.original == original && drawn.style == style && drawn.set == set && drawn.keys == keys)
             .map(|drawn| drawn.redrawn)
     };
     {
@@ -365,7 +390,7 @@ fn redrawn(original: Box<[u8]>, style: Style, set: usize) -> Option<&'static [u8
         if let Some(redrawn) = drawn_before(&kept) {
             return Some(redrawn);
         }
-        if kept.refused.iter().any(|(o, s, n)| *o == original && *s == style && *n == set) {
+        if kept.refused.iter().any(|(o, s, n, k)| *o == original && *s == style && *n == set && *k == keys) {
             return None;
         }
         if kept.drawn.len() >= MOST_DRAWN {
@@ -384,7 +409,7 @@ fn redrawn(original: Box<[u8]>, style: Style, set: usize) -> Option<&'static [u8
                 return Some(redrawn);
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, style, set, redrawn });
+            kept.drawn.push(Drawn { original, style, set, keys, redrawn });
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
@@ -404,8 +429,8 @@ fn redrawn(original: Box<[u8]>, style: Style, set: usize) -> Option<&'static [u8
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
     let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN * 2 && !kept.refused.iter().any(|(o, s, n)| *o == original && *s == style && *n == set) {
-        kept.refused.push((original, style, set));
+    if kept.refused.len() < MOST_DRAWN * 2 && !kept.refused.iter().any(|(o, s, n, k)| *o == original && *s == style && *n == set && *k == keys) {
+        kept.refused.push((original, style, set, keys));
     }
     drop(kept);
     warn_once(warning);
@@ -450,7 +475,7 @@ fn served(memory: &InMemory) -> Option<&'static [u8]> {
     let style = match mode() {
         Mode::Fixed(style) => style,
         Mode::Auto { .. } if larp_core::pad::keyboard_last() => Style::KeyCaps,
-        Mode::Auto { pad } => pad?,
+        Mode::Auto { pad } => auto_pad_style(larp_core::pad::pad_last_playstation(), pad)?,
     };
     let original = kept()
         .stored
@@ -537,8 +562,9 @@ mod tests {
     use super::super::fixtures::{icon_movie, known_icons};
     use super::{
         InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, TITLE, Title,
-        UiString, UiText, address_text, movie_address,
+        UiString, UiText, address_text, auto_pad_style, movie_address,
     };
+    use crate::prompts::Style;
 
     /// A UI runtime string block: twelve bytes of header, then the text and
     /// its NUL, in words so that it is aligned like the title's.
@@ -553,6 +579,14 @@ mod tests {
 
     fn string(block: &[u64]) -> UiString {
         UiString(block.as_ptr().addr())
+    }
+
+    #[test]
+    fn auto_shows_the_pictures_of_the_pad_used_last() {
+        assert_eq!(auto_pad_style(Some(true), None), Some(Style::PlayStation), "a DualSense used last");
+        assert_eq!(auto_pad_style(Some(false), Some(Style::PlayStation)), None, "an Xbox pad used last: Xbox's");
+        assert_eq!(auto_pad_style(None, Some(Style::PlayStation)), Some(Style::PlayStation), "no pad used yet");
+        assert_eq!(auto_pad_style(None, None), None);
     }
 
     #[test]

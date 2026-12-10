@@ -68,6 +68,12 @@ fn main() {
     // when it is on for a run. In a folder of their own: a build of a branch without the `.hdr`
     // names refuses any file it cannot name, and the shaders folder is shared.
     replacements(&shaders, "replace-hdr", &repo.join("target").join("shader-replace"), "6_6", dxc);
+    // The shadow atlas layout's variants (`<hash>.compute.atlas.hlsl`, `larp_gpu::shader_replace`,
+    // `LARP_SHADOW_ATLAS_LAYOUT=1`), in a folder of their own for the same reason.
+    replacements(&shaders, "replace-atlas", &repo.join("target").join("shader-replace"), "6_6", dxc);
+    // Vignette Off's variants (`<hash>.pixel.novig.hlsl`, `LARP_NO_VIGNETTE=1`): the composite replacement
+    // without its vignette block, in a folder of their own for the same reason.
+    replacements(&shaders, "replace-novig", &repo.join("target").join("shader-replace"), "6_6", dxc);
     println!("cargo:rerun-if-env-changed=LARP_SHADERS_610_DIR");
     println!("cargo:rerun-if-env-changed=DXC_610");
     if let Some(variants) = std::env::var_os("LARP_SHADERS_610_DIR").filter(|d| !d.is_empty()) {
@@ -116,8 +122,9 @@ const STAGES: [(&str, &str); 4] = [("compute", "cs"), ("pixel", "ps"), ("vertex"
 /// `<16 hex>.<stage>` (without its extension); `None` for any other name.
 fn profile(name: &str, model: &str) -> Option<String> {
     let (hash, stage) = name.split_once('.')?;
-    // `<hash>.<stage>.hdr`: the HDR tone mapping's replacement (`larp_gpu::tonemap`).
-    let stage = stage.strip_suffix(".hdr").unwrap_or(stage);
+    // `<hash>.<stage>.hdr`: the HDR tone mapping's replacement (`larp_gpu::tonemap`); `.atlas`: the
+    // shadow atlas layout's (`larp_gpu::shader_replace`); `.novig`: Vignette Off's (the same).
+    let stage = stage.strip_suffix(".hdr").or_else(|| stage.strip_suffix(".atlas")).or_else(|| stage.strip_suffix(".novig")).unwrap_or(stage);
     if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }
@@ -203,10 +210,12 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<
             std::fs::write(&source, pinned).map_err(|e| format!("{}: {e}", source.display()))?;
         }
     }
-    // (`-I` the source's folder: the pinned copy's `#include "..."` still find what is beside it)
+    // (`-I` the source's folder: the pinned copy's `#include "..."` still find what is beside it; and
+    // `replace` beside it, whose includes a variants folder such as `replace-atlas` shares)
     let folder = from.parent().unwrap_or(Path::new("."));
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]).arg("-I").arg(folder);
+    command.arg("-I").arg(folder.with_file_name("replace"));
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.

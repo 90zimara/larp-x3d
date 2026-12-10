@@ -12,6 +12,8 @@
 //!   AMD too, for comparing ([`effective_max_wave`]).
 //! - AMD only: the translator's switches for AMD's shader compiler
 //!   (`larp_shader::emit::set_host_vendor`).
+//! - AMD and Intel: the guard around the driver's pipeline compiler is on by
+//!   default (`LARP_COMPILER_GUARD`, `crate::pipeline::say_compiler_guard`, #296).
 //!
 //! Under Wine the card's maker is what vkd3d-proton says, which may hide an
 //! NVIDIA card as AMD's: there [`nvidia_only`] lets everything be tried, as
@@ -35,6 +37,13 @@ static VENDOR: AtomicU32 = AtomicU32::new(0);
 static DEVICE: AtomicU32 = AtomicU32::new(0);
 /// The line [`at_device`] wrote.
 static LINE: OnceLock<String> = OnceLock::new();
+/// The host card's own memory, MiB; 0 until the device is made.
+static OWN_MB: AtomicU32 = AtomicU32::new(0);
+
+/// The host card's own (dedicated) memory, MiB; 0 until the device is made.
+pub fn own_mb() -> u32 {
+    OWN_MB.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The maker's name for vendor id `id`.
 pub fn name(id: u32) -> &'static str {
@@ -79,6 +88,18 @@ pub(crate) fn rtx(device: u32) -> bool {
 /// (RTX 30, Ampere, ends below 0x2600), the cards DLSS frame generation runs on.
 pub(crate) fn ada_or_blackwell(vendor: u32, device: u32) -> bool {
     vendor == NVIDIA && (0x2680..=0x2fff).contains(&device)
+}
+
+/// An NVIDIA RTX 20 (Turing) or RTX 30 (Ampere) card: tensor cores ([`rtx`]) without the FP8 paths of
+/// RTX 40/50 ([`ada_or_blackwell`]), where DLSS's transformer models cost 3 to 5 times the CNN model
+/// (`crate::dlss`'s default preset). Later families (ids past RTX 50's) are not.
+pub(crate) fn turing_or_ampere(vendor: u32, device: u32) -> bool {
+    vendor == NVIDIA && rtx(device) && device < 0x2680
+}
+
+/// The host card's PCI device id (0: not known).
+pub(crate) fn device() -> u32 {
+    DEVICE.load(Relaxed)
 }
 
 /// The host card runs DLSS Super Resolution and Ray Reconstruction (for the settings menu): NGX
@@ -143,9 +164,27 @@ fn plan(vendor: u32, native_wave64: bool) -> String {
     }];
     said.push(if native_wave64 { "console wave64 compute at wave64" } else { "console wave64 compute in 32-lane forms" });
     if vendor == AMD {
-        said.push("AMD shader switches on unless 0 (LARP_LOOP_EXIT, LARP_JOIN_EDGES, LARP_MAD64_CARRY_DWORDS, LARP_I64_COMPARE_DWORDS, LARP_BVH_FENCES)");
+        said.push("AMD shader switches on unless 0 (LARP_LOOP_EXIT, LARP_JOIN_EDGES, LARP_MAD64_CARRY_DWORDS, LARP_I64_COMPARE_DWORDS, LARP_BVH_FENCES, LARP_NO_LIVE_QUADS)");
     }
     said.join("; ")
+}
+
+/// Says once, when the host vendor is known, which form the translator gives pixel programs
+/// whose killed lanes would go on with their quad, and why: `LARP_NO_LIVE_QUADS`, or its
+/// default (on for AMD cards under Windows, #286; off on NVIDIA and Intel). Warns about list
+/// entries it could not read.
+fn say_no_live_quads() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!("shader translation: {}", larp_shader::emit::no_live_quads_said());
+        let unread = larp_shader::emit::no_live_quads_unread();
+        if !unread.is_empty() {
+            tracing::warn!(
+                ?unread,
+                "LARP_NO_LIVE_QUADS: entries that are no 16-digit shader hash (nor all); the value is read as unset unless all is in it"
+            );
+        }
+    });
 }
 
 /// The host device is made: finds its card's maker and features, tells the
@@ -165,6 +204,9 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     VENDOR.store(desc.VendorId, Relaxed);
     DEVICE.store(desc.DeviceId, Relaxed);
     larp_shader::emit::set_host_vendor(desc.VendorId);
+    say_no_live_quads();
+    // On by default on AMD and Intel (#296): decided and said here, before any pipeline is made.
+    crate::pipeline::say_compiler_guard();
 
     // The features, from the one query of `crate::hostcaps` (less what LARP_PRETEND_GPU hides).
     let caps = crate::hostcaps::of(device);
@@ -193,7 +235,10 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         caps.rt_tier % 10,
         if caps.int64 { "yes" } else { "no" },
         if caps.upload_heaps { "yes" } else { "no" },
-        desc.DedicatedVideoMemory >> 20,
+        {
+            OWN_MB.store(u32::try_from(desc.DedicatedVideoMemory >> 20).unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
+            desc.DedicatedVideoMemory >> 20
+        },
         plan(desc.VendorId, wave >= 64),
     );
     let missing = caps.missing();
@@ -250,8 +295,11 @@ mod tests {
         ] {
             assert_eq!(rtx(id), sr, "{card} DLSS");
             assert_eq!(ada_or_blackwell(NVIDIA, id), fg, "{card} DLSS frame generation");
+            assert_eq!(turing_or_ampere(NVIDIA, id), sr && !fg, "{card} DLSS CNN preset");
         }
         assert!(!ada_or_blackwell(AMD, 0x2c02));
+        assert!(!turing_or_ampere(AMD, 0x2503));
+        assert!(!turing_or_ampere(NVIDIA, 0x3000));
     }
 
     #[test]
@@ -281,5 +329,7 @@ mod tests {
         assert!(amd.contains("FSR") && amd.contains("at wave64") && amd.contains("LARP_LOOP_EXIT"));
         let intel = plan(INTEL, false);
         assert!(intel.contains("NVIDIA only") && !intel.contains("LARP_LOOP_EXIT"));
+        assert!(amd.contains("LARP_NO_LIVE_QUADS"));
+        assert!(!plan(NVIDIA, false).contains("LARP_NO_LIVE_QUADS") && !intel.contains("LARP_NO_LIVE_QUADS"));
     }
 }

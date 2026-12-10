@@ -16,17 +16,23 @@
 //! title's caller). The copy itself has no unwind data: a walk of a thread
 //! caught in those few instructions reads it as a leaf.
 //!
-//! shortcut: there is no instruction decoder here. The caller names the
-//! displaced bytes (whole instructions, five bytes or more, from the
-//! disassembly of the one build the hook is for), and they are compared
-//! with the image before anything is written, so another build is refused
-//! and not broken. A moved instruction needs one thing changed, a
+//! shortcut: the caller names the displaced bytes (whole instructions, five
+//! bytes or more, from the disassembly of the one build the hook is for),
+//! and they are compared with the image before anything is written, so
+//! another build is refused and not broken. They are decoded only to see
+//! that they end where an instruction ends ([`whole_instructions`]): bytes
+//! that end on a prefix (`41` of `41 54`, `push r12`) run in the copy as a
+//! prefix of its jump back, and the function goes on from the opcode
+//! (`54`, `push rsp`): no fault, but a register the title's caller keeps
+//! is not kept (larp-dilih 1.3 RC, `sr_init_reset`). A moved instruction needs one thing changed, a
 //! RIP-relative displacement, and the caller says where those lie.
 //! Relative branches and calls cannot be displaced, nor can instructions
 //! another branch of the function jumps to.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use iced_x86::{Decoder, DecoderOptions, Instruction};
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
@@ -56,6 +62,8 @@ pub enum DetourError {
     Length(usize),
     #[error("a displacement at {0} is not inside the displaced bytes")]
     Displacement(usize),
+    #[error("the {0} bytes a detour displaces end inside an instruction")]
+    Split(usize),
     #[error("the code at {0:#x} is not the code the hook was written for")]
     OtherCode(usize),
     #[error("no free page near {0:#x}")]
@@ -92,6 +100,9 @@ pub unsafe fn detour(
     }
     if let Some(&at) = rip_relative.iter().find(|&&at| at + 4 > len) {
         return Err(DetourError::Displacement(at));
+    }
+    if !whole_instructions(displaced) {
+        return Err(DetourError::Split(len));
     }
     // SAFETY: mapped code, by contract.
     if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != displaced {
@@ -161,6 +172,20 @@ pub unsafe fn detour(
         "detour: placed"
     );
     Ok(())
+}
+
+/// Whether `bytes` are whole x86-64 instructions, the last ending where
+/// they end: what a detour may displace (module comment).
+pub fn whole_instructions(bytes: &[u8]) -> bool {
+    let mut decoder = Decoder::new(64, bytes, DecoderOptions::NONE);
+    let mut instruction = Instruction::default();
+    while decoder.can_decode() {
+        decoder.decode_out(&mut instruction);
+        if instruction.is_invalid() {
+            return false;
+        }
+    }
+    true
 }
 
 /// The 32-bit displacement that takes a five-byte jump or call at `target`
@@ -365,4 +390,32 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `sr_init_reset`'s prologue (larp-dilih 1.3 RC): eight bytes end on the REX prefix of
+    /// `push r12`, which then ran as `push rsp`, and the title's caller got a stack address in
+    /// r12 back and called through it (a call of address 0 at the frame reset).
+    #[test]
+    fn displaced_bytes_must_end_where_an_instruction_ends() {
+        let prologue = [0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+        assert!(!whole_instructions(&prologue[..8]), "ends on the prefix of push r12");
+        assert!(whole_instructions(&prologue[..7]), "push rbp, r15, r14, r13");
+        assert!(whole_instructions(&prologue), "and push r12");
+        assert!(!whole_instructions(&[0x48, 0x83, 0xEC]), "sub rsp, imm8 without its immediate");
+        assert!(whole_instructions(&[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01]));
+    }
+
+    #[test]
+    fn a_split_detour_is_refused_before_the_code_is_read() {
+        static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+        let displaced = [0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41];
+        // SAFETY: refused on its bytes alone: neither the target nor the hook is touched.
+        let result = unsafe { detour(0, &displaced, &[], 0, &ORIGINAL) };
+        assert!(matches!(result, Err(DetourError::Split(8))), "{result:?}");
+        assert_eq!(ORIGINAL.load(Ordering::Relaxed), 0);
+    }
 }

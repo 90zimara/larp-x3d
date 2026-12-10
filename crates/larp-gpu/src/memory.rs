@@ -449,6 +449,14 @@ fn c_used(c: &Numbered, now: u64) {
     c.used.set(c.used.get().max(now));
 }
 
+/// A title descriptor heap's `HostHeap` is destroyed (`crate::descriptor::Heap`'s drop): its
+/// run record goes, so a later heap at the same address does not take it up (RedactedMule/Bad3r,
+/// larpcity/larp #1836, by way of PR #272). Rare: the lock is fine.
+pub(crate) fn forget_heap(host: &HostHeap) {
+    let gone = memory().as_mut().and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    drop(gone);
+}
+
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -592,11 +600,11 @@ pub(crate) fn ready(
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
-    if !m.heaps.contains_key(&key) {
+    if let std::collections::hash_map::Entry::Vacant(slot) = m.heaps.entry(key) {
         // Held for the heap's life: not given back with a list's slots.
         let base = heap.dynamic(COPIES + 1)?;
         heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        slot.insert(HeapRun { base, shown: Vec::new(), handed: 0 });
     }
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;

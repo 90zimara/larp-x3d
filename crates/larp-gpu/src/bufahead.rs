@@ -1,5 +1,5 @@
-//! `LARP_BUFFER_AHEAD=report|1` (off by default; unset, each hook is one
-//! cached load and today's code runs; nothing enters the shader-cache key).
+//! `LARP_BUFFER_AHEAD=report|1` (on by default since 1.2.3, `=0` turns it
+//! off; nothing enters the shader-cache key).
 //!
 //! A buffer's host copy is made at its first fetch (`crate::shadow::find` /
 //! `found`): flight Z13 measured that fetch up to 199 ms inside a draw's

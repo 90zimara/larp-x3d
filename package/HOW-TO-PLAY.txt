@@ -18,7 +18,7 @@ First start
    - The first time it asks for the game's exe: pick game_scarlett_master.exe in the game's folder.
    - If Windows SmartScreen or your antivirus warns: the launcher is new and unsigned, so a few
      scanners guess. The source is public (GPL); SOURCE-OFFER.txt says how to get it.
-3. Pick your settings (the defaults are fine: 1440p, DLSS or FSR, vignette off) and press Play.
+3. Pick your settings (the defaults are fine: 1440p, DLSS or FSR) and press Play.
    On an NVIDIA card the first Play asks once for administrator rights: larp puts a larger shader
    heap into its NVIDIA driver profile (fewer GPU crashes). Say yes; it is not asked again.
 4. Before the first Play the launcher prepares the game's shaders ("Precompile shaders").
@@ -29,16 +29,22 @@ First start
 
 Controls
 - A controller is recommended. Xbox controllers and PlayStation DualShock 4 / DualSense work.
-- Keyboard and mouse work too: click into the game window to capture the mouse. Your own bindings
-  go in controls.ini next to larp-launcher.exe (see README.md in the source for the format).
-  Touching a controller hands control back to it.
+- Keyboard and mouse work too: click into the game window to capture the mouse. WASD moves, left click
+  shoots, right click aims, Shift runs, Space jumps, F interacts, R reloads, Tab weapon wheel, Esc pause,
+  the arrow keys the D-pad. Your own keys go in controls.ini next to larp-launcher.exe (the launcher's
+  Controls page shows them all). Use the game's default control scheme (Settings > Controls >
+  Control scheme, as the game starts). Playing on Classic? Put control_scheme = classic under [mouse]
+  in controls.ini.
+- Prefer the same keys everywhere, like a controller (I K J L turn the camera)? Folders > Mouse and keys >
+  Change... > Simple controller layout.
 - In the game: F9 = performance panel (frame rate, frame time, memory), F10 = settings menu.
 
 Good to know
-- Ray-traced sun shadows are Medium at least (the game's own value is Low).
+- Ray-tracing and shadow settings default to the console's own (Series S or Series X; soft shadows and
+  ray-tracing detail Low). Picking a value the consoles don't use asks first and names its known issue.
 - Blocky square patches on lit floors, walls or people: see ISSUES.md (known bug, workarounds there).
-- Picture options in the launcher (all off by default): sharpening, luma sharpen, vibrance,
-  vignette; the DLSS sharpener (NIS or CAS) is on the Upscaling page.
+- Picture options in the launcher: sharpening, luma sharpen, vibrance (off by default),
+  vignette (on, as the game ships); the DLSS sharpener (NIS or CAS) is on the Upscaling page.
 - Your saves and settings are in data\ beside the launcher; shader caches are in cache\.
 
 Updating to a newer version

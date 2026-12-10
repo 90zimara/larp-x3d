@@ -37,26 +37,88 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+/// `LARP_FG_HUDLESS`, as [`mode`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Unset, `1`, `on`: the capture runs under every generator (as before).
+    On,
+    /// `0`, `off`: no capture; frame generation as before this capture existed.
+    Off,
+    /// `auto`: the capture runs, except while FSR frame generation generates
+    /// the frames.
+    Auto,
+}
+
+/// `LARP_FG_HUDLESS`'s text as a [`Mode`]: anything not named is the
+/// default, on.
+fn mode_of(text: Option<&str>) -> Mode {
+    match text.map(str::trim) {
+        Some("0" | "off" | "false" | "no") => Mode::Off,
+        Some("auto") => Mode::Auto,
+        _ => Mode::On,
+    }
+}
+
+/// `LARP_FG_HUDLESS`, read once (at the first draw that asks [`wanted`]).
+fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = mode_of(std::env::var("LARP_FG_HUDLESS").ok().as_deref());
+        match mode {
+            Mode::On => {}
+            Mode::Off => tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off"),
+            Mode::Auto => tracing::info!(
+                "hudless: LARP_FG_HUDLESS=auto: the interface capture runs, except while FSR frame generation generates the frames"
+            ),
+        }
+        mode
+    })
+}
+
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
 /// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
 /// detection ever misbehaves on a machine: frame generation then works
 /// exactly as it did before this capture existed).
+///
+/// `LARP_FG_HUDLESS=auto` (off by default; larp-frontier's 2026.12.09 RC7
+/// default, "Auto" there): the capture runs under every generator but FSR's,
+/// and stays off while FSR generates the frames. There one crash at a
+/// cut-scene was reported with the HUD-less colour handed to FSR (an RX 9000
+/// card); not seen here, so by default the capture stays on under FSR too and
+/// `auto` is the switch to compare with. It follows the generator running now
+/// ([`crate::dlssfg::running`]), so a generator changed in F10 is followed at
+/// the next draw: the copies simply stop or start, and a present with no copy
+/// is tagged with none, as before the capture existed.
 #[inline]
 pub(crate) fn wanted() -> bool {
-    static OFF: AtomicBool = AtomicBool::new(false);
-    static CHECKED: AtomicBool = AtomicBool::new(false);
-    if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-        OFF.store(off, Ordering::Relaxed);
-        CHECKED.store(true, Ordering::Relaxed);
-        if off {
-            tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
+    let on = match mode() {
+        Mode::On => true,
+        Mode::Off => false,
+        Mode::Auto => {
+            let fsr = crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            // Read before the swap: this runs at every draw, and a write each time would bounce the line.
+            if fsr && !SAID.load(Ordering::Relaxed) && !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!("hudless: FSR frame generation runs: no interface capture under it (LARP_FG_HUDLESS=auto)");
+            }
+            !fsr
         }
-    }
+    };
     // Streamline tags its own HUD-less colour (`crate::dlssfg` `streamline_frame`).
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0 && !crate::streamline::active()
+    on && crate::dlssfg::generated_each() != 0 && !crate::streamline::active()
+}
+
+#[cfg(test)]
+#[test]
+fn the_hudless_switch_is_read() {
+    assert_eq!(mode_of(None), Mode::On);
+    assert_eq!(mode_of(Some("1")), Mode::On);
+    assert_eq!(mode_of(Some("on")), Mode::On);
+    assert_eq!(mode_of(Some("nonsense")), Mode::On);
+    assert_eq!(mode_of(Some("0")), Mode::Off);
+    assert_eq!(mode_of(Some(" off ")), Mode::Off);
+    assert_eq!(mode_of(Some("auto")), Mode::Auto);
 }
 
 /// The host textures of the last presents (their addresses): the textures

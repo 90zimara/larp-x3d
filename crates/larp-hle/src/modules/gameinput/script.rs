@@ -10,6 +10,9 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!         | warm+<seconds>s since the title got its input back after the
+//!           pipelines' hold ("pipelines: every queued one is made",
+//!           `larp_gpu::cpus::WARM_OVER`; Nipeno, PR #289)
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -53,6 +56,8 @@ const PRESS: Duration = Duration::from_millis(150);
 enum When {
     Seconds(Duration),
     Frame(u64),
+    /// After the pipelines' hold ended.
+    AfterWarm(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +97,12 @@ impl fmt::Display for What {
 }
 
 fn when(word: &str) -> Result<When, String> {
+    if let Some(after) = word.strip_prefix("warm+") {
+        return match when(after)? {
+            When::Seconds(d) => Ok(When::AfterWarm(d)),
+            _ => Err(format!("bad time after the hold `{word}` (`warm+<seconds>s`)")),
+        };
+    }
     if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
@@ -106,7 +117,7 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("`{word}` is no time (`<seconds>s`, `f<frame>` or `warm+<seconds>s`)"))
     }
 }
 
@@ -178,6 +189,8 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// When this script first saw the pipelines' hold over.
+    warm_at: Option<Instant>,
 }
 
 impl Scripted {
@@ -198,9 +211,15 @@ impl Scripted {
         }
         let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
+        if self.warm_at.is_none() && larp_gpu::cpus::WARM_OVER.load(std::sync::atomic::Ordering::Relaxed) {
+            self.warm_at = Some(now);
+            tracing::debug!("input script: the pipelines' hold is over at {:.1} s", elapsed.as_secs_f64());
+        }
+        let warm = self.warm_at;
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
+            When::AfterWarm(after) => warm.is_some_and(|w| now.saturating_duration_since(w) >= after),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
@@ -331,11 +350,30 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 releases: Vec::new(),
                 sticks: [None; 2],
                 triggers: [None; 2],
+                warm_at: None,
             })
         }
         Err((line, e)) => {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{When, parse, when};
+    use std::time::Duration;
+
+    #[test]
+    fn times_after_the_hold_parse() {
+        assert_eq!(when("warm+5s"), Ok(When::AfterWarm(Duration::from_secs(5))));
+        assert_eq!(when("warm+0.5s"), Ok(When::AfterWarm(Duration::from_millis(500))));
+        assert!(when("warm+f10").is_err());
+        assert!(when("warm+").is_err());
+        assert_eq!(when("12s"), Ok(When::Seconds(Duration::from_secs(12))));
+        assert_eq!(when("f30"), Ok(When::Frame(30)));
+        let steps = parse("warm+5s press A  # into the game\n").unwrap();
+        assert_eq!(steps.len(), 1);
     }
 }

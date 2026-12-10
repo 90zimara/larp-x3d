@@ -165,3 +165,128 @@ pub fn look_block() -> u64 {
 pub fn look_zoom() -> f32 {
     crate::mouselook::look_zoom()
 }
+
+/// The host pads' sticks as the title gets them (left x, y, right x, y; + right, + up), from
+/// `gameinput`'s poll. Native input's sources took the sticks' place in the game's mappings
+/// (`native_input::patch_seconds`: movement, camera, menus, aircraft axes), so the pad's
+/// sticks reach the game only through what `native_input` feeds those sources (issue 240:
+/// before 1.3 nothing, and a controller's sticks did nothing with native input on).
+static PAD_STICKS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// The largest pad stick value offered to the game's sources since the last diagnostic line.
+static PAD_FED_PEAK: AtomicU32 = AtomicU32::new(0);
+/// A resting stick's drift stays below this (XInput's left dead zone, 7849 / 32767): the
+/// game's own dead zone applied to the pad's source, not to these.
+const PAD_DEAD_ZONE: f32 = 0.24;
+
+pub(crate) fn set_pad_sticks(sticks: [f32; 4]) {
+    for (slot, v) in PAD_STICKS.iter().zip(sticks) {
+        slot.store(v.to_bits(), Relaxed);
+    }
+}
+
+/// The host pads' left or right stick for native input's sources, in this game's signs
+/// (+ right, + down), past a radial dead zone; at rest with `LARP_NATIVE_PAD_STICKS=0`.
+pub fn pad_stick(right: bool) -> [f32; 2] {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LARP_NATIVE_PAD_STICKS").is_none_or(|v| v != "0"));
+    if !*ON {
+        return [0.0; 2];
+    }
+    let at = if right { 2 } else { 0 };
+    let [x, y] = [at, at + 1].map(|i| f32::from_bits(PAD_STICKS[i].load(Relaxed)));
+    let stick = dead_zone(x, -y);
+    let peak = stick[0].abs().max(stick[1].abs());
+    PAD_FED_PEAK.fetch_max(peak.to_bits(), Relaxed); // non-negative floats order as their bits
+    stick
+}
+
+/// The peak [`pad_stick`] gave since the last call.
+pub(crate) fn take_pad_fed_peak() -> f32 {
+    f32::from_bits(PAD_FED_PEAK.swap(0, Relaxed))
+}
+
+/// The host pads' triggers (left, right; 0 to 1) as the title gets them, from `gameinput`'s poll.
+/// Native input puts the mouse buttons into the game's trigger entries as their SECOND source
+/// (`native_input::patch_seconds`: threshold and stage mappings, such as on-foot INPUT_ATTACK on
+/// R2), and such an entry then stopped hearing the pad's own trigger (1.3 RC4 owner report: R2 did
+/// not shoot on a DualShock 4 while L2, whose aim mapping only gets an entry added, aimed). That
+/// second source now carries the pad's trigger too ([`pad_trigger`]).
+static PAD_TRIGGERS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// The largest pad trigger value offered to the game's sources since the last diagnostic line.
+static PAD_TRIGGER_FED_PEAK: AtomicU32 = AtomicU32::new(0);
+/// A resting trigger's noise stays below this.
+const TRIGGER_DEAD_ZONE: f32 = 0.05;
+
+pub(crate) fn set_pad_triggers(triggers: [f32; 2]) {
+    for (slot, v) in PAD_TRIGGERS.iter().zip(triggers) {
+        slot.store(v.to_bits(), Relaxed);
+    }
+}
+
+/// The host pads' left or right trigger for native input's sources (0 to 1, a resting trigger's
+/// noise 0); 0 with `LARP_NATIVE_PAD_TRIGGERS=0`.
+pub fn pad_trigger(right: bool) -> f32 {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LARP_NATIVE_PAD_TRIGGERS").is_none_or(|v| v != "0"));
+    if !*ON {
+        return 0.0;
+    }
+    let v = f32::from_bits(PAD_TRIGGERS[usize::from(right)].load(Relaxed));
+    let v = if v.is_nan() || v < TRIGGER_DEAD_ZONE { 0.0 } else { v.min(1.0) };
+    PAD_TRIGGER_FED_PEAK.fetch_max(v.to_bits(), Relaxed); // non-negative floats order as their bits
+    v
+}
+
+/// The peak [`pad_trigger`] gave since the last call.
+pub(crate) fn take_pad_trigger_fed_peak() -> f32 {
+    f32::from_bits(PAD_TRIGGER_FED_PEAK.swap(0, Relaxed))
+}
+
+/// The title's pad buttons (GameInput bits: the host pads' and the stand-in's), from `gameinput`'s poll. Native
+/// input puts an action's keys into the game's pad button entries as their SECOND source
+/// (`native_input::button_combo_source`), as it did the mouse buttons into the triggers' (1.3 RC4: such an entry
+/// no longer heard the pad's R2); that second source carries the pad's button too.
+static PAD_BUTTONS: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_pad_buttons(buttons: u32) {
+    PAD_BUTTONS.store(buttons, Relaxed);
+}
+
+/// Whether the title's pad holds `bit`; never with `LARP_NATIVE_PAD_BUTTONS=0`.
+pub fn pad_button(bit: u32) -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LARP_NATIVE_PAD_BUTTONS").is_none_or(|v| v != "0"));
+    *ON && PAD_BUTTONS.load(Relaxed) & bit != 0
+}
+
+/// A radial dead zone, the rest scaled back to 0..1 (direction kept).
+fn dead_zone(x: f32, y: f32) -> [f32; 2] {
+    let r = x.hypot(y);
+    if r.is_nan() || r <= PAD_DEAD_ZONE {
+        return [0.0; 2];
+    }
+    let k = ((r - PAD_DEAD_ZONE) / (1.0 - PAD_DEAD_ZONE)).min(1.0) / r;
+    [x * k, y * k]
+}
+
+#[cfg(test)]
+mod pad_stick_tests {
+    #[test]
+    fn drift_is_rest_and_a_full_push_stays_full() {
+        assert_eq!(super::dead_zone(0.2, -0.1), [0.0, 0.0]);
+        assert_eq!(super::dead_zone(1.0, 0.0), [1.0, 0.0]);
+        let [x, y] = super::dead_zone(0.0, -0.62);
+        assert!(x == 0.0 && (y + 0.5).abs() < 1e-6, "half way past the dead zone, sign kept: {y}");
+        super::set_pad_sticks([0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(super::pad_stick(false), [0.0, -1.0], "pushed up is - in the game's signs");
+        assert_eq!(super::pad_stick(true), [0.0, 0.0]);
+        assert_eq!(super::take_pad_fed_peak(), 1.0);
+    }
+
+    #[test]
+    fn a_pad_trigger_is_offered_past_its_noise() {
+        super::set_pad_triggers([0.02, 0.8]);
+        assert_eq!(super::pad_trigger(false), 0.0, "a resting trigger's noise is rest");
+        assert_eq!(super::pad_trigger(true), 0.8);
+        assert_eq!(super::take_pad_trigger_fed_peak(), 0.8);
+        super::set_pad_triggers([0.0, 0.0]);
+        assert_eq!(super::pad_trigger(true), 0.0);
+    }
+}

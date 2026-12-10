@@ -7,6 +7,10 @@
 
 use super::*;
 
+/// Draws and dispatches dropped, and indirect executions dropped, since the last 5 s line: the
+/// per-frame figures cover the last second only, and a rare drop rounds to 0 there.
+static DROPS_5S: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 impl Meter {
     pub(super) fn new() -> Self {
         let now = std::time::Instant::now();
@@ -62,6 +66,9 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            crate::hitch::presented(now, now - before);
+            crate::heartbeat::presented(now, now - before);
+            crate::nancount::presented();
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -97,9 +104,13 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
-        let dropped = crate::draw::take_dropped() as f64 / frames;
+        let dropped_n = crate::draw::take_dropped();
+        let dropped = dropped_n as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
-        let indirect = crate::list::take_indirect() as f64 / frames;
+        let indirect_n = crate::list::take_indirect();
+        let indirect = indirect_n as f64 / frames;
+        DROPS_5S[0].fetch_add(dropped_n, std::sync::atomic::Ordering::Relaxed);
+        DROPS_5S[1].fetch_add(indirect_n, std::sync::atomic::Ordering::Relaxed);
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let [spent, full] = [0, 1].map(|i| BUDGET_SPENT[i].swap(0, Ordering::Relaxed));
@@ -197,6 +208,7 @@ impl Meter {
                 c[COPY_SIGNAL_COUNT],
             );
             scatter::line(frames);
+            mipstat::line(frames);
         }
         late_line(frames);
         crate::submitzones::times_line(frames);
@@ -222,10 +234,14 @@ impl Meter {
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
+        crate::texlinks::second();
+        crate::texplaces::second();
         crate::drivercache::second();
+        crate::barriers::loom_second(frames);
         crate::memwatch::start();
         super::objects_line();
         crate::heapfeed::line(frames);
+        crate::shadow::object_direct_line(frames);
         copy_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
@@ -262,6 +278,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::viewpass::line(frames);
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]
@@ -287,6 +304,11 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // Over the frames of the 5 s, as the presents' times count them.
+            // Frames of the 5 s (the presents' times; cleared each 5 s): the counts swapped only in this block are
+            // over these, not over the last second's `frames`.
+            let frames5 = self.intervals.len().max(1) as f64;
+            opensend::line(frames5);
             self.intervals_line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
@@ -300,9 +322,9 @@ impl Meter {
             );
             {
                 use crate::shadow::SMALL;
-                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames5);
                 let merge: [f64; 4] =
-                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames5);
                 tracing::debug!(
                     "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
                      PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
@@ -336,12 +358,15 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
-            crate::made::log(frames);
-            crate::allocators::log(frames);
-            crate::rt::log_switches(frames);
+            crate::made::log(frames5);
+            crate::allocators::log(frames5);
+            crate::rt::log_switches(frames5);
+            crate::queue::submit_line::log(frames5);
+            crate::submitahead::line(frames5);
+            crate::viewpass::catch_up_line(frames5);
             {
-                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames5);
+                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames5);
                 // The sweep is a diagnostics build's (`crate::draw`'s pass).
                 #[cfg(feature = "diagnostics")]
                 let sweep = {
@@ -392,13 +417,17 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions (in all over \
+                 the last 5 s: {dropped_5s} draws and dispatches, {indirect_5s} indirect executions)",
                 making = crate::pipeline::making(),
+                dropped_5s = DROPS_5S[0].swap(0, std::sync::atomic::Ordering::Relaxed),
+                indirect_5s = DROPS_5S[1].swap(0, std::sync::atomic::Ordering::Relaxed),
             );
             crate::cardzones::report();
             crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
             crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
-            crate::posfetch::report(frames);
+            crate::posfetch::report(frames5);
+            crate::rtbuilds::report(frames5);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

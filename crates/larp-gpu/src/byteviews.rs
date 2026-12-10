@@ -177,6 +177,56 @@ pub(crate) fn srv(
     }
 }
 
+/// `LARP_SRV_EXACT_OFFSET=1` (off; LarpCeption f23fa82, from NoxVI): a
+/// typed buffer view not on an element of its host copy, with no copy of the
+/// same bytes on the element's grid, is made by byte offset at its exact
+/// first byte (where the device has byte-offset views) instead of being left
+/// null. `element` bytes an element; the view's `first` and `count`
+/// elements from `base` bytes into `buffer` (of `width` bytes), cut to the
+/// buffer. Whether it was made.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn srv_at_bytes(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    view: D3D12_BUFFER_SRV,
+    element: u64,
+    base: u64,
+    width: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_SRV_EXACT_OFFSET").is_ok_and(|v| v.trim() == "1")) || element == 0 {
+        return false;
+    }
+    let Some(by_offset) = by_offset(device) else { return false };
+    let Some(offset) = view.FirstElement.checked_mul(element).and_then(|start| base.checked_add(start)) else {
+        return false;
+    };
+    let count = u64::from(view.NumElements).min(width.saturating_sub(offset) / element);
+    if count == 0 {
+        return false;
+    }
+    let by_bytes = Desc {
+        format,
+        dimension: BYTE_OFFSET,
+        // The console has no component mapping.
+        mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        offset,
+        size: count * element,
+        stride: view.StructureByteStride,
+        flags: view.Flags,
+    };
+    // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
+    let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
+    if made.is_ok() {
+        crate::shows::wrote(at, Some(buffer), "as a buffer view at its exact byte offset");
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(offset, element, "buffer view: made at its exact byte offset (LARP_SRV_EXACT_OFFSET=1)"));
+    }
+    made.is_ok()
+}
+
 /// Whether a view by element (`count` elements of `element` bytes from element `first`) ends
 /// past the last byte Microsoft's runtime was measured to take (module comment: a raw view
 /// ending at 0xFFFFFFC0 is taken, one ending at 0xFFFFFFF0 is not). `element` 0: not known.

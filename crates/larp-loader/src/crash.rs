@@ -108,6 +108,9 @@ pub fn report_crashes() {
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
+    // Read here, not in the handlers: reading the environment allocates.
+    GUARD.store(std::env::var_os("LARP_CRASH_GUARD").is_some_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
+    crate::console_insn::read_switches();
     unsafe {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
@@ -362,6 +365,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    if guarded() {
+        // SAFETY: as above.
+        return unsafe { guarded_first_chance(info) };
+    }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
@@ -399,8 +406,142 @@ fn stacks_at_kill() -> bool {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    if guarded() {
+        if REPORTING.get() {
+            eprintln!("larp: the process ends on a fault inside its own crash report (the report above is the fault's)");
+            return;
+        }
+        REPORTING.set(true);
+        // SAFETY: forwarded from the caller.
+        unsafe { report("unhandled exception", info, true) };
+        REPORTING.set(false);
+        return;
+    }
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+}
+
+/// `LARP_CRASH_GUARD=1` (off by default; read once when the handlers are
+/// installed). A fault while a thread reports one is said in one line and
+/// left to the system, not reported again: a first-chance fault inside
+/// ntdll's unwinder went to the vectored handler, whose report unwound the
+/// same broken frame and faulted again, one report deeper each round until
+/// the stack was gone and no report was left. First-chance reports then scan
+/// the stack for words pointing into a module instead of unwinding (the code
+/// that faulted may still handle it, and a fault in the walk would end the
+/// process); unhandled reports unwind as before. A first-chance report also
+/// names the thread's exception before it. From the earlier DILIH runtime
+/// (a14a5ff7d).
+static GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn guarded() -> bool {
+    GUARD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    /// This thread is inside [`report`]: a fault now is the report's own.
+    static REPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A fault inside this thread's report has been said ([`note_raw`]).
+    static NOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last exception this thread raised (any code), and the one before
+    /// the fault being reported.
+    static LAST: std::cell::Cell<Option<(i32, usize, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    static PREVIOUS: std::cell::Cell<Option<(i32, usize, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The vectored handler's report under `LARP_CRASH_GUARD=1`.
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched.
+unsafe fn guarded_first_chance(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: the system passes valid exception pointers.
+    let (code, at) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode, (*(*info).ExceptionRecord).ExceptionAddress as usize) };
+    let before = LAST.replace(Some((code, at, std::time::Instant::now())));
+    if !FATAL.contains(&code) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if REPORTING.get() {
+        // Said once, without allocating or stderr's lock (the fault may be in the heap, or in
+        // the report's own print): a fault after that is left to the system unsaid.
+        if !NOTED.replace(true) {
+            note_raw(code, at);
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    REPORTING.set(true);
+    NOTED.set(false);
+    PREVIOUS.set(before);
+    // SAFETY: as above.
+    unsafe { report("first-chance exception", info, false) };
+    // SAFETY: as above.
+    if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
+        crate::stacks::dump_stacks();
+    }
+    REPORTING.set(false);
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+/// `larp: <code> at <address> while this thread reported a fault: not reported again`,
+/// written to stderr's handle from a stack buffer: no allocation, no lock of ours.
+fn note_raw(code: i32, at: usize) {
+    use windows_sys::Win32::Storage::FileSystem::WriteFile;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+    let line = raw_line(code, at);
+    let len = line.iter().position(|&b| b == 0).unwrap_or(line.len());
+    let mut written = 0;
+    // SAFETY: a plain write of a stack buffer to this process's stderr handle.
+    unsafe {
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), line.as_ptr(), len as u32, &mut written, null_mut());
+    }
+}
+
+/// [`note_raw`]'s line, NUL padded. Pure, for testing.
+fn raw_line(code: i32, at: usize) -> [u8; 128] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 128];
+    let mut n = 0;
+    let mut put = |bytes: &[u8]| {
+        for &b in bytes {
+            out[n] = b;
+            n += 1;
+        }
+    };
+    put(b"larp: 0x");
+    for i in (0..8).rev() {
+        put(&[HEX[((code as u32 >> (i * 4)) & 15) as usize]]);
+    }
+    put(b" at 0x");
+    for i in (0..16).rev() {
+        put(&[HEX[(at >> (i * 4)) & 15]]);
+    }
+    put(b" while this thread reported a fault: not reported again\r\n");
+    out
+}
+
+/// Words on this thread's stack from `rsp` up (at most 1,024) that point
+/// into a loaded module: likely return addresses, read without the unwinder
+/// (which can fault on a broken frame). At most `MAX_FRAMES`.
+fn scan(rsp: usize) -> Vec<usize> {
+    let (mut low, mut high) = (0, 0);
+    // SAFETY: writes the current thread's stack bounds.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    if rsp < low || rsp >= high {
+        return Vec::new();
+    }
+    let end = high.min(rsp + 8 * 1024);
+    (rsp & !7..end)
+        .step_by(8)
+        // SAFETY: inside this thread's stack, which is committed from rsp up.
+        .map(|at| unsafe { (at as *const usize).read() })
+        .filter(|&v| plausible_code(v as u64) && module_of(v).is_some())
+        .take(MAX_FRAMES)
+        .collect()
+}
+
+/// An address that can be code in a user-mode image: canonical, not in the
+/// first 64 KiB.
+fn plausible_code(at: u64) -> bool {
+    (0x10000..0x8000_0000_0000).contains(&at)
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -521,29 +662,46 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
-    for (i, pc) in unwind(*context).into_iter().enumerate() {
-        line(format!("  #{i:<2} {}", locate(pc as usize)));
+    if guarded()
+        && let Some((code, at, when)) = PREVIOUS.take()
+    {
+        line(format!(
+            "  this thread's exception before it: {:#010x} at {}, {:.1} ms before",
+            code as u32,
+            locate(at),
+            when.elapsed().as_secs_f64() * 1e3
+        ));
+    }
+    if guarded() && !to_file {
+        line(format!("  #0  {} (then what the stack holds that points into a module, not unwound)", locate(context.Rip as usize)));
+        for pc in scan(context.Rsp as usize) {
+            line(format!("  ?   {}", locate(pc)));
+        }
+    } else {
+        for (i, pc) in unwind(*context).into_iter().enumerate() {
+            line(format!("  #{i:<2} {}", locate(pc as usize)));
+        }
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists
     // at +0x188 to +0x1C8): the words
     // there say how wide the write that spoiled it was.
-    if code as u32 == 0x8000_0003 {
-        if let Some(index) = crate::tls::title_tls_index() {
-            let array: usize;
-            // SAFETY: the thread's TLS array pointer, a plain load.
-            unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-            // SAFETY: the array has the title's slot; its block, if the
-            // thread has one, is larger than the words read.
-            let block = if array == 0 { 0 } else { unsafe { ((array + index as usize * 8) as *const usize).read() } };
-            if block != 0 {
-                // SAFETY: as above.
-                let words: Vec<String> =
-                    (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
-                line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
-                #[cfg(feature = "diagnostics")]
-                line(crate::tls_watch::at_assertion(block));
-            }
+    if code as u32 == 0x8000_0003
+        && let Some(index) = crate::tls::title_tls_index()
+    {
+        let array: usize;
+        // SAFETY: the thread's TLS array pointer, a plain load.
+        unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+        // SAFETY: the array has the title's slot; its block, if the
+        // thread has one, is larger than the words read.
+        let block = if array == 0 { 0 } else { unsafe { ((array + index as usize * 8) as *const usize).read() } };
+        if block != 0 {
+            // SAFETY: as above.
+            let words: Vec<String> =
+                (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
+            line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
+            #[cfg(feature = "diagnostics")]
+            line(crate::tls_watch::at_assertion(block));
         }
     }
     if to_file {
@@ -816,5 +974,47 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    /// Under `LARP_CRASH_GUARD=1` a fault while this thread reports one is
+    /// not reported again: the handler returns at once.
+    #[test]
+    fn a_fault_inside_a_report_is_not_reported_again() {
+        // SAFETY: zeroed records are valid; the handler only reads them.
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        // SAFETY: as above.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context.0 };
+        REPORTING.set(true);
+        // SAFETY: valid pointers to the records above.
+        assert_eq!(unsafe { guarded_first_chance(&mut info) }, EXCEPTION_CONTINUE_SEARCH);
+        assert!(REPORTING.get(), "still the outer report's");
+        REPORTING.set(false);
+    }
+
+    /// The scan finds a return address put on the stack, and only words that
+    /// point into a module.
+    #[test]
+    fn the_scan_finds_code_on_the_stack() {
+        let marks = [0usize, 0x1234, scan as *const () as usize, usize::MAX];
+        let at = std::hint::black_box(&marks).as_ptr() as usize;
+        let found = scan(at);
+        assert!(found.contains(&(scan as *const () as usize)), "{found:?}");
+        assert!(!found.contains(&0x1234) && !found.contains(&usize::MAX), "{found:?}");
+        assert!(plausible_code(0x7ff6_0000_1000) && !plausible_code(0) && !plausible_code(0xffff_8000_0000_0000));
+    }
+
+    #[test]
+    fn the_raw_line_names_code_and_address() {
+        let line = raw_line(EXCEPTION_ACCESS_VIOLATION, 0x7ff6_1234_5678);
+        let len = line.iter().position(|&b| b == 0).unwrap();
+        let text = std::str::from_utf8(&line[..len]).unwrap();
+        assert_eq!(text, "larp: 0xc0000005 at 0x00007ff612345678 while this thread reported a fault: not reported again\r\n");
     }
 }

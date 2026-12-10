@@ -31,11 +31,13 @@
 //!   `NVAPI_INVALID_USER_PRIVILEGE` (-137, `nvapi_lite_common.h`), and the
 //!   game is not started as administrator. So the steps are also the
 //!   command `larp nvprofile` ([`command`]), whose exit code says whether
-//!   it needs those rights; the Windows package's `configure.cmd` runs it
-//!   as the user and, where it says so, again as administrator (one prompt
-//!   of Windows'), before the game is ever started. At each start the game
-//!   takes the same steps ([`apply`]): with the setting there they read and
-//!   write nothing.
+//!   it needs those rights. The launcher runs it as the user before every
+//!   Play on an NVIDIA card and, where it says so, asks once and runs it
+//!   again as administrator (one prompt of Windows'; its Advanced page's
+//!   button "Set NVIDIA shader heap (admin)" does the same on demand); the
+//!   Windows package's `configure.cmd` does the same for the scripts that
+//!   start without the launcher. At each start the game takes the same
+//!   steps ([`apply`]): with the setting there they read and write nothing.
 //!
 //! `LARP_NVPROFILE` (from GIMZZY's larp fork v3.0.0, GPL-3.0-or-later) gates only the steps at each start ([`apply`]):
 //! `1` or unset, as above; `report`, the reads only and a line of what
@@ -483,9 +485,7 @@ pub(crate) fn apply() {
             %setting,
             heap_mib = wanted(nvidia_vram()) >> 20,
             why,
-            "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `larp nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
-             it by hand in this program's profile (NVIDIA Profile Inspector)"
+            "{NEEDS_ADMINISTRATOR}"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
@@ -496,6 +496,13 @@ pub(crate) fn apply() {
         ),
     }
 }
+
+/// The warning at start where the setting is not there and writing it
+/// needs administrator rights: the ways to write it once.
+const NEEDS_ADMINISTRATOR: &str = "NVIDIA driver profile: the shader heap setting is not set, and writing it needs \
+     administrator rights once: in the launcher, Advanced > Set NVIDIA shader heap (admin); without the launcher, \
+     run configure.cmd (one Windows prompt) or `larp nvprofile` as administrator; or set it by hand in this \
+     program's profile (NVIDIA Profile Inspector)";
 
 /// `LARP_NVPROFILE=report` at start: the reads of [`write`] only, and one
 /// line of what a write would do.
@@ -569,6 +576,15 @@ pub fn command() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn administrator_warning_names_the_ways() {
+        // The launcher's button (launcher/Launcher.cs), the package's script and the command itself.
+        for way in ["Advanced > Set NVIDIA shader heap (admin)", "configure.cmd", "`larp nvprofile` as administrator"] {
+            assert!(NEEDS_ADMINISTRATOR.contains(way), "{way}");
+        }
+        assert!(!NEEDS_ADMINISTRATOR.contains("  "), "a line join left a double space");
+    }
 
     #[test]
     fn size_by_card_memory() {

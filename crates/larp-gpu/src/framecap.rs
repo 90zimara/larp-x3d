@@ -7,10 +7,11 @@
 //! its range), or a number of pictures a second (30 to 360). The cap counts
 //! what the screen shows: with frame generation the game's own frames are
 //! held to the cap over the pictures shown for each. The presents are held
-//! to it here ([`pace`]): sleep to about 1.5 ms short of the time, then spin.
+//! to it here ([`pace`]): sleep to 0.25 ms short of the time, then yield
+//! (`LARP_SHORT_SPIN=0`: sleep to 1.5 ms short, then spin, as up to 1.2.4).
 //!
-//! `frame_pacing` (`LARP_FRAME_PACING`): `cap` (the default: the cap alone)
-//! or `smooth`: the game's frames are held to the time 90 of 100 of its last
+//! `frame_pacing` (`LARP_FRAME_PACING`): `smooth` (the default since 1.3) or `cap` (the cap
+//! alone, the default up to the 1.3 playtest). `smooth`: the game's frames are held to the time 90 of 100 of its last
 //! 120 frames took (and 3 % more), so they come at one even rate it can hold
 //! rather than alternately quick and slow, which frame generation spreads
 //! over its pictures as judder. It costs average frame rate where the game's
@@ -66,14 +67,15 @@ fn parse_cap(text: &str) -> Result<Option<Option<f64>>, ()> {
 /// The settings file's choices (`larp_hle::settings`), given at its load,
 /// before the first present; the variables win.
 static ASKED_CAP: Mutex<Option<String>> = Mutex::new(None);
-static ASKED_SMOOTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Smooth by default since the 1.3 playtest (owner: "frametime pacing should be on by default").
+static ASKED_SMOOTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// The settings file's `frame_cap`, as its text (`None`: off).
 pub fn ask_cap(text: Option<String>) {
     *ASKED_CAP.lock().unwrap_or_else(|e| e.into_inner()) = text;
 }
 
-/// The settings file's `frame_pacing`: smooth or not.
+/// The settings file's `frame_pacing`: smooth or not (smooth unless the file says `cap`).
 pub fn ask_smooth(on: bool) {
     ASKED_SMOOTH.store(on, Relaxed);
 }
@@ -116,7 +118,7 @@ fn smooth_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = match std::env::var("LARP_FRAME_PACING") {
-            Ok(v) => v.trim().eq_ignore_ascii_case("smooth"),
+            Ok(v) => !v.trim().eq_ignore_ascii_case("cap"),
             Err(_) => ASKED_SMOOTH.load(Relaxed),
         };
         if on {
@@ -142,12 +144,18 @@ fn frame_interval_us() -> u32 {
 }
 
 /// Smooth pacing's next limit, from the last limit `now` (0: none yet), the
-/// 90th percentile `p90` of the recent frame times, and how many looks there
-/// were: up at once when the frames are clearly slower (5 %), down 3 % every
-/// fourth look while they keep to it; never slower than 20 frames a second.
+/// 90th percentile `p90` of the game's own recent frame times (the pacing's
+/// waits taken off), and how many looks there were: up at once when the frames
+/// are clearly slower (5 %), down to them when clearly quicker (a fifth a look
+/// at most), down 3 % every fourth look while they keep to it; never slower
+/// than 20 frames a second.
 fn smooth_next(now: u32, p90: u32, looks: u32) -> u32 {
+    let want = f64::from(p90) * 1.03;
     let next = if now == 0 || f64::from(p90) > f64::from(now) * 1.05 {
-        (f64::from(p90) * 1.03) as u32
+        want as u32
+    } else if want < f64::from(now) * 0.97 {
+        // Clearly quicker (after a loading screen's slow frames): down to them, a fifth a look at most.
+        want.max(f64::from(now) * 0.8) as u32
     } else if looks.is_multiple_of(4) && f64::from(p90) <= f64::from(now) * 1.01 {
         (f64::from(now) * 0.97) as u32
     } else {
@@ -155,6 +163,23 @@ fn smooth_next(now: u32, p90: u32, looks: u32) -> u32 {
     };
     next.min(50_000)
 }
+
+/// The frame time smooth pacing follows: the 90th percentile `p90`, but never
+/// more than a fifth over the median `median` (both microseconds). Uneven
+/// frames (a slower PC, the zoomed-out map, streaming hitches) put the 90th
+/// percentile far above most frames; held to it, every frame waited for the
+/// slowest tenth and slower PCs sat at the 20 fps floor (1.3 playtest reports:
+/// a 20.0 fps flat line on an 8 GB laptop, 30 fps on the map; `cap` fixed both).
+fn held_p90(p90: u32, median: u32) -> u32 {
+    let most = (f64::from(median) * 1.2 / 1.03) as u32;
+    p90.min(most.max(median))
+}
+
+/// The time [`pace`] waited since the game's last frame, microseconds: taken off
+/// that frame's time, so smooth pacing follows the game's own frame time and not
+/// its own limit (measuring the limit ratcheted it up to the 20 fps floor, with or
+/// without frame generation: a player's report on 1.2.4.2).
+static WAITED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A game frame took `gap` (between its presents): every 120 frames, the
 /// last 120 (but loads and hitches over 250 ms) move the smooth limit.
@@ -178,7 +203,7 @@ fn frame_took(gap: Duration) {
     let mut sorted: Vec<u32> = recent.0.iter().copied().collect();
     drop(recent);
     sorted.sort_unstable();
-    let p90 = sorted[sorted.len() * 9 / 10];
+    let p90 = held_p90(sorted[sorted.len() * 9 / 10], sorted[sorted.len() / 2]);
     let now = SMOOTH_US.load(Relaxed);
     let next = smooth_next(now, p90, looks);
     if next != now {
@@ -200,8 +225,9 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
     static LAST_GAME: Mutex<Option<Instant>> = Mutex::new(None);
     if game_frame && smooth_asked() {
         let now = Instant::now();
+        let waited = Duration::from_micros(WAITED_US.swap(0, Relaxed));
         if let Some(last) = LAST_GAME.lock().unwrap_or_else(|e| e.into_inner()).replace(now) {
-            frame_took(now - last);
+            frame_took((now - last).saturating_sub(waited));
         }
     }
     let frame = frame_interval_us();
@@ -218,7 +244,10 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
         Some(due) if due + step > now => due,
         _ => now,
     };
-    if due > now {
+    if due > now && crate::perf_flags::short_spin() {
+        crate::perf_flags::wait_until(due);
+        WAITED_US.fetch_add(Instant::now().saturating_duration_since(now).as_micros().min(u128::from(u32::MAX)) as u64, Relaxed);
+    } else if due > now {
         let coarse = Duration::from_micros(1500);
         if due - now > coarse {
             std::thread::sleep(due - now - coarse);
@@ -226,6 +255,7 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
         while Instant::now() < due {
             std::hint::spin_loop();
         }
+        WAITED_US.fetch_add(Instant::now().saturating_duration_since(now).as_micros().min(u128::from(u32::MAX)) as u64, Relaxed);
     }
     *next = Some(due + step);
 }
@@ -253,14 +283,30 @@ mod tests {
     }
 
     #[test]
+    fn smooth_pacing_follows_at_most_a_fifth_over_the_median() {
+        // Even frames: the 90th percentile as before.
+        assert_eq!(held_p90(17_000, 16_600), 17_000);
+        // Uneven frames (median 30 ms, slowest tenth 49 ms): held near 1.2 x the median, not the 50 ms floor.
+        let held = held_p90(49_000, 30_000);
+        assert!(held < 35_000 && held > 34_000, "{held}");
+        assert!(f64::from(smooth_next(0, held, 1)) <= 30_000.0 * 1.2 + 1.0);
+        // Never below the median itself.
+        assert_eq!(held_p90(10_000, 20_000), 10_000);
+    }
+
+    #[test]
     fn smooth_limit_rises_at_once_and_falls_slowly() {
         // First look: the 90th percentile and 3 %.
         assert_eq!(smooth_next(0, 20_000, 1), 20_600);
         // Clearly slower frames: up at once.
         assert_eq!(smooth_next(20_000, 22_000, 2), 22_660);
         // Keeping to it: down 3 % only every fourth look.
-        assert_eq!(smooth_next(20_000, 19_000, 3), 20_000);
-        assert_eq!(smooth_next(20_000, 19_000, 4), 19_400);
+        assert_eq!(smooth_next(20_000, 19_500, 3), 20_000);
+        assert_eq!(smooth_next(20_000, 19_500, 4), 19_400);
+        // Clearly quicker (after a loading screen held it at the 20 fps floor):
+        // down to them, a fifth a look at most.
+        assert_eq!(smooth_next(50_000, 15_000, 1), 40_000);
+        assert_eq!(smooth_next(20_000, 18_000, 1), 18_540);
         // Never slower than 20 frames a second.
         assert_eq!(smooth_next(0, 80_000, 1), 50_000);
     }

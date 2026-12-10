@@ -197,7 +197,7 @@ fn newest(dir: &Path, ext: &str, n: usize) -> Vec<PathBuf> {
         .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)))
         .map(|p| (fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), p))
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     files.into_iter().take(n).map(|(_, p)| p).collect()
 }
 
@@ -237,7 +237,7 @@ pub fn run() -> Result<()> {
         }
     }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let out_dir = dirs.iter().find(|d| d.is_dir()).cloned().unwrap_or_else(|| std::env::temp_dir());
+    let out_dir = dirs.iter().find(|d| d.is_dir()).cloned().unwrap_or_else(std::env::temp_dir);
     let zip_path = out_dir.join(format!("larp-logs-{stamp}.zip"));
     write_zip(&zip_path, &entries)?;
     for (name, _) in &entries {

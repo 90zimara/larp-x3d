@@ -19,7 +19,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::binds::{self, Binds};
@@ -62,6 +63,9 @@ static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 /// The window raw input was last registered for.
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
+/// The window in front raw input was last asked for (kept when [`RAW_WINDOW`] is forgotten): the
+/// raw input thread's motion keeps the cursor clipped to it ([`thread_motion`]).
+static FRONT_WINDOW: AtomicUsize = AtomicUsize::new(0);
 /// The mouse look's sensitivities as controls.ini gives them (`f32` bits): [look] the base
 /// (`sensitivity`, `LARP_MOUSE_SENS` over it), then the multipliers over it for aiming, vehicles
 /// (bicycles too) and aircraft (`aim_sensitivity`, `vehicle_sensitivity`, `aircraft_sensitivity`).
@@ -164,17 +168,42 @@ fn sens_kind(ctx: binds::Ctx) -> usize {
 }
 
 /// The multiplier of the situation's own sensitivity (`crate::mouselook` turns the look by it):
-/// 1 on foot and wherever the keyboard and mouse of controls.ini are not in use.
+/// 1 on foot. With `bindings.ini` (`mnk`) the settings file's rows alone, 1 where left at
+/// default: the file's own look is the reference, controls.ini's multipliers are not read.
 pub(crate) fn look_scale() -> f32 {
-    match LOOK_KIND.load(Ordering::Relaxed) {
+    scale_for(LOOK_KIND.load(Ordering::Relaxed), super::mnk::enabled())
+}
+
+/// [`look_scale`] for situation `kind` ([`sens_kind`]), `bindings`: bindings.ini in charge.
+fn scale_for(kind: usize, bindings: bool) -> f32 {
+    match kind {
         0 => 1.0,
+        k if bindings => bindings_sens(k),
         k => sens(k),
     }
 }
 
+/// Sensitivity `i` (0 look, 1 aim, 2 vehicle, 3 aircraft) for `bindings.ini`: the settings
+/// file's (the launcher's and F10's rows), else 1 (the file's own; not controls.ini's).
+pub(super) fn bindings_sens(i: usize) -> f32 {
+    let set = f32::from_bits(SET_SENS[i].load(Ordering::Relaxed));
+    if set.is_finite() { set } else { 1.0 }
+}
+
+/// The situation of `bindings.ini`'s look at a poll (`mnk::sample`), for [`look_scale`]:
+/// aiming on foot while the left trigger's keys are held.
+pub(super) fn note_bindings_situation(aiming: bool) {
+    LOOK_KIND.store(bindings_kind(situation(), aiming), Ordering::Relaxed);
+}
+
+fn bindings_kind(ctx: binds::Ctx, aiming: bool) -> usize {
+    if ctx == binds::Ctx::Foot && aiming { 1 } else { sens_kind(ctx) }
+}
+
 /// A mouse look sensitivity from the settings file (the F10 menu's look, aim, vehicle and
-/// aircraft rows, at once): `None` gives controls.ini's back. The look's base goes to the
-/// title's look hook only for controls.ini's keyboard and mouse (`bindings.ini` has its own).
+/// aircraft rows, at once): `None` gives controls.ini's back (bindings.ini's own with it).
+/// The look's base goes to the title's look hook: controls.ini's keyboard and mouse's, or
+/// `bindings.ini`'s (its AimSensitivity times the row).
 pub(crate) fn set_mouse_sens(kind: larp_game::settings::MouseSens, value: Option<f32>) {
     use larp_game::settings::MouseSens;
     let i = match kind {
@@ -185,7 +214,9 @@ pub(crate) fn set_mouse_sens(kind: larp_game::settings::MouseSens, value: Option
     };
     let v = value.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(f32::NAN);
     SET_SENS[i].store(v.to_bits(), Ordering::Relaxed);
-    if i == 0 && mnk_enabled() && !super::mnk::enabled() {
+    if i == 0 && super::mnk::enabled() {
+        crate::mouselook::set_sensitivity(super::mnk::look_sensitivity());
+    } else if i == 0 && mnk_enabled() {
         crate::mouselook::set_sensitivity(crate::mouselook::DEFAULT_SENS * sens(0));
     }
 }
@@ -236,9 +267,104 @@ pub(crate) fn direct_aim() -> Option<super::mnk::AimSettings> {
     })
 }
 
-fn load_config() -> &'static Binds {
-    static CONFIG: OnceLock<Binds> = OnceLock::new();
-    CONFIG.get_or_init(|| {
+/// controls.ini's bindings as the stand-in pad runs them (`run`: with the native keyboard and
+/// mouse, less what its table takes) and as the file has them (`file`: F10's Controls page).
+struct Loaded {
+    run: Arc<Binds>,
+    file: Arc<Binds>,
+}
+
+/// The bindings in use, swapped whole by an F10 rebind ([`reload_controls`]); each reader keeps its
+/// own copy until the revision moves (`binds::rebind::Live`, after DelusionalWizard/Delusion's
+/// `CONFIG_REV`, DelusionFix v1.7.2, `5651802`, GPL-3.0-or-later, itself from gamingwithhomie/larp
+/// and Darner, TrustNo1, GPL-3.0).
+static CONFIG: binds::rebind::Live<Loaded> = binds::rebind::Live::new();
+/// Where controls.ini was read from (or, with none, where a rebind writes it).
+static CONTROLS_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// The game's control scheme the pad is laid out for, as read at the start.
+static SCHEME: OnceLock<binds::Scheme> = OnceLock::new();
+
+fn loaded() -> Arc<Loaded> {
+    thread_local! {
+        static COPY: std::cell::RefCell<Option<(u64, Arc<Loaded>)>> = const { std::cell::RefCell::new(None) };
+    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        CONFIG.set(first_config());
+    });
+    COPY.with(|copy| CONFIG.cached(copy)).expect("the bindings are read once before any reader")
+}
+
+/// The stand-in pad's bindings now.
+fn load_config() -> Arc<Binds> {
+    Arc::clone(&loaded().run)
+}
+
+/// controls.ini's bindings as the file has them now (F10's Controls page).
+pub(super) fn file_binds() -> Arc<Binds> {
+    Arc::clone(&loaded().file)
+}
+
+/// The revision of the bindings in use: one more each F10 rebind.
+fn config_rev() -> u64 {
+    CONFIG.rev()
+}
+
+/// Where F10's Controls page writes controls.ini: where it was read from, else the first place
+/// the start looks (`LARP_CONTROLS_INI`, else the folder above larp.exe's).
+pub(super) fn controls_path() -> PathBuf {
+    let _ = loaded();
+    CONTROLS_PATH.get().cloned().unwrap_or_else(|| PathBuf::from("controls.ini"))
+}
+
+/// The scheme the run lays the pad out for.
+pub(super) fn run_scheme() -> binds::Scheme {
+    let _ = loaded();
+    SCHEME.get().copied().unwrap_or(binds::Scheme::Default)
+}
+
+/// The native keyboard and mouse take controls.ini's actions of their table this run (their
+/// table made from controls.ini once, at the start).
+pub(super) fn native_from_controls() -> bool {
+    crate::native::enabled() && std::env::var_os("LARP_NATIVE_BINDINGS").is_none()
+}
+
+/// Why the keyboard and mouse do not run from controls.ini in this run; `None` when they do.
+pub(super) fn controls_ini_not_in_use() -> Option<&'static str> {
+    if !mnk_enabled() {
+        Some("Pads only this run (LARP_CONTROLS=pad): controls.ini is written for the next start with the keyboard.")
+    } else if super::mnk::enabled() {
+        Some("bindings.ini has the keyboard this run (the simple layout): controls.ini is written for when it does not.")
+    } else {
+        None
+    }
+}
+
+/// `text`, controls.ini as F10's Controls page has just written it, in use from the next poll:
+/// the stand-in pad's bindings and the prompts' key caps swapped whole. The settings read at the
+/// start (sensitivity, invert, the scheme) stay. With the native keyboard and mouse the game's
+/// table stays as the start made it: its actions take their new keys at the next start, and their
+/// keys stay off the stand-in pad as before. The revision now.
+pub(super) fn reload_controls(text: &str) -> u64 {
+    let _ = loaded();
+    let mut file = Binds::from_text(text);
+    file.use_scheme(run_scheme());
+    let mut run = file.clone();
+    if native_from_controls() {
+        let _ = run.take_native();
+    }
+    let keys = (mnk_enabled() && !super::mnk::enabled()).then(|| all_bound_keys(&run));
+    let rev = CONFIG.set(Loaded { run: Arc::new(run), file: Arc::new(file) });
+    if let Some(keys) = keys
+        && larp_game::prompts::replace_bound_keys(keys)
+    {
+        tracing::info!(rev, "controls.ini: the prompts' key caps follow the new keys from their next load");
+    }
+    rev
+}
+
+fn first_config() -> Loaded {
+    {
         let mut text = String::new();
         if let Ok(exe) = std::env::current_exe() {
             // `LARP_CONTROLS_INI` (the path the gamingwithhomie launcher templates set) first.
@@ -251,12 +377,17 @@ fn load_config() -> &'static Binds {
             ];
             let mut tried: Vec<String> = Vec::new();
             let mut found = false;
+            // With no file, a rebind in F10 writes the first place looked.
+            if let Some(first) = candidates.iter().flatten().next() {
+                let _ = CONTROLS_PATH.set(first.clone());
+            }
             for path in candidates.into_iter().flatten() {
                 tried.push(path.display().to_string());
                 if let Ok(read) = std::fs::read_to_string(&path) {
                     tracing::info!(path = %path.display(), "loaded custom controls.ini");
                     text = read;
                     found = true;
+                    let _ = CONTROLS_PATH.set(path);
                     break;
                 }
             }
@@ -295,20 +426,28 @@ fn load_config() -> &'static Binds {
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
         let mut binds = Binds::from_text(&text);
-        // The launcher's row (the variable) over controls.ini, as the mouse rows.
-        let melee = env("LARP_MELEE_ON_MOUSE1").ok().or_else(|| custom.get("melee_on_mouse1").cloned());
-        if binds::melee_separate(melee.as_deref()) {
-            binds.separate_melee();
-            tracing::info!("controls.ini: melee_on_mouse1 = separate (the default): Mouse1 shoots alone on foot, melee on its other keys");
+        // The game's control scheme the pad is laid out for: its default, or Classic as up to 1.2.4.2
+        // (the variable over controls.ini, as the rows above).
+        let scheme = binds::scheme(env("LARP_CONTROL_SCHEME").ok().or_else(|| custom.get("control_scheme").cloned()).as_deref());
+        binds.use_scheme(scheme);
+        let _ = SCHEME.set(scheme);
+        tracing::info!(
+            "controls.ini: the pad is laid out for the game's {} control scheme (Settings > Controls > Control scheme; control_scheme = default or classic)",
+            if scheme == binds::Scheme::Classic { "Classic" } else { "default" }
+        );
+        // 1.3 RC4: melee is X everywhere and the bindings are as the files say; an old file's line is said once.
+        if custom.contains_key("melee_on_mouse1") {
+            tracing::info!("controls.ini: melee_on_mouse1 is no longer used (1.3 RC4); the bindings are as the file says");
         }
+        let file = binds.clone();
         // Native keyboard and mouse with no bindings file of the user's: one made from these
         // bindings, which then leave the stand-in pad.
-        if crate::native::enabled() && std::env::var_os("LARP_NATIVE_BINDINGS").is_none() {
+        if native_from_controls() {
             let _ = NATIVE_TEXT.set(binds.take_native());
         }
         let _ = INI.set(custom);
-        binds
-    })
+        Loaded { run: Arc::new(binds), file: Arc::new(file) }
+    }
 }
 
 /// The situations in `binds::Ctx`'s order: a key-cap list each ([`bound_keys`]).
@@ -326,6 +465,11 @@ const CONTEXTS: [binds::Ctx; 13] = {
 pub(super) fn bound_keys() -> Vec<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
     let b = load_config();
     larp_game::prompts::set_key_context(binds::Ctx::Unknown as usize);
+    all_bound_keys(&b)
+}
+
+/// [`bound_keys`] of `b`, every situation's.
+fn all_bound_keys(b: &Binds) -> Vec<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
     CONTEXTS.iter().map(|&ctx| bound_keys_of(b, ctx)).collect()
 }
 
@@ -381,14 +525,26 @@ fn world_context() -> binds::Ctx {
     }
     SAID.call_once(|| {
         tracing::info!(
-            "controls.ini: situations read: menus and map, weapon wheel, driving, flying, cycling, on foot, aiming (RMB); not told apart: phone, swimming and parachute ([foot]); [minigame] by its mini_game key. The keys press a pad laid out for the game's Classic control scheme (larp cannot read or set the game's scheme): set Settings > Controls > Control scheme to Classic"
+            "controls.ini: situations read: menus and map, weapon wheel, driving, flying, cycling, on foot, aiming (RMB); not told apart: phone, swimming and parachute ([foot]); [minigame] by its mini_game key. The keys press a pad laid out for the game's default control scheme (larp cannot read or set the game's scheme): leave Settings > Controls > Control scheme at its default, or set control_scheme = classic in controls.ini for Classic"
         )
     });
-    if crate::mouselook::menu_or_paused().is_some() {
+    situation()
+}
+
+/// [`world_context`] without its lines in the log (`bindings.ini`'s look reads it too).
+fn situation() -> binds::Ctx {
+    use binds::Ctx;
+    if !crate::mouselook::installed() {
+        Ctx::Unknown
+    } else if crate::mouselook::menu_now() {
         Ctx::Menu
-    } else if crate::mouselook::radial_wheel_active() {
+    } else if crate::mouselook::wheel_now() {
         Ctx::TabMenu
     } else {
+        // The camera director, read once a poll (`crate::camdirector`; its log). The vehicle's
+        // cinematic camera stays [vehicle]: its keys already press that camera's prompts (auto
+        // drive, X: refuel, and melee on the default scheme; speed, LT / RT: brake / accelerate).
+        let _ = crate::camdirector::active();
         use crate::vehicle::Seat;
         match crate::vehicle::seat_kind() {
             Some(Seat::Aircraft) => Ctx::Aircraft,
@@ -425,6 +581,12 @@ fn register_raw_mouse(hwnd: *mut c_void) {
         return;
     }
     let _ = load_config();
+    FRONT_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+    // `LARP_MOUSE_THREAD=1`: the raw input thread has the mouse (registered again there), the window
+    // never: one registration a process, the last one taking the mouse from the others (#243).
+    if super::rawthread::take_over() {
+        return;
+    }
     // The mouse (generic desktop page, usage 2), its messages to `hwnd`.
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01,
@@ -436,8 +598,84 @@ fn register_raw_mouse(hwnd: *mut c_void) {
     if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
         tracing::warn!("mouse: RegisterRawInputDevices failed");
     } else {
+        super::kbmwatch::raw_registered();
         tracing::info!("mouse: Raw Input registered for KB+M camera control");
     }
+}
+
+/// Raw mouse input is registered again at the next message to a window in front
+/// (`kbmwatch`: a focus gain, or raw input gone quiet).
+pub(super) fn forget_raw_window() {
+    RAW_WINDOW.store(0, Ordering::Relaxed);
+}
+
+/// The capture was let go by a focus loss or a pad, not asked away (F10, F2): it is taken back when
+/// the mouse moves in the focused window again (`LARP_KBM_STAYS`). Before 1.3 only a left click
+/// took it back, and until then the mouse did nothing and the keys pressed a fixed table.
+static RESUME: AtomicBool = AtomicBool::new(false);
+
+/// Whether the cursor is in `hwnd`'s client area.
+fn cursor_in_client(hwnd: *mut c_void) -> bool {
+    let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    // SAFETY: a plain query into a local.
+    let got = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) } != 0;
+    got && client_clip(hwnd).is_some_and(|r| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom)
+}
+
+/// Whether a let-go capture is taken back now: it was let go by a focus loss or a pad
+/// (`resume`), the mouse moved in the window (`moved_inside`), which is in front, no pad holds
+/// control and F10 is closed.
+fn resume_due(resume: bool, moved_inside: bool, front: bool, pad_used: bool, f10: bool) -> bool {
+    resume && moved_inside && front && !pad_used && !f10
+}
+
+/// Mouse travel that hands control back from a pad: this many counts (either axis, added up) in
+/// one burst, gaps under [`HANDBACK_GAP_US`] (a bumped desk stays below).
+const HANDBACK_COUNTS: u32 = 300;
+const HANDBACK_GAP_US: u64 = 250_000;
+
+/// The mouse's travel towards a hand-back ([`HANDBACK_COUNTS`]).
+#[derive(Default)]
+struct Handback {
+    sum: u32,
+    last: u64,
+}
+
+impl Handback {
+    /// Motion `dx`, `dy` at `now` (µs): true when the burst reaches [`HANDBACK_COUNTS`].
+    fn push(&mut self, dx: i32, dy: i32, now: u64) -> bool {
+        if now.saturating_sub(self.last) > HANDBACK_GAP_US {
+            self.sum = 0;
+        }
+        self.last = now;
+        self.sum = self.sum.saturating_add(dx.unsigned_abs() + dy.unsigned_abs());
+        if self.sum < HANDBACK_COUNTS {
+            return false;
+        }
+        self.sum = 0;
+        true
+    }
+}
+
+static HANDBACK: std::sync::Mutex<Handback> = std::sync::Mutex::new(Handback { sum: 0, last: 0 });
+
+/// A `WM_INPUT`'s relative mouse motion, `None` for anything else (a tablet's absolute position).
+fn raw_motion(lparam: isize) -> Option<(i32, i32)> {
+    use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE};
+    let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    // SAFETY: a buffer of a whole RAWINPUT, its size given.
+    let got = unsafe {
+        GetRawInputData(lparam as HRAWINPUT, RID_INPUT, raw.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
+    };
+    if got == u32::MAX {
+        return None;
+    }
+    // SAFETY: zeroed, then filled by the system.
+    let raw = unsafe { raw.assume_init() };
+    // SAFETY: a mouse's input when its type says so.
+    (raw.header.dwType == RIM_TYPEMOUSE && unsafe { raw.data.mouse.usFlags } & 1 == 0)
+        .then_some(unsafe { (raw.data.mouse.lLastX, raw.data.mouse.lLastY) })
 }
 
 /// The window's client area on screen, where a captured cursor is kept;
@@ -503,11 +741,15 @@ fn keep_clipped(hwnd: *mut c_void, force: bool) {
     }
 }
 
-fn set_capture(hwnd: *mut c_void, capture: bool) {
+fn set_capture(hwnd: *mut c_void, capture: bool, why: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
+    if capture {
+        RESUME.store(false, Ordering::Relaxed);
+    }
     if CAPTURED.swap(capture, Ordering::Relaxed) == capture {
         return;
     }
+    tracing::info!("input: mouse {} ({why})", if capture { "captured" } else { "let go" });
     // SAFETY: plain Win32 calls on the window's thread, with locals.
     unsafe {
         if capture {
@@ -515,7 +757,6 @@ fn set_capture(hwnd: *mut c_void, capture: bool) {
                 ClipCursor(&clip);
             }
             while ShowCursor(0) >= 0 {}
-            tracing::debug!("mouse: captured for camera look");
         } else {
             ClipCursor(std::ptr::null());
             crate::mouselook::set_captured(hwnd, false);
@@ -523,7 +764,6 @@ fn set_capture(hwnd: *mut c_void, capture: bool) {
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
-            tracing::debug!("mouse: released");
         }
     }
 }
@@ -543,9 +783,6 @@ pub(super) fn handle_window_message(
     wparam: usize,
     lparam: isize,
 ) -> bool {
-    use windows_sys::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
-    };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     if hwnd.is_null() {
@@ -563,19 +800,47 @@ pub(super) fn handle_window_message(
         return false;
     }
     register_raw_mouse(hwnd);
+    // F10's Controls page listening for a key: a mouse button or wheel notch is its, not the game's.
+    if binds::rebind::window_message(message, wparam) {
+        return true;
+    }
+    let stays = super::kbmwatch::stays();
+    // `LARP_KBM_STAYS=0` as 1.2.4.2: raw input read only while captured, and its motion does not
+    // turn the prompts to the keyboard's.
+    let read = message == wm::WM_INPUT && (stays || CAPTURED.load(Ordering::Relaxed));
+    let motion = if read { raw_motion(lparam) } else { None };
+    if stays && let Some((dx, dy)) = motion {
+        crate::mouselook::note_motion(dx, dy);
+    }
     // A key or a mouse button hands control back to the keyboard and mouse (a pad takes it again
-    // with its next press).
-    if matches!(
-        message,
-        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN | wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN
-    ) && super::HOST_PAD_USED.swap(false, Ordering::Relaxed)
+    // with its next press); with `LARP_KBM_STAYS` a burst of mouse travel too.
+    let moved_away = stays
+        && motion.is_some_and(|(dx, dy)| HANDBACK.lock().unwrap_or_else(|e| e.into_inner()).push(dx, dy, super::now()));
+    if (moved_away
+        || matches!(
+            message,
+            wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN | wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN
+        ))
+        // An Xbox pad's own key presses (`VK_GAMEPAD_*`) are the pad's, not the keyboard's.
+        && !(matches!(message, wm::WM_KEYDOWN | wm::WM_KEYUP) && wparam <= 0xFF && super::pad_key(wparam as u8))
+        && super::HOST_PAD_USED.swap(false, Ordering::Relaxed)
     {
-        tracing::debug!("input: the keyboard and mouse are in use again");
+        tracing::info!("input: the keyboard and mouse are in use again");
     }
     let pad_used = super::HOST_PAD_USED.load(Ordering::Relaxed);
     // With a pad in the user's hands the mouse presses nothing: the cursor is theirs again.
     if pad_used && CAPTURED.load(Ordering::Relaxed) {
-        set_capture(hwnd, false);
+        set_capture(hwnd, false, "a pad is in use");
+        RESUME.store(true, Ordering::Relaxed);
+    }
+    // Back from a focus loss or a pad: the mouse moving in the window takes it again (a click is
+    // left to the window: it would shoot).
+    if stays && !CAPTURED.load(Ordering::Relaxed) && matches!(message, wm::WM_INPUT | wm::WM_MOUSEMOVE) {
+        // SAFETY: a plain query.
+        let front = unsafe { wm::GetForegroundWindow() } == hwnd;
+        if resume_due(RESUME.load(Ordering::Relaxed), front && cursor_in_client(hwnd), front, pad_used, super::f10_open()) {
+            set_capture(hwnd, true, "the mouse is back in the window");
+        }
     }
 
     let x_bit = || match (wparam >> 16) as u16 {
@@ -584,11 +849,15 @@ pub(super) fn handle_window_message(
         _ => 0,
     };
     match message {
-        wm::WM_KILLFOCUS => set_capture(hwnd, false),
-        wm::WM_ACTIVATE if (wparam & 0xFFFF) == 0 => set_capture(hwnd, false),
+        wm::WM_KILLFOCUS | wm::WM_ACTIVATE if message == wm::WM_KILLFOCUS || (wparam & 0xFFFF) == 0 => {
+            if CAPTURED.load(Ordering::Relaxed) {
+                RESUME.store(true, Ordering::Relaxed);
+            }
+            set_capture(hwnd, false, "focus lost");
+        }
         wm::WM_LBUTTONDOWN => {
             if !CAPTURED.load(Ordering::Relaxed) && !pad_used {
-                set_capture(hwnd, true);
+                set_capture(hwnd, true, "a click in the window");
                 return true;
             }
             button_down(MB_LEFT);
@@ -616,45 +885,66 @@ pub(super) fn handle_window_message(
             WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
         }
         // F10 (larp's settings menu) and F2 give the cursor back; a click takes it again.
-        wm::WM_KEYDOWN if wparam == 0x79 || wparam == 0x71 => set_capture(hwnd, false),
+        wm::WM_KEYDOWN if wparam == 0x79 || wparam == 0x71 => {
+            RESUME.store(false, Ordering::Relaxed);
+            set_capture(hwnd, false, if wparam == 0x79 { "F10" } else { "F2" });
+        }
         wm::WM_SIZE | wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => keep_clipped(hwnd, true),
         wm::WM_INPUT if CAPTURED.load(Ordering::Relaxed) => {
             keep_clipped(hwnd, false);
-            let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
-            let mut size = size_of::<RAWINPUT>() as u32;
-            // SAFETY: a buffer of a whole RAWINPUT, its size given.
-            let got = unsafe {
-                GetRawInputData(
-                    lparam as HRAWINPUT,
-                    RID_INPUT,
-                    raw.as_mut_ptr().cast(),
-                    &mut size,
-                    size_of::<RAWINPUTHEADER>() as u32,
-                )
-            };
-            if got != u32::MAX {
-                // SAFETY: zeroed, then filled by the system.
-                let raw = unsafe { raw.assume_init() };
-                if raw.header.dwType == RIM_TYPEMOUSE {
-                    // SAFETY: a mouse's input.
-                    let m = unsafe { &raw.data.mouse };
-                    if (m.usFlags & 1) == 0 && crate::native::enabled() {
-                        crate::native::on_raw_motion(m.lLastX, m.lLastY, true);
-                    }
-                    // Relative motion only: the title's look takes it 1:1 where it can
-                    // (Alt held keeps it on the stick, for mini-games that read the stick).
-                    if (m.usFlags & 1) == 0
-                        && (alt_held() || MOUSE_IS_STICK.load(Ordering::Relaxed) || !crate::mouselook::feed(m.lLastX, m.lLastY))
-                    {
-                        RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
-                        RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                    }
-                }
+            if let Some((dx, dy)) = motion {
+                captured_motion(dx, dy);
             }
         }
         _ => {}
     }
     false
+}
+
+/// Captured relative motion (the game window's `WM_INPUT`, or the raw input thread's): native
+/// input's share, then the title's look 1:1 where it can take it, else the right stick.
+fn captured_motion(dx: i32, dy: i32) {
+    if crate::native::enabled() {
+        crate::native::on_raw_motion(dx, dy, true);
+    }
+    // Relative motion only: the title's look takes it 1:1 where it can
+    // (Alt held keeps it on the stick, for mini-games that read the stick).
+    if alt_held() || MOUSE_IS_STICK.load(Ordering::Relaxed) || !crate::mouselook::feed(dx, dy) {
+        RAW_DX.fetch_add(dx, Ordering::Relaxed);
+        RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    }
+}
+
+/// A packet of the raw input thread (`rawthread`, `LARP_MOUSE_THREAD=1`; a window of ours in
+/// front): what [`handle_window_message`] does with a `WM_INPUT`'s motion. The prompts' travel and
+/// the hand-back from a pad (`LARP_KBM_STAYS`), then while captured the clip kept and
+/// [`captured_motion`]. What needs the game window's own thread (the capture taken back, the
+/// cursor shown or hidden) stays with its other messages: the capture comes back on a
+/// `WM_MOUSEMOVE` in the window, and is let go for a pad at its next message.
+pub(super) fn thread_motion(dx: i32, dy: i32) {
+    if !mnk_enabled() {
+        return;
+    }
+    let stays = super::kbmwatch::stays();
+    let captured = CAPTURED.load(Ordering::Relaxed);
+    if !stays && !captured {
+        return;
+    }
+    if stays {
+        crate::mouselook::note_motion(dx, dy);
+        if HANDBACK.lock().unwrap_or_else(|e| e.into_inner()).push(dx, dy, super::now())
+            && super::HOST_PAD_USED.swap(false, Ordering::Relaxed)
+        {
+            tracing::info!("input: the keyboard and mouse are in use again");
+        }
+    }
+    if captured {
+        let hwnd = FRONT_WINDOW.load(Ordering::Relaxed) as *mut c_void;
+        if !hwnd.is_null() {
+            keep_clipped(hwnd, false);
+        }
+        captured_motion(dx, dy);
+    }
 }
 
 /// A notch is `WHEEL_DELTA` (120) of the wheel; a high-resolution wheel sends parts of one.
@@ -700,17 +990,37 @@ impl WheelSteps {
 static WHEEL_STEPS: std::sync::Mutex<WheelSteps> = std::sync::Mutex::new(WheelSteps { rest: 0, queued: 0, next_at: 0 });
 
 /// Alt is held: the mouse is the right stick meanwhile (after gamingwithhomie/larp 449414335's
-/// `right_stick_mouse`, by greedtv92: lock picking, car jacking, fishing).
+/// `right_stick_mouse`, by greedtv92: lock picking, car jacking, fishing). Not for Windows' Alt+Tab
+/// and Alt+Enter (switch windows, borderless): from the Tab or Enter until Alt is let go the camera
+/// stays the mouse's (after DelusionalWizard/Delusion's exclusions, GPL-3.0-or-later).
 fn alt_held() -> bool {
-    // SAFETY: a plain query.
-    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12) < 0 }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    static SYSTEM: AtomicBool = AtomicBool::new(false);
+    // SAFETY: plain queries.
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+    let alt = down(0x12);
+    let mut system = SYSTEM.load(Ordering::Relaxed);
+    let stick = alt_stick(alt, alt && (down(0x09) || down(0x0D)), &mut system);
+    SYSTEM.store(system, Ordering::Relaxed);
+    stick
+}
+
+/// [`alt_held`]'s rule: Alt held is the stick unless Tab or Enter came with it (`system`: since then,
+/// until Alt is let go).
+fn alt_stick(alt: bool, tab_or_enter: bool, system: &mut bool) -> bool {
+    *system = alt && (*system || tab_or_enter);
+    alt && !*system
 }
 
 /// The pad as the keyboard and mouse press it, when `LARP_CONTROLS=mnk` or the
 /// mouse is captured (`fallback`).
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     static STATE: std::sync::Mutex<binds::State> = std::sync::Mutex::new(binds::State::new());
+    // The bindings' revision the state was kept for: an F10 rebind starts it afresh (the menu
+    // had every key meanwhile, so nothing is held).
+    static STATE_REV: AtomicU64 = AtomicU64::new(0);
     let cfg = load_config();
+    let rev = config_rev();
     let mb = if CAPTURED.load(Ordering::Relaxed) {
         release_buttons_let_go();
         MOUSE_BUTTONS.load(Ordering::Relaxed)
@@ -735,12 +1045,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let notch = |vk: u8| (vk == binds::WHEEL_UP && wheel > 0) || (vk == binds::WHEEL_DOWN && wheel < 0);
     let pressed = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if STATE_REV.swap(rev, Ordering::Relaxed) != rev {
+            *state = binds::State::new();
+        }
         let ctx = state.ctx(cfg.context(world_context(), held));
         LOOK_KIND.store(sens_kind(ctx), Ordering::Relaxed);
         // The key caps of prompts loaded from now on are this situation's.
         larp_game::prompts::set_key_context(ctx as usize);
         MOUSE_IS_STICK.store(cfg.mouse_mode(ctx) != binds::MouseMode::Camera, Ordering::Relaxed);
-        state.step(cfg, ctx, held, notch, std::time::Instant::now())
+        state.step(&cfg, ctx, held, notch, std::time::Instant::now())
     };
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
@@ -803,23 +1116,26 @@ mod tests {
         use binds::Ctx;
         use larp_core::pad::PadControl as C;
         let of = |b: &Binds, ctx: Ctx, c: C| bound_keys_of(b, ctx).into_iter().find(|(k, _)| *k == c).map(|(_, v)| v);
-        // Each situation's own keys: A is Shift (run) on foot, then [general]'s Enter; Enter
-        // (select) first in menus.
+        // Each situation's own keys: A is Space (jump, the game's default scheme) on foot, then
+        // [general]'s Enter; Enter (select) first in menus.
         let b = Binds::from_text("");
-        assert_eq!(of(&b, Ctx::Foot, C::A), Some(vec![0x10, 0x0D]));
+        assert_eq!(of(&b, Ctx::Foot, C::A), Some(vec![0x20, 0x0D]));
         assert_eq!(of(&b, Ctx::Menu, C::A), Some(vec![0x0D, 0x20, 0x01]));
+        // 1.3 RC5: Shift leans forward on a bike, no longer the handbrake.
         assert_eq!(of(&b, Ctx::Vehicle, C::A), Some(vec![0x20, 0x0D]));
         assert_eq!(of(&b, Ctx::Vehicle, C::RightTrigger), Some(vec![b'W']));
         assert_eq!(of(&b, Ctx::Foot, C::RightTrigger), Some(vec![0x01]));
-        assert_eq!(of(&b, Ctx::Foot, C::X), Some(vec![0x20]));
-        assert_eq!(of(&b, Ctx::Foot, C::LeftShoulder), Some(vec![0x09, b'X']));
+        assert_eq!(of(&b, Ctx::Foot, C::X), Some(vec![b'X', b'R']));
+        assert_eq!(of(&b, Ctx::Foot, C::LeftStick), Some(vec![0x10]));
+        assert_eq!(of(&b, Ctx::Foot, C::LeftShoulder), Some(vec![0x09, 0x05]));
         assert_eq!(of(&b, Ctx::Foot, C::LeftStickUp), Some(vec![b'W']));
         // Unknown: on foot, then the menus' keys foot leaves free (Space jumps, Mouse1 shoots).
-        assert_eq!(of(&b, Ctx::Unknown, C::A), Some(vec![0x10, 0x0D]));
+        assert_eq!(of(&b, Ctx::Unknown, C::A), Some(vec![0x20, 0x0D]));
         let b = Binds::from_text("melee = Mouse4
 shoot_key = Mouse5
 ");
-        assert_eq!(of(&b, Ctx::Foot, C::B), Some(vec![0x05, b'R', 0x08]));
+        assert_eq!(of(&b, Ctx::Foot, C::X), Some(vec![0x05, b'R']));
+        assert_eq!(of(&b, Ctx::Foot, C::B), Some(vec![0x11, b'C', b'Z', 0x08]));
         assert_eq!(of(&b, Ctx::Foot, C::RightTrigger), Some(vec![0x06]));
         // One list a situation, in `Ctx`'s order.
         for (i, ctx) in CONTEXTS.iter().enumerate() {
@@ -895,6 +1211,37 @@ shoot_key = Mouse5
         assert_eq!(w.step(0, ms(1400)), 0);
     }
 
+    /// An F10 rebind swaps the bindings whole: the poll's next read has them (its own copy is
+    /// taken again once the revision moves), the Controls page's too.
+    #[test]
+    fn a_rebind_is_in_use_at_the_next_read() {
+        use binds::{Ctx, Key};
+        let run = |b: &Binds| b.list.iter().find(|x| x.ctx == Ctx::Foot && x.name == "run").unwrap().keys.clone();
+        let before = load_config();
+        let rev = config_rev();
+        let now = reload_controls("[foot]\nrun = V\n");
+        assert!(now > rev, "the revision moves");
+        assert_eq!(config_rev(), now);
+        assert_eq!(run(&load_config()), vec![Key { vk: b'V', with: 0 }]);
+        assert_eq!(run(&file_binds()), vec![Key { vk: b'V', with: 0 }]);
+        assert_ne!(run(&before), run(&load_config()), "the old copy is not what is read");
+        // Back to the shipped keys for the other tests.
+        reload_controls("");
+        assert_eq!(run(&load_config()), vec![Key { vk: 0x10, with: 0 }]);
+    }
+
+    /// Alt held: the mouse is the right stick, but not for Alt+Tab or Alt+Enter (until Alt is let go).
+    #[test]
+    fn alt_tab_and_alt_enter_leave_the_camera_alone() {
+        let mut system = false;
+        assert!(!alt_stick(false, false, &mut system));
+        assert!(alt_stick(true, false, &mut system), "Alt alone: the stick");
+        assert!(!alt_stick(true, true, &mut system), "Alt+Enter / Alt+Tab");
+        assert!(!alt_stick(true, false, &mut system), "Enter let go, Alt still held: still not");
+        assert!(!alt_stick(false, false, &mut system));
+        assert!(alt_stick(true, false, &mut system), "Alt again: the stick");
+    }
+
     #[test]
     fn each_situation_takes_its_sensitivity() {
         use binds::Ctx;
@@ -916,6 +1263,54 @@ shoot_key = Mouse5
         assert_eq!(look_scale(), 0.5);
         LOOK_KIND.store(0, Ordering::Relaxed);
         assert_eq!(look_scale(), 1.0);
+    }
+
+    #[test]
+    fn bindings_ini_takes_the_settings_rows_alone() {
+        use binds::Ctx;
+        let _ = load_config();
+        // controls.ini's multipliers are not bindings.ini's: 1 (the file's own look) until a row is set.
+        INI_SENS[2].store(0.5f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(bindings_sens(2), 1.0);
+        assert_eq!(scale_for(2, true), 1.0);
+        assert_eq!(scale_for(2, false), 0.5);
+        set_mouse_sens(larp_game::settings::MouseSens::Vehicle, Some(1.5));
+        assert_eq!((scale_for(2, true), scale_for(2, false)), (1.5, 1.5));
+        set_mouse_sens(larp_game::settings::MouseSens::Vehicle, None);
+        INI_SENS[2].store(1.0f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(scale_for(0, true), 1.0, "on foot: the base alone");
+        set_mouse_sens(larp_game::settings::MouseSens::Look, Some(2.0));
+        assert_eq!(bindings_sens(0), 2.0);
+        set_mouse_sens(larp_game::settings::MouseSens::Look, None);
+        assert_eq!(bindings_sens(0), 1.0);
+        // The situations: aiming is the left trigger's keys held on foot.
+        assert_eq!(bindings_kind(Ctx::Foot, true), 1);
+        assert_eq!(bindings_kind(Ctx::Foot, false), 0);
+        assert_eq!(bindings_kind(Ctx::Vehicle, true), 2);
+        assert_eq!(bindings_kind(Ctx::Bicycle, false), 2);
+        assert_eq!(bindings_kind(Ctx::Aircraft, false), 3);
+        assert_eq!(bindings_kind(Ctx::Menu, true), 0);
+        assert_eq!(bindings_kind(Ctx::Unknown, true), 0);
+    }
+
+    #[test]
+    fn a_let_go_mouse_comes_back_when_it_moves_in_the_front_window() {
+        assert!(resume_due(true, true, true, false, false));
+        assert!(!resume_due(false, true, true, false, false), "asked away (F10, F2) or never captured");
+        assert!(!resume_due(true, false, true, false, false), "outside the client area");
+        assert!(!resume_due(true, true, false, false, false), "another window in front");
+        assert!(!resume_due(true, true, true, true, false), "a pad holds control");
+        assert!(!resume_due(true, true, true, false, true), "F10 open");
+    }
+
+    #[test]
+    fn a_burst_of_mouse_travel_hands_back_but_a_bump_does_not() {
+        let mut h = Handback::default();
+        assert!(!h.push(20, -10, 1_000_000), "a bump");
+        assert!(!h.push(100, 0, 1_000_000 + HANDBACK_GAP_US + 1), "after a gap the bump is forgotten");
+        assert!(!h.push(0, 150, 1_000_000 + HANDBACK_GAP_US + 2));
+        assert!(h.push(-60, 0, 1_000_000 + HANDBACK_GAP_US + 3), "300 counts in one burst");
+        assert!(!h.push(10, 0, 1_000_000 + HANDBACK_GAP_US + 4), "counted afresh");
     }
 
     #[test]

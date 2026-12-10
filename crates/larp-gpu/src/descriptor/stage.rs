@@ -267,12 +267,16 @@ unsafe impl Sync for Staged {}
 
 impl Drop for Staged {
     fn drop(&mut self) {
+        if fenced_on() {
+            crate::host::retire(Fenced { slots: vec![self.slot], resources: self.resource.take().into_iter().collect() });
+            return;
+        }
         if let Some(heap) = heap() {
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
-            crate::host::retire(resource);
+            crate::host::retire_one(0, resource);
         }
     }
 }
@@ -465,12 +469,53 @@ impl Drop for Ended {
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
+            if !fenced_on() {
+                heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots.iter().copied());
+            }
         }
         drop(framed);
+        if fenced_on() {
+            crate::host::retire(Fenced { slots, resources });
+            return;
+        }
         // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire(resource);
+        crate::host::retire_all(0, resources);
+    }
+}
+
+/// `LARP_STAGED_FENCE=1` (off by default; after NoneNameDev/SomeRandomGame,
+/// GPL-3.0-or-later): the slots of an ended staged view or set go back, and
+/// its resources go, only once the submissions running at that moment have
+/// finished, on top of the order of lists (the module notes), which already
+/// waits for the lists that may name them to have run. For a test where
+/// textures go missing.
+fn fenced_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_STAGED_FENCE");
+        if on {
+            tracing::info!("LARP_STAGED_FENCE=1: staged view slots go back once the running submissions have finished");
+        }
+        on
+    })
+}
+
+/// Slots and resources [`fenced_on`] holds until `crate::host::retire` lets them go.
+struct Fenced {
+    slots: Vec<u32>,
+    /// Let go with it.
+    #[allow(dead_code)]
+    resources: Vec<ID3D12Resource>,
+}
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Fenced {}
+
+impl Drop for Fenced {
+    fn drop(&mut self) {
+        if let Some(heap) = heap()
+            && !self.slots.is_empty()
+        {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
         }
     }
 }
@@ -810,6 +855,9 @@ struct Entry {
     /// Of an entry of [`PLACED_TABLE`]: the generation it is given out at
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
+    /// In a [`LISTED`] list (`LARP_KEPT_LIST_SWEEP=1`): set by `put_kept`,
+    /// cleared when the sweep lets it go, both under `kept`.
+    listed: AtomicBool,
 }
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
@@ -835,6 +883,23 @@ static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
 /// views of placed textures and of mip handles, views of the pieces of
 /// streamed buffers), by the number their records carry ([`named`]).
 static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+/// With `LARP_KEPT_LIST_SWEEP=1`, the entries that hold a kept view, by
+/// table (0 [`TABLE`], 1 [`PLACED_TABLE`]): [`sweep`] walks these instead
+/// of every entry of every page made.
+static LISTED: [Mutex<Vec<u32>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+
+/// `LARP_KEPT_LIST_SWEEP=1` (off by default, read once): [`sweep`] walks
+/// [`LISTED`]. Ported from GIMZZY's guide fixes (2026-12-07).
+fn kept_list_sweep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_KEPT_LIST_SWEEP");
+        if on {
+            tracing::info!("LARP_KEPT_LIST_SWEEP=1: the kept-view sweep walks a list of entries with views (GIMZZY)");
+        }
+        on
+    })
+}
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
@@ -1444,14 +1509,26 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
-/// this returns, and the caller retires it ([`retire`]).
-fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+/// this returns, and the caller retires it ([`retire`]). `list` and `i`:
+/// its table ([`LISTED`]) and index.
+fn put_kept(
+    e: &Entry,
+    held: &mut Option<Arc<Kept>>,
+    kept: &Arc<Kept>,
+    new: u64,
+    now: u64,
+    list: usize,
+    i: u32,
+) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
     let was = e.key.swap(new, AcqRel);
     if was != 0 && was != new {
         moved_now();
+    }
+    if kept_list_sweep() && !e.listed.swap(true, Relaxed) {
+        LISTED[list].lock().unwrap_or_else(|e| e.into_inner()).push(i);
     }
     old
 }
@@ -1515,7 +1592,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(e, &mut held, &kept, new, now, 0, i)
     };
     drop(held);
     if let Some(old) = old {
@@ -1595,7 +1672,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(e, &mut held, &kept, new, now, 1, i)
     };
     drop(held);
     if let Some(old) = old {
@@ -1719,6 +1796,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
 
 /// Makes `view`'s host view in a staging slot, as a kept view of record
 /// words `key`; what the list's entry is instead if it cannot.
+#[allow(clippy::result_large_err)] // `Got` hands the view back by value; boxing it allocates on every refusal
 fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     let Some(heap) = heap() else {
         count(N::Direct);
@@ -1824,6 +1902,17 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         texture,
         used: AtomicU64::new(0),
     }))
+}
+
+/// (`LARP_VIEW_SHAPES`, `super::setnames`) Whether `view`, a placed buffer
+/// view, lies in the title's graphics heap (per-frame memory, as [`carry`]
+/// makes its slot). From larp frontier RC1 (after cnf-extras by MackarelGhost).
+pub(super) fn per_frame(view: &View) -> bool {
+    let Some((start, end)) = range(view) else { return false };
+    with_mine(|m| {
+        m.begin();
+        within(&m.heap, start, end)
+    })
 }
 
 /// At the title's making of `view`, a placed view whose record words are
@@ -1972,6 +2061,7 @@ impl Mine {
     /// Makes `view`, a placed buffer view of per-frame memory `range`, in a
     /// slot of the thread's set: it and its place in the set; what the
     /// list's entry is instead if it cannot.
+    #[allow(clippy::result_large_err)] // `Got` hands the view back by value; boxing it allocates on every refusal
     fn frame(&mut self, heap: &Heap, view: View, range: (u64, u64)) -> Result<(Arc<Framed>, u32), Got> {
         let Some(slot) = self.slot(heap) else {
             count(N::Direct);
@@ -2070,6 +2160,13 @@ pub(crate) fn forgot(i: u32, generation: u32) {
     }
 }
 
+/// Whether a list's kept view answers for entry `i` of the views' table at
+/// `generation` (`super::Views`: such an entry is in use and is not aged
+/// out). Loads alone; called under the views' lock, as [`forgot`] is.
+pub(crate) fn holds(i: u32, generation: u32) -> bool {
+    entry_made(i).is_some_and(|e| answers(e.key.load(Acquire), generation))
+}
+
 /// Whether `view` is one the title made of no resource: a null view of its
 /// own. It keeps one for each kind of view a shader declares (shader and
 /// unordered views of 1D, 2D, cube or 2D array, and 3D textures and of
@@ -2129,38 +2226,54 @@ pub(crate) fn sweep() {
         return;
     }
     let now = frame + 1;
-    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
+    let listed = kept_list_sweep();
+    let tables = [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)];
+    for (list, (table, ranged, let_go)) in tables.into_iter().enumerate() {
+        // Entry `i`: whether it is still to be looked at (a [`LISTED`] list).
+        let visit = |i: u32, e: &Entry| -> bool {
+            let used = e.used.load(Relaxed);
+            // (Listed with no use: let go below, so it leaves the list under its lock.)
+            if used == 0 && !listed {
+                return true;
+            }
+            let key = e.key.load(Acquire);
+            if used != 0 && key != 0 {
+                if used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err() {
+                    return true;
+                }
+                moved_now();
+            }
+            // (Busy: a making; looked at again next time.)
+            let Ok(mut held) = e.kept.try_lock() else { return true };
+            if e.key.load(Acquire) != 0 {
+                return true;
+            }
+            e.used.store(0, Relaxed);
+            // Its key cleared, then its place: it answers no more, and
+            // ends.
+            e.view.store(std::ptr::null_mut(), Release);
+            if let Some(kept) = held.take() {
+                count(let_go);
+                retire(Ended::Kept(kept));
+            }
+            // Under the entry's lock: a making of it inserts its range so.
+            if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                ranged.remove(i);
+            }
+            // Under the entry's lock too, as `put_kept` sets it.
+            e.listed.store(false, Relaxed);
+            false
+        };
+        if listed {
+            let ids = std::mem::take(&mut *LISTED[list].lock().unwrap_or_else(|e| e.into_inner()));
+            let still: Vec<u32> = ids.into_iter().filter(|&i| table.made(i).is_some_and(|e| visit(i, e))).collect();
+            LISTED[list].lock().unwrap_or_else(|e| e.into_inner()).extend(still);
+            continue;
+        }
         for (p, page) in table.0.iter().enumerate() {
             let Some(page) = page.get() else { continue };
             for (n, e) in page.iter().enumerate() {
-                let used = e.used.load(Relaxed);
-                if used == 0 {
-                    continue;
-                }
-                let key = e.key.load(Acquire);
-                if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
-                    continue;
-                }
-                if key != 0 {
-                    moved_now();
-                }
-                // (Busy: a making; looked at again next time.)
-                let Ok(mut held) = e.kept.try_lock() else { continue };
-                if e.key.load(Acquire) != 0 {
-                    continue;
-                }
-                e.used.store(0, Relaxed);
-                // Its key cleared, then its place: it answers no more, and
-                // ends.
-                e.view.store(std::ptr::null_mut(), Release);
-                if let Some(kept) = held.take() {
-                    count(let_go);
-                    retire(Ended::Kept(kept));
-                }
-                // Under the entry's lock: a making of it inserts its range so.
-                if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    ranged.remove((p * PAGE + n) as u32);
-                }
+                visit((p * PAGE + n) as u32, e);
             }
         }
     }

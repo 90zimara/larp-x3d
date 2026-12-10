@@ -33,6 +33,9 @@ pub struct MenuRow {
     pub value: String,
     /// The value can be stepped (arrows shown).
     pub arrows: bool,
+    /// The row can do nothing as the other rows stand: why, in a few words beside its label; the
+    /// row is drawn greyed out.
+    pub idle: Option<String>,
 }
 
 /// The pad whose prompts the bar shows.
@@ -52,6 +55,8 @@ pub struct Menu {
     pub title: String,
     pub hint: String,
     pub rows: Vec<MenuRow>,
+    /// A line after the last row (empty: none), in ash: that a player's run hides rows of the page.
+    pub footnote: String,
     pub selected: usize,
     /// The first row shown.
     pub top: usize,
@@ -112,10 +117,12 @@ pub(crate) fn row_box(slot: usize) -> [f32; 4] {
     [ROW_LEFT, top, ROW_RIGHT, top + ROW_H]
 }
 
-/// The box of page `i`'s tab in the rail, in the frame's units.
-pub(crate) fn tab_box(i: usize) -> [f32; 4] {
-    let top = TAB_TOP + i as f32 * TAB_H;
-    [0.0, top, RAIL, top + TAB_H]
+/// The box of page `i` of `n`'s tab in the rail, in the frame's units: tabs closer together when
+/// more than ten pages would run past the rail (a developer's run with the Controls page).
+pub(crate) fn tab_box(i: usize, n: usize) -> [f32; 4] {
+    let h = TAB_H.min((PROMPTS_TOP - TAB_TOP) / n.max(1) as f32);
+    let top = TAB_TOP + i as f32 * h;
+    [0.0, top, RAIL, top + h]
 }
 
 /// The panel for `menu` on an output `width` x `height`; `None` without fonts.
@@ -148,7 +155,7 @@ pub(crate) fn raster(menu: &Menu, width: u32, height: u32) -> Option<Picture> {
     // The rail of pages.
     p.fill(px(RAIL), px(HEADER), px(RAIL) + line, px(PROMPTS_TOP), DIVIDER, 1.0);
     for (i, name) in menu.pages.iter().enumerate() {
-        let [l, t, r, b] = tab_box(i);
+        let [l, t, r, b] = tab_box(i, menu.pages.len());
         let on = i == menu.page;
         if on {
             p.fill(px(l), px(t), px(r), px(b), EMBER, 0.12);
@@ -167,7 +174,15 @@ pub(crate) fn raster(menu: &Menu, width: u32, height: u32) -> Option<Picture> {
     // The rows shown.
     for slot in 0..VISIBLE_ROWS {
         let i = menu.top + slot;
-        let Some(row) = menu.rows.get(i) else { break };
+        let Some(row) = menu.rows.get(i) else {
+            // The footnote in the slot after the last row.
+            if i == menu.rows.len() && !menu.footnote.is_empty() {
+                let [l, t, r, b] = row_box(slot);
+                let note = text::fit(Face::Body, px(13.0), &menu.footnote, 0.0, px(r - l - 30.0));
+                p.text(Face::Body, px(13.0), px(l + 15.0), mid(Face::Body, 13.0, t, b), &note, ASH, 0.0);
+            }
+            break;
+        };
         let [l, t, r, b] = row_box(slot);
         let on = i == menu.selected;
         if on {
@@ -179,7 +194,7 @@ pub(crate) fn raster(menu: &Menu, width: u32, height: u32) -> Option<Picture> {
         // The label, then its tags, as far as the value's arrow.
         let room = px(value_left - ARROW_W - 8.0);
         let label = text::fit(Face::Body, px(16.0), &row.label, 0.0, room - px(l + 15.0));
-        let mut x = p.text(Face::Body, px(16.0), px(l + 15.0), mid(Face::Body, 16.0, t, b), &label, BONE, 0.0);
+        let mut x = p.text(Face::Body, px(16.0), px(l + 15.0), mid(Face::Body, 16.0, t, b), &label, if row.idle.is_some() { ASH } else { BONE }, 0.0);
         for tag in &row.tags {
             let (word, colour) = match tag {
                 Tag::Restart => ("RESTART", PINK),
@@ -198,6 +213,13 @@ pub(crate) fn raster(menu: &Menu, width: u32, height: u32) -> Option<Picture> {
             p.fill(bx1 - line, by0, bx1, by1, colour, 1.0);
             p.text(Face::Title, px(11.0), bx0 + px(6.0), mid(Face::Title, 11.0, t, b), word, colour, 0.06);
             x = bx1;
+        }
+        // Why a greyed-out row does nothing, as far as the room goes.
+        if let Some(why) = &row.idle
+            && room - x > px(40.0)
+        {
+            let why = text::fit(Face::Body, px(13.0), why, 0.0, room - x - px(10.0));
+            p.text(Face::Body, px(13.0), x + px(10.0), mid(Face::Body, 13.0, t, b), &why, ASH, 0.0);
         }
         // ◀ value ▶
         let editing = on && menu.editing;
@@ -223,7 +245,7 @@ pub(crate) fn raster(menu: &Menu, width: u32, height: u32) -> Option<Picture> {
     if menu.top > 0 {
         p.polygon(&tri(W - 8.0, ROWS_TOP + 8.0, true), EMBER, 1.0);
     }
-    if menu.top + VISIBLE_ROWS < menu.rows.len() {
+    if menu.top + VISIBLE_ROWS < menu.rows.len() + usize::from(!menu.footnote.is_empty()) {
         p.polygon(&tri(W - 8.0, DESC_TOP - 16.0, false), EMBER, 1.0);
     }
 
@@ -353,7 +375,9 @@ mod tests {
 
     #[test]
     fn rows_tabs_and_description_fit_between_the_header_and_the_prompts() {
-        assert!(tab_box(0)[1] >= HEADER && tab_box(7)[3] <= PROMPTS_TOP, "eight pages fit the rail");
+        assert!(tab_box(0, 10)[1] >= HEADER && tab_box(9, 10)[3] <= PROMPTS_TOP, "ten pages fit the rail");
+        assert_eq!(tab_box(9, 10), tab_box(9, 3), "ten or fewer keep their height");
+        assert!(tab_box(10, 11)[3] <= PROMPTS_TOP + 0.01 && tab_box(10, 11)[3] - tab_box(10, 11)[1] > 40.0, "eleven fit too");
         assert!(row_box(0)[1] > 118.0, "the first row is under the page's title");
         assert!(row_box(VISIBLE_ROWS - 1)[3] < DESC_TOP);
         // The description: a heading, ABOUT_LINES lines of 21 and the status line above the prompts.
@@ -381,8 +405,9 @@ mod tests {
             title: "Display".into(),
             hint: "Output and frame pacing".into(),
             rows: (0..9)
-                .map(|i| MenuRow { label: format!("Row {i}"), tags: vec![Tag::Restart, Tag::Untested], value: "default (title)".into(), arrows: i != 3 })
+                .map(|i| MenuRow { label: format!("Row {i}"), tags: vec![Tag::Restart, Tag::Untested], value: "default (title)".into(), arrows: i != 3, idle: (i == 3).then(|| "needs an upscaler".into()) })
                 .collect(),
+            footnote: "Some settings are hidden: DEV=1 in the launcher's Further switches shows all.".into(),
             selected: 2,
             top: 1,
             editing: true,
@@ -403,6 +428,9 @@ mod tests {
             assert!(p.pixels.iter().any(|c| c[0] > 240 && c[1] < 110 && c[2] < 60));
             assert!(p.pixels.iter().any(|c| c[0] > 230 && c[1] > 225 && c[2] > 220));
         }
+        // A short page: its footnote lands in the slot after its last row.
+        let short = Menu { rows: menu.rows[..3].to_vec(), selected: 0, top: 0, ..menu };
+        assert!(raster(&short, 2560, 1440).is_some());
     }
 }
 
@@ -442,7 +470,7 @@ mod preview {
     #[ignore]
     fn preview() {
         let Some(dir) = std::env::var_os("LARP_OVERLAY_PREVIEW").map(std::path::PathBuf::from) else { return };
-        let row = |label: &str, tags: Vec<Tag>, value: &str, arrows: bool| MenuRow { label: label.into(), tags, value: value.into(), arrows };
+        let row = |label: &str, tags: Vec<Tag>, value: &str, arrows: bool| MenuRow { label: label.into(), tags, value: value.into(), arrows, idle: None };
         let menu = Menu {
             version: "1.2.4".into(),
             pages: ["Display", "Upscaling", "Ray tracing", "Detail", "Frame generation", "Controller", "Performance overlay", "About"]
@@ -460,6 +488,7 @@ mod preview {
                 row("Sharpening strength (adv.)", vec![Tag::Restart, Tag::Untested], "title (0.5)", true),
                 row("Texture detail", vec![], "full", true),
             ],
+            footnote: "Some settings are hidden: DEV=1 in the launcher's Further switches shows all.".into(),
             selected: 1,
             top: 0,
             editing: true,

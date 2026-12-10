@@ -22,7 +22,7 @@
 //! accelerate action; here it is the pad's right trigger after its dead zone
 //! (pad +0x4c), the trigger the notch is shown on.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// The producer's call in its caller `0x140d1ab40`, and the producer.
 const CALL_SITE: usize = 0xd1_ab6a;
@@ -67,6 +67,32 @@ static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
 /// pad connects or disconnects after startup).
 pub fn set_active(on: bool) {
     ACTIVE.store(on, Ordering::Relaxed);
+}
+
+/// The PS5's "Adaptive Speed Limiter" (F10's `ds_speed_limiter`, on by default; StrangerIX): off,
+/// the notch's source is turned off as the Xbox build leaves it.
+static LIMITER: AtomicBool = AtomicBool::new(true);
+
+/// Turns the speed limiter (the notch) on or off, live.
+pub fn set_speed_limiter(on: bool) {
+    LIMITER.store(on, Ordering::Relaxed);
+}
+
+/// When the player was last seen in a vehicle (ms since [`START`], 0 never), and its class.
+static SEEN_MS: AtomicU64 = AtomicU64::new(0);
+static SEEN_CLASS: AtomicU8 = AtomicU8::new(0);
+static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+fn now_ms() -> u64 {
+    START.elapsed().as_millis() as u64 + 1
+}
+
+/// The class of the vehicle the player is in (vehicle+250: 0 car, 1 plane, 5 bicycle, 7 motorbike,
+/// 9 boat), when the title's per-frame vehicle producer saw one in the last 300 ms while the notch
+/// is active; `None` on foot (StrangerIX).
+pub fn vehicle() -> Option<u8> {
+    let seen = SEEN_MS.load(Ordering::Relaxed);
+    (seen != 0 && now_ms().saturating_sub(seen) < 300).then(|| SEEN_CLASS.load(Ordering::Relaxed))
 }
 
 /// Records the pad object the title hands its effect handler.
@@ -151,6 +177,8 @@ unsafe fn notch(owner: usize, player: usize) {
             return;
         }
         let class = *((vehicle + 250) as *const u8);
+        SEEN_CLASS.store(class, Ordering::Relaxed);
+        SEEN_MS.store(now_ms(), Ordering::Relaxed);
         if class == 8 {
             return;
         }
@@ -170,7 +198,7 @@ unsafe fn notch(owner: usize, player: usize) {
         };
         let throttle = throttle();
         let mut recorded = f32::from_bits(RECORDED.load(Ordering::Relaxed));
-        let apply = decide(class, gate && flagged, geared, throttle, &mut recorded);
+        let apply = decide(class, gate && flagged, geared, throttle, &mut recorded) && LIMITER.load(Ordering::Relaxed);
         RECORDED.store(recorded.to_bits(), Ordering::Relaxed);
 
         let registry = owner + 704;
