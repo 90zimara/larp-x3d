@@ -82,7 +82,7 @@ param(
     [string]$ConsoleKind = 'series-x',
     [switch]$SubmitTimes,    # LARP_SUBMIT_TIMES=1 (the submit-zone lines; not in the launcher's runs)
     [string]$CaptureExe = '',
-    [double[]]$CaptureAt = @(0.25, 0.75),
+    [double[]]$CaptureAt = @(),   # fractions of the scored window; default still 0.25 0.75, pan 0.25, +8 s, 0.95
     [string]$OutRoot = '',
     # Past the title's "press a button" screen: pad A (Cross) through LARP_INPUT_SCRIPT, every
     # PressEveryS from PressFromS to PressUntilS after the title gets its input back (the script's
@@ -306,6 +306,11 @@ function Resolve-Exe([string]$exe) { if ([IO.Path]::IsPathRooted($exe)) { $exe }
 foreach ($a in $Arms.Values) { if ($a.Exe -and -not (Test-Path (Resolve-Exe $a.Exe))) { throw "missing $($a.Exe)" } }
 if ($CaptureExe -and -not (Test-Path -PathType Leaf $CaptureExe)) { throw "capture tool not found: $CaptureExe" }
 if ($CaptureExe) { New-Item -ItemType Directory -Force $CapDir | Out-Null }
+if (-not $CaptureAt.Count) {
+    # Pan: two pictures a quarter turn apart (not a whole turn: they would look alike) and one near the end,
+    # so the pictures show the camera still turning.
+    $CaptureAt = if ($Scene -eq 'pan') { @(0.25, [Math]::Min(0.9, 0.25 + 8.0 / $MeasureS), 0.95) } else { @(0.25, 0.75) }
+}
 
 # The data folder: a snapshot (the check at the end), and the bench's copy with the cap raised.
 Copy-Item -Recurse $Data $Snap
