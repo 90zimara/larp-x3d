@@ -1,0 +1,16 @@
+name: Feature request
+description: An idea for something new or better.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: The idea
+      description: What you'd like and why it helps.
+    validations:
+      required: true
+  - type: textarea
+    id: source
+    attributes:
+      label: Existing code or projects
+      description: If another project already does this, link it and name its licence (we can only use GPL-3.0-compatible code, with credit).

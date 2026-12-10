@@ -1,0 +1,60 @@
+name: Bug report
+description: Something looks wrong, crashes, stutters or doesn't work.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please read [AGENTS.md](../blob/main/AGENTS.md) first and search existing issues.
+        **No game files, saves from other people or download links.**
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The launcher's title bar or BUILD.txt.
+      placeholder: "1.3"
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: Your PC
+      description: Graphics card (and its memory), CPU, RAM, Windows version, display resolution and refresh rate.
+      placeholder: "RTX 4070 12 GB, Ryzen 7 7700, 32 GB, Windows 11, 2560x1440 165 Hz"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: What you see, when, and how often. What you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to make it happen
+      placeholder: |
+        1. Start the game with ...
+        2. Go to ...
+        3. ...
+  - type: textarea
+    id: files
+    attributes:
+      label: Bug report zip or log
+      description: |
+        Use the launcher's **Save a bug report** button and drop the zip here (it holds your newest log, settings and
+        PC details; no saves or game files). Without it, attach the newest larp-*.log from the launcher's logs folder.
+        Please attach files rather than pasting a whole log.
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: What you already tried
+      description: Settings changed, switches under Further switches, a fresh cache folder, an older version.
+  - type: textarea
+    id: shots
+    attributes:
+      label: Screenshots or video
+      description: For anything you can see.
