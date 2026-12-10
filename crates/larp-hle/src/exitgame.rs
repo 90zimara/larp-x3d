@@ -161,7 +161,12 @@ fn bind_exit(out: &mut [u8]) -> bool {
     if out.len() < EXIT_BINDING.len() || out.len() > LOOKED_AT {
         return false;
     }
-    let Some(at) = out.windows(EXIT_BINDING.len()).position(|w| w == EXIT_BINDING) else {
+    // One finder for the one pattern: a vectorised substring search instead of
+    // a `memcmp` at every offset of every inflated chunk (the first match, as
+    // `windows().position()` gave).
+    static FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(EXIT_BINDING));
+    let Some(at) = FINDER.find(out) else {
         return false;
     };
     out[at + NAME_AT..][..BOUND_TO.len()].copy_from_slice(BOUND_TO);
@@ -187,6 +192,100 @@ mod tests {
         // Already rewritten, or another file: left alone.
         assert!(!bind_exit(&mut read));
         assert!(!bind_exit(&mut b"nothing to see".to_vec()));
+    }
+
+    /// The search as it was before `memmem`: the reference the new one must match.
+    fn bind_exit_naive(out: &mut [u8]) -> bool {
+        if out.len() < EXIT_BINDING.len() || out.len() > LOOKED_AT {
+            return false;
+        }
+        let Some(at) = out.windows(EXIT_BINDING.len()).position(|w| w == EXIT_BINDING) else {
+            return false;
+        };
+        out[at + NAME_AT..][..BOUND_TO.len()].copy_from_slice(BOUND_TO);
+        true
+    }
+
+    /// xorshift64*: deterministic bytes without a dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        /// Mostly bytes of the pattern, so near misses are common.
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len)
+                .map(|_| match self.below(4) {
+                    0 => self.next() as u8,
+                    _ => EXIT_BINDING[self.below(EXIT_BINDING.len())],
+                })
+                .collect()
+        }
+    }
+
+    fn agree(case: &[u8]) {
+        let (mut new, mut old) = (case.to_vec(), case.to_vec());
+        assert_eq!(bind_exit(&mut new), bind_exit_naive(&mut old), "len {}", case.len());
+        assert_eq!(new, old, "len {}", case.len());
+    }
+
+    #[test]
+    fn memmem_matches_the_naive_search() {
+        let n = EXIT_BINDING.len();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        // Sizes around the limits: shorter than the pattern, exactly it, the
+        // largest looked at and one past it.
+        for len in [0, 1, n - 1, n, n + 1, 2 * n - 1, 2 * n, LOOKED_AT - 1, LOOKED_AT, LOOKED_AT + 1] {
+            let base = rng.bytes(len);
+            agree(&base);
+            // The pattern at the start, at the end and both (first one wins).
+            if len >= n {
+                let mut at_start = base.clone();
+                at_start[..n].copy_from_slice(EXIT_BINDING);
+                agree(&at_start);
+                let mut at_end = base.clone();
+                at_end[len - n..].copy_from_slice(EXIT_BINDING);
+                agree(&at_end);
+                let mut both = at_start.clone();
+                both[len - n..].copy_from_slice(EXIT_BINDING);
+                agree(&both);
+            }
+        }
+        // Random reads with 0-3 copies dropped in at random offsets, overlapping
+        // each other or cut short by a later copy, and truncated copies.
+        for _ in 0..3000 {
+            let len = match rng.below(3) {
+                0 => rng.below(4 * n),
+                1 => rng.below(LOOKED_AT + 2),
+                _ => LOOKED_AT - rng.below(2 * n),
+            };
+            let mut case = rng.bytes(len);
+            for _ in 0..rng.below(4) {
+                if len == 0 {
+                    break;
+                }
+                let at = rng.below(len);
+                let take = (len - at).min(n);
+                // Sometimes only a prefix of the pattern (a near miss).
+                let take = if rng.below(3) == 0 { rng.below(take + 1) } else { take };
+                case[at..at + take].copy_from_slice(&EXIT_BINDING[..take]);
+            }
+            agree(&case);
+        }
+        // A 64 KiB read without the pattern and one where it ends on the last byte.
+        let empty = vec![0u8; LOOKED_AT];
+        agree(&empty);
+        let mut last = empty.clone();
+        last[LOOKED_AT - n..].copy_from_slice(EXIT_BINDING);
+        agree(&last);
+        let mut copy = last.clone();
+        assert!(bind_exit(&mut copy));
     }
 
     #[test]

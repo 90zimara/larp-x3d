@@ -304,6 +304,7 @@ dependencies = [
  "larp-pe",
  "larp-tracy",
  "libdeflater",
+ "memchr",
  "opus-pure",
  "tracing",
  "windows",
