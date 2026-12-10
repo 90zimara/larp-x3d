@@ -36,6 +36,10 @@ Settings (optional): settings.ini values for the arm, written in each run's data
 picture setting (resolution, upscaler, upscaler_mode, texture_detail, frame_rate) is refused unless the arm is
 also "Diagnostic": true, which drops the DLSS render check for it and marks its runs (runs.json, the banco
 history) as a diagnosis, never a gain. An arms file may hold a single arm (an unscored look, e.g. LARP_CARD_TIMES).
+Hooks (optional, command lines run by cmd /c in the play folder): Antes just before each launch of the arm,
+Durante 5 s into the scored window, Despues after the game is stopped; -AlTerminar once in the series' finally.
+Antes or Despues ending with a code other than 0 marks the run invalid and stops the series (restoring as
+always); Durante's code other than 0 marks the run invalid and the series goes on. Their output is in runs.json.
 Without -ArmsFile, -Experiment names one of $Experiments below.
 
   { "A-base": { "Env": {} },
@@ -88,6 +92,7 @@ param(
     [string]$CaptureExe = '',
     [double[]]$CaptureAt = @(),   # fractions of the scored window; default still 0.25 0.75, pan 0.25, +8 s, 0.95
     [string]$OutRoot = '',
+    [string]$AlTerminar = '', # command line run in the series' finally, always (after the game is stopped)
     # Past the title's "press a button" screen: pad A (Cross) through LARP_INPUT_SCRIPT, every
     # PressEveryS from PressFromS to PressUntilS after the title gets its input back (the script's
     # warm+<s> steps: after "pipelines: every queued one is made, the title gets its input"; the
@@ -222,6 +227,7 @@ function Read-ArmsFile([string]$path) {
         if ($p.Value.Priority) { $arm.Priority = ([string]$p.Value.Priority).ToLowerInvariant() }
         if ($p.Value.Profile) { $arm.Profile = $true }
         if ($p.Value.Diagnostic) { $arm.Diagnostic = $true }
+        foreach ($h in @('Antes', 'Durante', 'Despues')) { if ($p.Value.$h) { $arm[$h] = [string]$p.Value.$h } }
         if ($p.Value.Settings) {
             $set = [ordered]@{}
             foreach ($e in $p.Value.Settings.PSObject.Properties) { $set[$e.Name.Trim()] = [string]$e.Value }
@@ -260,6 +266,12 @@ $RunData = Join-Path $Out 'data-run'
 New-Item -ItemType Directory -Force $Out | Out-Null
 $CapDir = Join-Path $Out 'captures'
 
+function Stop-AfterHook($cfg, [ref]$hooks) {
+    $hk = Invoke-Hook 'Despues' $cfg.Despues
+    if ($hk) { $hooks.Value += $hk; return $hk.code }
+    0
+}
+
 function Get-Game { Get-Process -Name larp -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Larp } }
 
 function Stop-Game {
@@ -296,6 +308,18 @@ function Test-RunLog([string]$log, [int]$PrioBase, [bool]$Diagnostic) {
     if ($txt -notmatch "(?m)^settings\s+\S+settings\.ini: .*\bframe_rate=$FrameRate\b") { $why += "settings line without frame_rate=$FrameRate" }
     if ($txt -notmatch "process class base $PrioBase\b") { $why += "no 'process class base $PrioBase'" }
     $why
+}
+
+function Invoke-Hook([string]$what, [string]$cmd) {
+    if (-not $cmd) { return $null }
+    $ErrorActionPreference = 'Continue'
+    Push-Location $Play
+    $said = ((& cmd.exe /d /c $cmd 2>&1 | ForEach-Object { "$_" }) -join ' | ').Trim()
+    $code = $LASTEXITCODE
+    Pop-Location
+    $ErrorActionPreference = 'Stop'
+    Write-Host "    hook ${what} (code $code): $said"
+    [pscustomobject]@{ hook = $what; command = $cmd; code = $code; said = $said }
 }
 
 function Save-Capture([string]$file, $game) {
@@ -450,6 +474,15 @@ try {
         $runCmd = Join-Path $Out ('{0:D2}-{1}.cmd' -f $n, $arm)
         Set-Content -Encoding ascii -Path $runCmd -Value $lines
 
+        $hooks = @()
+        $hk = Invoke-Hook 'Antes' $cfg.Antes
+        if ($hk) {
+            $hooks += $hk
+            if ($hk.code -ne 0) {
+                $results += [pscustomobject]@{ run = $n; slot = $job.slot; arm = $arm; log = $log; valid = $false; invalid = "hook Antes code $($hk.code)"; hooks = @($hooks) }
+                throw "hook Antes of $arm ended with code $($hk.code): $($hk.said); series stopped"
+            }
+        }
         Write-Host ("[slot {0}/{1}, run {2}] {3}: starting{4}" -f $job.slot, $order.Count, $n, $arm, $(if ($job.retry) { ' (retry)' } else { '' }))
         $start = Get-Date
         Start-Process -FilePath cmd.exe -ArgumentList '/d', '/c', "`"$runCmd`"" -WindowStyle Minimized | Out-Null
@@ -468,6 +501,7 @@ try {
         }
         if (-not $seen) {
             Stop-Game
+            if ((Stop-AfterHook $cfg ([ref]$hooks)) -ne 0) { throw "hook Despues of $arm failed; series stopped" }
             if (((Get-Date) - $start).TotalSeconds -lt 40) {
                 # Died at launch: a broken setup, not a flaky boot. Retrying would only burn time.
                 $tail = if (Test-Path $log) { (Get-Content $log -Tail 5) -join "`n" } else { '(no log)' }
@@ -487,6 +521,7 @@ try {
             Write-Host ("    warm-up: gameplay after {0:N0} s; 30 s more, not scored" -f ($seen - $start).TotalSeconds)
             Start-Sleep -Seconds 30
             Stop-Game
+            if ((Stop-AfterHook $cfg ([ref]$hooks)) -ne 0) { throw "hook Despues of $arm failed; series stopped" }
             Start-Sleep -Seconds 5
             continue
         }
@@ -508,6 +543,12 @@ try {
             Set-Content -Encoding ascii -Path $flag -Value (Get-Date).ToUniversalTime().ToString('o')
             Write-Host "    CPU sampling started ($profDir)"
         }
+        $durante = $null
+        if ($cfg.Durante) {
+            Wait-Until $from.AddSeconds(5)
+            $durante = Invoke-Hook 'Durante' $cfg.Durante
+            $hooks += $durante
+        }
         $caps = @()
         $k = 0
         foreach ($at in ($CaptureAt | Sort-Object)) {
@@ -522,12 +563,15 @@ try {
         $to = Get-Date
         $alive = [bool](Get-Game)
         Stop-Game
+        $despuesCode = Stop-AfterHook $cfg ([ref]$hooks)
         Start-Sleep -Seconds 2   # the log's last lines
-        $why = @(Test-RunLog $log $PrioBases[$prio] ([bool]$cfg.Diagnostic))
+        $why = @(Test-RunLog $log $PrioBases[$prio] ([bool]($cfg.Diagnostic -and $cfg.Settings)))
         $render = ''
         $rm = Select-String -Path $log -Pattern 'DLSS render (\d+x\d+) for' | Select-Object -Last 1
         if ($rm) { $render = $rm.Matches[0].Groups[1].Value }
         if (-not $alive) { $why += 'the game ended before the window closed' }
+        if ($durante -and $durante.code -ne 0) { $why += "hook Durante code $($durante.code): $($durante.said)" }
+        if ($despuesCode -ne 0) { $why += "hook Despues code $despuesCode" }
         if ($CaptureExe -and @($caps | Where-Object { $null -ne $_.luma -and $_.luma -ge 3 }).Count -lt $CaptureAt.Count) { Write-Warning "    run ${n}: some captures are missing or black" }
         if ($why.Count) { Write-Warning ("    run {0} INVALID: {1}" -f $n, ($why -join '; ')) }
         $results += [pscustomobject]@{
@@ -535,13 +579,15 @@ try {
             boot_s = [int]($seen - $start).TotalSeconds; hold_s = [int]($warm - $start).TotalSeconds; log = $log
             from = $from.ToUniversalTime().ToString('o'); to = $to.ToUniversalTime().ToString('o')
             scene = $Scene; cap = $FrameRate; priority = $prio; render = $render; diagnostic = [bool]$cfg.Diagnostic
-            settings = $(if ($cfg.Settings) { ($cfg.Settings.Keys | ForEach-Object { "$_=$($cfg.Settings[$_])" }) -join ' ' } else { '' }); exe = $(if ($cfg.Exe) { Resolve-Exe $cfg.Exe } else { '' }); profile = $profDir; valid = ($why.Count -eq 0); invalid = ($why -join '; '); captures = @($caps)
+            settings = $(if ($cfg.Settings) { ($cfg.Settings.Keys | ForEach-Object { "$_=$($cfg.Settings[$_])" }) -join ' ' } else { '' }); exe = $(if ($cfg.Exe) { Resolve-Exe $cfg.Exe } else { '' }); profile = $profDir; valid = ($why.Count -eq 0); invalid = ($why -join '; '); captures = @($caps); hooks = @($hooks)
         }
+        if ($despuesCode -ne 0) { throw "hook Despues of $arm ended with code $despuesCode; series stopped" }
         Start-Sleep -Seconds 5
     }
 }
 finally {
     Stop-Game
+    if ($AlTerminar) { $hk = Invoke-Hook 'AlTerminar' $AlTerminar; if ($hk.code -ne 0) { Write-Warning "the series' AlTerminar ended with code $($hk.code): $($hk.said)" } }
     Copy-Item -Force $keep $Larp
     if (Test-Path $RunData) { Remove-Item -Recurse -Force $RunData -ErrorAction SilentlyContinue }
     $diff = @(Compare-Hashes $DataHashes (Get-Hashes $Data))
