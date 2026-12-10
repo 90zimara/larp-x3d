@@ -570,6 +570,11 @@ try {
         $rm = Select-String -Path $log -Pattern 'DLSS render (\d+x\d+) for' | Select-Object -Last 1
         if ($rm) { $render = $rm.Matches[0].Groups[1].Value }
         if (-not $alive) { $why += 'the game ended before the window closed' }
+        # The game's window lost the focus between the launch and the end of the window (someone clicked
+        # elsewhere): the title runs slower then. Not scored; retried once at the end. Never taken back by force.
+        $lost = @(Select-String -Path $log -Pattern '^(?:\x1b\[\d+m)?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z.*input: focus lost' |
+            Where-Object { [datetime]::Parse($_.Matches[0].Groups[1].Value, $Inv, [System.Globalization.DateTimeStyles]::AssumeUniversal).ToUniversalTime() -le $to.ToUniversalTime() })
+        if ($lost.Count) { $why += "focus lost ($($lost.Count)x, first at $($lost[0].Matches[0].Groups[1].Value)Z)" }
         if ($durante -and $durante.code -ne 0) { $why += "hook Durante code $($durante.code): $($durante.said)" }
         if ($despuesCode -ne 0) { $why += "hook Despues code $despuesCode" }
         if ($CaptureExe -and @($caps | Where-Object { $null -ne $_.luma -and $_.luma -ge 3 }).Count -lt $CaptureAt.Count) { Write-Warning "    run ${n}: some captures are missing or black" }
@@ -579,9 +584,15 @@ try {
             boot_s = [int]($seen - $start).TotalSeconds; hold_s = [int]($warm - $start).TotalSeconds; log = $log
             from = $from.ToUniversalTime().ToString('o'); to = $to.ToUniversalTime().ToString('o')
             scene = $Scene; cap = $FrameRate; priority = $prio; render = $render; diagnostic = [bool]$cfg.Diagnostic
-            settings = $(if ($cfg.Settings) { ($cfg.Settings.Keys | ForEach-Object { "$_=$($cfg.Settings[$_])" }) -join ' ' } else { '' }); exe = $(if ($cfg.Exe) { Resolve-Exe $cfg.Exe } else { '' }); profile = $profDir; valid = ($why.Count -eq 0); invalid = ($why -join '; '); captures = @($caps); hooks = @($hooks)
+            settings = $(if ($cfg.Settings) { ($cfg.Settings.Keys | ForEach-Object { "$_=$($cfg.Settings[$_])" }) -join ' ' } else { '' }); exe = $(if ($cfg.Exe) { Resolve-Exe $cfg.Exe } else { '' }); profile = $profDir; valid = ($why.Count -eq 0); invalid = ($why -join '; '); focus_lost = [bool]$lost.Count; retry = [bool]$job.retry; captures = @($caps); hooks = @($hooks)
         }
         if ($despuesCode -ne 0) { throw "hook Despues of $arm ended with code $despuesCode; series stopped" }
+        if ($lost.Count) {
+            if (-not $job.retry) {
+                Write-Warning "$arm (slot $($job.slot)): the window lost the focus; retrying once at the end."
+                $queue.Enqueue(@{ arm = $arm; slot = $job.slot; retry = $true; warmup = $false })
+            } else { Write-Warning "$arm (slot $($job.slot)): the window lost the focus on the retry too. Slot dropped." }
+        }
         Start-Sleep -Seconds 5
     }
 }
