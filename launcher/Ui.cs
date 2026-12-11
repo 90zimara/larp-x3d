@@ -142,6 +142,7 @@ namespace Larp
         public Func<string, bool> Takes;   // a value outside Values the row also keeps (resolution's own WxH; null: none)
         public Func<string, string> Custom;   // asks for such a value when "custom" is picked: the new one, or null (kept)
         public string[] PlayerValues;   // with some values locked in a player's run: the ones it takes (null: every value)
+        public string Mode;     // the Controls page's mode it is shown in (Settings.ShownIn): "pad" for Controller only (null: either; Group.Keyboard's rows: Keyboard & Mouse only)
         public Opt(Group group, string key, string label, string otherwise, string[] values, string[] names, string hint)
         {
             Group = group; Key = key; Label = label; Otherwise = otherwise; Values = values; Names = names; Hint = hint;
@@ -1306,7 +1307,8 @@ namespace Larp
             int y = 0, n = 0;
             foreach (Opt o in options)
             {
-                Opt view = o.Shown(dev);
+                // A row of the other control mode (Settings.ShownIn) is not shown either.
+                Opt view = Settings.ShownIn(o, store) ? o.Shown(dev) : null;
                 Opt had = shown[o.Key];
                 if (view != null && (had == null || had.Values.Length != view.Values.Length))
                     Make(o, view, (MouseEventHandler)((Control)picks[o.Key]).Tag);
@@ -1362,7 +1364,8 @@ namespace Larp
         }
 
         // The rows greyed out or not again, after a row's Disabled changed (the Controls page, by the pad found),
-        // and shown or hidden again after Developer mode changed (a locked row: Opt.Shown).
+        // and shown or hidden again after Developer mode changed (a locked row: Opt.Shown) or the control mode did
+        // (Settings.ShownIn).
         public void Grey()
         {
             Lay();

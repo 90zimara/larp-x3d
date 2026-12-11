@@ -111,11 +111,15 @@ use crate::sparse::{Class, Span, Sparse};
 
 /// `LARP_RT_STRUCT_CACHE` (rehydrated structures kept by their inputs; GIMZZY's larp fork v3.0.0).
 mod cache;
+/// `LARP_RT_REHYDRATE_SLIM` (rehydrated structures compacted, copies of positions nothing reads
+/// left out; off by default).
+mod slim;
 
-/// The per-frame line of [`cache`] (every build; only with its switch), and of
-/// `LARP_ASYNC_RT_BUILD` (set at all).
+/// The per-frame line of [`cache`] (every build; only with its switch), the 5 s line of
+/// [`slim`] (only with its switch), and of `LARP_ASYNC_RT_BUILD` (set at all).
 pub(crate) fn log_switches(frames: f64) {
     cache::log(frames);
+    slim::log();
     let [sent, waited, inline, same, full] = ASIDE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let Some(on) = async_mode() else { return };
     let f = |n: u64| n as f64 / frames.max(1.0);
@@ -2130,6 +2134,9 @@ struct Job {
     /// Bottom level: its [`crate::rtbuilds::shape`] and [`crate::rtbuilds::inputs`].
     shape: u64,
     inputs: u64,
+    /// A rehydrate's bottom level built with `ALLOW_COMPACTION` beside the title's flags, to be
+    /// compacted once built (`LARP_RT_REHYDRATE_SLIM`, [`slim`]).
+    compact: bool,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -2298,6 +2305,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         }
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            job.compact = slim::compact_at_build(slim::slim().compact, job.top, job.flags);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2407,6 +2415,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        // A prebuilt source's range stays its own until the copy has run: its record may move
+        // to another range before then (`LARP_RT_REHYDRATE_SLIM`'s compaction) or end.
+        if let Some(lease) = &from.lease {
+            l.hold(Box::new(lease.clone()));
+        }
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -2549,6 +2562,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         posts: Vec::new(),
         shape: 0,
         inputs: 0,
+        compact: false,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -2638,7 +2652,8 @@ fn size_job(ready: &Ready, job: &mut Job) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let flags = job.flags | if job.compact { ALLOW_COMPACTION } else { 0 };
+    let inputs = host_inputs(job.top, flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
     if !job.top {
@@ -3173,6 +3188,10 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, then: impl FnOnce(&
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let l4 = &l.list7;
+    // (`LARP_RT_REHYDRATE_SLIM`: once a frame, the compactions of rehydrates built earlier)
+    if slim::slim().compact {
+        slim::compact_waiting(l);
+    }
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -3373,7 +3392,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
     // (one taken by a structure skipped below stays unused).
     let post = {
-        let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
+        let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0 || j.compact).count() as u64;
         (compactable > 0).then(|| post_build(compactable)).flatten()
     };
     let mut slots = 0u32;
@@ -3401,7 +3420,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
                 .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), (s.shape, s.flags, s.refits, s.inputs)));
-            let mut flags = job.flags;
+            let mut flags = job.flags | if job.compact { ALLOW_COMPACTION } else { 0 };
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
@@ -3531,6 +3550,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     // (the replacements read the triangle from the structure itself)
                     crate::posfetch::skipped(len, triangles);
                     None
+                } else if slim::skip_positions() {
+                    // (`LARP_RT_REHYDRATE_SLIM`: no replacement in use reads the copies)
+                    slim::positions_skipped(len);
+                    None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                     Some(own)
@@ -3558,6 +3581,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            // (`LARP_RT_REHYDRATE_SLIM`: a rehydrate built to be compacted waits for its size)
+            if job.compact
+                && !updating
+                && let (Some(lease), Some(post)) = (&lease, &compacted)
+            {
+                slim::wait(job.dest, lease, post);
+            }
             let refits = match (refitted, updating) {
                 (true, _) => standing.map_or(0, |s| s.2) + 1,
                 (false, true) => m.get(&job.dest).map_or(0, |s| s.refits),

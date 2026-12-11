@@ -2369,16 +2369,17 @@ extern "C" fn first_person_select() {
 /// (+0x5c7c855), and its per-frame consumer divides by it, so either would leave the setting
 /// ignored for the rest of the session. The check runs inside the settings manager update's
 /// condition, which the title asks every frame in the world; when that is not hooked, a thread
-/// every half second instead. `LARP_LOD_HOLD=0` leaves the title's value. Call before the title
-/// runs, after `settings`. larpcity/larp #1937 (deebsy).
+/// every half second instead. Off by default since 1.4, as in 1.2.4 (the title's own value wins):
+/// `LARP_LOD_HOLD=1` holds it. Call before the title runs, after `settings`. larpcity/larp #1937
+/// (deebsy).
 pub fn lod_scale(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the title's LOD start-up wins after it runs";
     let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
         tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
         return;
     };
-    if std::env::var_os("LARP_LOD_HOLD").is_some_and(|v| v == "0") {
-        tracing::info!("settings: object detail distance not held (LARP_LOD_HOLD=0): {WITHOUT}");
+    if !std::env::var_os("LARP_LOD_HOLD").is_some_and(|v| v == "1") {
+        tracing::info!("settings: object detail distance not held (as in 1.2.4; LARP_LOD_HOLD=1 holds it): {WITHOUT}");
         return;
     }
     larp_hle::settings::lod_scale_at(base + r.scale);

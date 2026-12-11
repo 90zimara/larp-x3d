@@ -7,17 +7,27 @@
 //! later loads the icon movie by name is answered with the copy's address;
 //! one that asks while the copy is still being drawn gets the original.
 //! Nothing else about a request changes.
+//!
+//! With `LARP_PROMPTS_LIVE` (on by default since 1.3.1, `=0` off; after larpcity/larp #3135, callmejaf) the copy
+//! carries every look, each under its own class names ([`super::with_alternates`]), and a
+//! second hook ([`class_lookup`], on the UI runtime's `getDefinition`) answers the title's
+//! lookup of an icon class with a live icon that holds all the looks and shows the one the
+//! device used last picks, so prompts already on screen, the HUD's too, switch at once.
+//! Without the switch that hook is not placed and the copies are as before.
 
 use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
-use super::{HookOffsets, Refusal, Style, font::Fonts};
+use super::{
+    Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Refusal, Style,
+    font::Fonts, icon_class, icon_number, with_alternates,
+};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -134,6 +144,26 @@ fn mode() -> Mode {
     STYLE.get().copied().unwrap_or(Mode::Fixed(Style::KeyCaps))
 }
 
+/// The look `mode` picks now: the fixed style, or in [`Mode::Auto`] key caps after the
+/// keyboard and mouse, else the pad's pictures (`None`: the title's own Xbox pictures).
+fn picked(mode: Mode) -> Option<Style> {
+    match mode {
+        Mode::Fixed(style) => Some(style),
+        Mode::Auto { .. } if larp_core::pad::keyboard_last() => Some(Style::KeyCaps),
+        Mode::Auto { pad } => auto_pad_style(larp_core::pad::pad_last_playstation(), pad),
+    }
+}
+
+/// Whether the live icons are served: set once the class lookup hook is placed
+/// (`LARP_PROMPTS_LIVE` and [`Mode::Auto`], [`class_lookup_wanted`]).
+static LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the class lookup hook is placed: unless `LARP_PROMPTS_LIVE=0`, and only
+/// for prompts that follow the device used last (fixed ones never change look).
+fn class_lookup_wanted(mode: Mode, live: bool) -> bool {
+    live && matches!(mode, Mode::Auto { .. })
+}
+
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
 static SERVED: AtomicBool = AtomicBool::new(false);
@@ -144,6 +174,7 @@ enum Warning {
     Unreadable,
     NothingDrawn,
     TooManyMovies,
+    NoAlternates,
 }
 
 static WARNED: AtomicU8 = AtomicU8::new(0);
@@ -176,12 +207,24 @@ struct Stored {
     original: Box<[u8]>,
 }
 
+/// A live copy of an icon movie (`LARP_PROMPTS_LIVE`): its own icon classes in the look
+/// `base` (`None`: the title's own), every look under its alternate classes, the key caps
+/// those of `set` showing `keys`.
+struct Combined {
+    original: Box<[u8]>,
+    base: Option<Style>,
+    set: usize,
+    keys: SetKeys,
+    movie: &'static [u8],
+}
+
 /// The redrawn movies, one per distinct original; icon movies that could
-/// not be redrawn; and where the store keeps each original. A redrawn movie
-/// is never freed: the title may read it for as long as it runs.
+/// not be redrawn; the live copies; and where the store keeps each original.
+/// A redrawn movie is never freed: the title may read it for as long as it runs.
 struct Kept {
     drawn: Vec<Drawn>,
     refused: Vec<(Box<[u8]>, Style, usize, SetKeys)>,
+    combined: Vec<Combined>,
     stored: Vec<Stored>,
 }
 
@@ -190,6 +233,7 @@ struct Kept {
 static KEPT: Mutex<Kept> = Mutex::new(Kept {
     drawn: Vec::new(),
     refused: Vec::new(),
+    combined: Vec::new(),
     stored: Vec::new(),
 });
 
@@ -228,14 +272,54 @@ pub unsafe fn install(
 /// [`install`], with the icons following the input used last: key caps
 /// after the keyboard or mouse, `pad` (`None`: the title's own Xbox
 /// pictures) after a pad, for every movie that loads the icon movie from
-/// then on.
+/// then on. With `live` (`LARP_PROMPTS_LIVE`) the class lookup hook is placed
+/// too, and prompts already on screen switch as well; without it, it is not.
 ///
 /// # Safety
 ///
 /// As [`install`].
-pub unsafe fn install_auto(image: &LoadedImage, offsets: HookOffsets, pad: Option<Style>) -> Result<(), Refused> {
+pub unsafe fn install_auto(
+    image: &LoadedImage,
+    offsets: HookOffsets,
+    pad: Option<Style>,
+    live: bool,
+) -> Result<(), Refused> {
+    let mode = Mode::Auto { pad };
     // SAFETY: forwarded.
-    unsafe { place(image, offsets, Mode::Auto { pad }) }
+    unsafe { place(image, offsets, mode) }?;
+    if class_lookup_wanted(mode, live) {
+        // SAFETY: forwarded; the movie hook is placed.
+        unsafe { place_class_lookup(image, offsets) };
+    }
+    Ok(())
+}
+
+/// Places [`class_lookup`] on the UI runtime's `getDefinition`, and serves the live
+/// copies once it is. Logs and leaves the prompts as without `LARP_PROMPTS_LIVE` when it
+/// cannot be placed (another build's code, or another hook there first).
+///
+/// # Safety
+///
+/// As [`install`].
+unsafe fn place_class_lookup(image: &LoadedImage, offsets: HookOffsets) {
+    let lookup = class_lookup as ClassLookup as usize;
+    let placed = image.code_address(offsets.class_lookup.0).map_err(|e| e.to_string()).and_then(|at| {
+        // SAFETY: the start of the lookup in the build the offsets belong to, whose first
+        // bytes are checked against the entry, which holds whole instructions with no
+        // relative operand; no title thread runs, per the caller.
+        unsafe { larp_loader::detour(at, offsets.class_lookup_entry, &[], lookup, &CLASS_LOOKUP) }
+            .map_err(|e| e.to_string())
+    });
+    match placed {
+        Ok(()) => {
+            LIVE.store(true, Ordering::Release);
+            tracing::info!("prompts: live icons (LARP_PROMPTS_LIVE): prompts on screen follow the device used last");
+        }
+        Err(error) => tracing::warn!(
+            %error,
+            "prompts: LARP_PROMPTS_LIVE: the class lookup hook was not placed; prompts change look only when their part loads again"
+        ),
+    }
 }
 
 /// # Safety
@@ -472,11 +556,22 @@ unsafe fn keep(memory: &InMemory) {
 /// The redrawn copy of the movie the store keeps at `memory` for the input
 /// used last ([`Mode`]) and, for key caps, the keyboard's situation now; `None`: the title's own.
 fn served(memory: &InMemory) -> Option<&'static [u8]> {
-    let style = match mode() {
-        Mode::Fixed(style) => style,
-        Mode::Auto { .. } if larp_core::pad::keyboard_last() => Style::KeyCaps,
-        Mode::Auto { pad } => auto_pad_style(larp_core::pad::pad_last_playstation(), pad)?,
-    };
+    served_as(memory, mode(), LIVE.load(Ordering::Acquire))
+}
+
+/// [`served`] for `mode`, the live copy when `live`.
+fn served_as(memory: &InMemory, mode: Mode, live: bool) -> Option<&'static [u8]> {
+    let picked = picked(mode);
+    if live {
+        let original = kept()
+            .stored
+            .iter()
+            .find(|stored| stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len)?
+            .original
+            .clone();
+        return live_copy(original, picked);
+    }
+    let style = picked?;
     let original = kept()
         .stored
         .iter()
@@ -554,15 +649,200 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     }
 }
 
+/// The live copy of `original` (`LARP_PROMPTS_LIVE`): its own icon classes in the look
+/// `picked` (the title's own when that look could not be drawn), every look under its
+/// alternate classes, and the live icons that show the look picked frame by frame. The
+/// key-cap look is ours, drawn for the keyboard's situation now with the keys bound there
+/// ([`set_for`]). `None` where [`served`] without the switch would answer the title's own.
+fn live_copy(original: Box<[u8]>, picked: Option<Style>) -> Option<&'static [u8]> {
+    let (set, keys) = set_for(Style::KeyCaps);
+    let caps = redrawn(original.clone(), Style::KeyCaps, (set, keys.clone()));
+    let symbols = redrawn(original.clone(), Style::PlayStation, set_for(Style::PlayStation));
+    let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own_movie(&original))];
+    looks.extend(caps.map(|movie| (Some(Style::KeyCaps), movie)));
+    looks.extend(symbols.map(|movie| (Some(Style::PlayStation), movie)));
+    if looks.len() < 2 {
+        // Nothing drawn: no other look to switch to.
+        return None;
+    }
+    let &(base, base_movie) = looks.iter().find(|(style, _)| *style == picked).unwrap_or(&looks[0]);
+    // As without the switch when the copy cannot be made: the look picked, or the title's own.
+    combined(&original, base, (set, keys), base_movie, &looks).or(base.map(|_| base_movie))
+}
+
+/// The copy of `original` served when its own icon classes show `base`: that look
+/// (`base_movie`) with every look of `looks` exported under its alternate classes; made
+/// once for each distinct original, base and key-cap set. `None` when it cannot be made,
+/// or the cache is full.
+fn combined(
+    original: &[u8],
+    base: Option<Style>,
+    (set, keys): (usize, SetKeys),
+    base_movie: &'static [u8],
+    looks: &[(Option<Style>, &[u8])],
+) -> Option<&'static [u8]> {
+    let made_before = |kept: &Kept| {
+        kept.combined
+            .iter()
+            .find(|made| made.base == base && made.set == set && made.keys == keys && *made.original == *original)
+            .map(|made| made.movie)
+    };
+    {
+        let kept = kept();
+        if let Some(movie) = made_before(&kept) {
+            return Some(movie);
+        }
+        if kept.combined.len() >= MOST_DRAWN {
+            drop(kept);
+            warn_once(Warning::TooManyMovies);
+            return None;
+        }
+    }
+    let Ok((movie, exported)) = with_alternates(base_movie, looks) else {
+        warn_once(Warning::NoAlternates);
+        return None;
+    };
+    let mut kept = kept();
+    if let Some(movie) = made_before(&kept) {
+        return Some(movie);
+    }
+    let movie: &'static [u8] = Box::leak(movie.into_boxed_slice());
+    kept.combined.push(Combined { original: original.into(), base, set, keys, movie });
+    drop(kept);
+    note_exported(&exported);
+    tracing::info!(
+        bytes = movie.len(),
+        set,
+        "prompts: the icon movie carries every look, for the prompts on screen to follow the device used last"
+    );
+    Some(movie)
+}
+
+/// The title's own icon movie, kept for as long as it runs: once for each distinct movie.
+fn own_movie(original: &[u8]) -> &'static [u8] {
+    static OWN: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
+    let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&movie) = own.iter().find(|&&movie| movie == original) {
+        return movie;
+    }
+    let movie: &'static [u8] = Box::leak(original.into());
+    if own.len() < MOST_DRAWN {
+        own.push(movie);
+    }
+    movie
+}
+
+/// Which icon numbers each look ([`look_index`]) is exported under in the live copies
+/// served, as bits; none until one is made.
+static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// A look's place in [`super::LOOKS`] and [`LOOK_MARKERS`].
+fn look_index(style: Option<Style>) -> usize {
+    match style {
+        None => 0,
+        Some(Style::KeyCaps) => 1,
+        Some(Style::PlayStation) => 2,
+    }
+}
+
+fn note_exported(exported: &[Exported]) {
+    for look in exported {
+        EXPORTED[look_index(look.style)].fetch_or(look.numbers, Ordering::Relaxed);
+    }
+}
+
+/// The live class name of each icon number, made once.
+fn live_names() -> &'static [Box<[u8]>] {
+    static NAMES: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
+    NAMES.get_or_init(|| (0..u64::BITS).map(|number| icon_class(LIVE_PLATFORM, number).into_boxed_slice()).collect())
+}
+
+/// The class to look up in place of `name`, with the look picked now ([`picked`]).
+fn redirected(name: &[u8]) -> Option<&'static [u8]> {
+    redirected_for(name, picked(mode()))
+}
+
+/// The class to look up in place of `name` with `picked` the look picked now: an icon
+/// class of the title's becomes that icon's live class, which shows every look, when a
+/// live copy served exports it; the live icons' probe becomes the marker of `picked`.
+fn redirected_for(name: &[u8], picked: Option<Style>) -> Option<&'static [u8]> {
+    if name == LOOK_PROBE {
+        return Some(LOOK_MARKERS[look_index(picked)]);
+    }
+    name.strip_prefix(ICON_CLASS)?;
+    let number = icon_number(name).filter(|&number| number < u64::BITS)?;
+    let exported = EXPORTED.iter().fold(0, |all, look| all | look.load(Ordering::Relaxed));
+    if exported & (1 << number) == 0 {
+        return None;
+    }
+    live_names().get(usize::try_from(number).ok()?).map(|name| &**name)
+}
+
+/// `ApplicationDomain.getDefinition` as it was; 0 while the hook is not placed.
+static CLASS_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+
+type ClassLookup = unsafe extern "system" fn(usize, usize, *mut u32, *const u8, u32);
+
+/// A UI runtime value, as the lookup answers: its kind in the low 5 bits of
+/// the first word, an object's pointer at +0x10.
+const VALUE_KIND_MASK: u32 = 0x1F;
+const VALUE_OBJECT: u32 = 0xC;
+const VALUE_OBJECT_OFFSET_WORDS: usize = 4;
+
+/// Whether the lookup's answer at `out` is a class it found: an object
+/// with a pointer. Anything else (a null object, another kind of value)
+/// counts as not found.
+///
+/// # Safety
+/// `out` is null or points at a value of at least
+/// `VALUE_OBJECT_OFFSET_WORDS + 2` words.
+unsafe fn holds_object(out: *const u32) -> bool {
+    !out.is_null()
+        // SAFETY: a value of the caller's, readable as above.
+        && unsafe {
+            *out & VALUE_KIND_MASK == VALUE_OBJECT
+                && out.add(VALUE_OBJECT_OFFSET_WORDS).cast::<usize>().read_unaligned() != 0
+        }
+}
+
+/// In place of the UI runtime's `ApplicationDomain.getDefinition(name)`:
+/// an icon class of the title's is looked up as its live class ([`redirected`]);
+/// the title's own name when that lookup does not answer with a class
+/// ([`holds_object`]), as for a movie we did not serve.
+unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, name: *const u8, len: u32) {
+    // SAFETY: the function as it was, same signature, stored before the hook could be reached.
+    let original: ClassLookup = unsafe { std::mem::transmute(CLASS_LOOKUP.load(Ordering::Acquire)) };
+    let asked = (!out.is_null() && !name.is_null() && len > 0 && len <= 256)
+        // SAFETY: the caller's string data, `len` bytes long, alive for the call.
+        .then(|| unsafe { std::slice::from_raw_parts(name, len as usize) });
+    if let Some(alternate) = asked.and_then(redirected) {
+        // SAFETY: the title's arguments, with a name of ours that lives as
+        // long as the process.
+        unsafe { original(vm, domain, out, alternate.as_ptr(), alternate.len() as u32) };
+        // SAFETY: `out` is not null, and the lookup has just written its
+        // answer value there.
+        if unsafe { holds_object(out) } {
+            return;
+        }
+    }
+    // SAFETY: the title's own call.
+    unsafe { original(vm, domain, out, name, len) }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{CStr, c_char, c_void};
     use std::sync::Mutex;
 
     use super::super::fixtures::{icon_movie, known_icons};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use super::super::playstation::tests::title_like;
+    use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, icon_class};
     use super::{
-        InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, TITLE, Title,
-        UiString, UiText, address_text, auto_pad_style, movie_address,
+        CLASS_LOOKUP, EXPORTED, InMemory, LARGEST_MOVIE_BYTES, LIVE, Location, Mode, Request, TEXT_BUFFER_BYTES,
+        TITLE, Title, UiString, UiText, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, address_text, auto_pad_style,
+        class_lookup, class_lookup_wanted, holds_object, keep, movie_address, redirected_for, served_as,
     };
     use crate::prompts::Style;
 
@@ -766,5 +1046,139 @@ mod tests {
         assert_eq!(ask(0, &name, &replaced), [""; 0]);
         assert_eq!(ask(3, &name, &one), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
+    }
+
+    #[test]
+    fn without_the_switch_the_class_lookup_hook_is_not_placed() {
+        // LARP_PROMPTS_LIVE unset: never placed, whatever the prompts do.
+        assert!(!class_lookup_wanted(Mode::Auto { pad: None }, false));
+        assert!(!class_lookup_wanted(Mode::Auto { pad: Some(Style::PlayStation) }, false));
+        assert!(!class_lookup_wanted(Mode::Fixed(Style::KeyCaps), false));
+        // Fixed prompts never change look: not placed even when asked.
+        assert!(!class_lookup_wanted(Mode::Fixed(Style::PlayStation), true));
+        assert!(class_lookup_wanted(Mode::Auto { pad: None }, true));
+        // Nothing in the tests places it: the copies served are 1.3's.
+        assert!(!LIVE.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn live_copies_carry_every_look_and_icon_classes_lead_to_the_live_icons() {
+        let icons = title_like();
+        let text = format!("memory:${:016X},{},0:live-tag", icons.as_ptr().addr(), icons.len());
+        let memory = InMemory::parse(&text).unwrap();
+        // SAFETY: our own movie, alive for the call.
+        unsafe { keep(&memory) };
+
+        // Without the switch: 1.3's copies, our key caps or symbols, the title's own for Xbox.
+        let caps = served_as(&memory, Mode::Fixed(Style::KeyCaps), false).unwrap();
+        let symbols = served_as(&memory, Mode::Fixed(Style::PlayStation), false).unwrap();
+        // With it: a copy carrying every look, its own classes in the look picked.
+        let live_caps = served_as(&memory, Mode::Fixed(Style::KeyCaps), true).unwrap();
+        let live_symbols = served_as(&memory, Mode::Fixed(Style::PlayStation), true).unwrap();
+        assert!(live_caps.len() > caps.len() && live_symbols.len() > symbols.len());
+        assert_ne!(live_caps, live_symbols);
+        let again = served_as(&memory, Mode::Fixed(Style::KeyCaps), true).unwrap();
+        assert_eq!(again.as_ptr(), live_caps.as_ptr(), "made once");
+        // Its own classes show the look picked: our key-cap drawing's.
+        let base = larp_formats::gfx::Movie::parse(caps).unwrap().classes().unwrap();
+        let live = larp_formats::gfx::Movie::parse(live_caps).unwrap().classes().unwrap();
+        assert!(base.iter().all(|class| live.contains(class)));
+
+        // Every look is exported, and an icon's class is looked up as its live class; the
+        // probe the live icons ask each frame names the marker of the look picked now.
+        let exported = EXPORTED.each_ref().map(|look| look.load(Ordering::Relaxed));
+        assert!(exported.iter().all(|&numbers| numbers != 0), "{exported:x?}");
+        let number = exported[1].trailing_zeros();
+        let class = [ICON_CLASS, number.to_string().as_bytes()].concat();
+        let live = icon_class(LIVE_PLATFORM, number);
+        assert_eq!(redirected_for(&class, Some(Style::KeyCaps)).map(<[u8]>::to_vec), Some(live));
+        assert_eq!(redirected_for(LOOK_PROBE, Some(Style::PlayStation)), Some(LOOK_MARKERS[2]));
+        assert_eq!(redirected_for(LOOK_PROBE, Some(Style::KeyCaps)), Some(LOOK_MARKERS[1]));
+        assert_eq!(redirected_for(LOOK_PROBE, None), Some(LOOK_MARKERS[0]));
+        // Other classes, and icons no copy exports, are looked up as asked.
+        assert_eq!(redirected_for(b"platform_xbsx.input_icons.Main", None), None);
+        assert_eq!(redirected_for(b"some.other.Class_30", None), None);
+        let all = exported.iter().fold(0, |all, &look| all | look);
+        let missing = (0..u64::BITS).find(|&n| all & (1 << n) == 0).unwrap();
+        assert_eq!(redirected_for(&[ICON_CLASS, missing.to_string().as_bytes()].concat(), None), None);
+    }
+
+    /// What the stand-in lookup answers for a name of ours.
+    static ALTERNATE_ANSWER: AtomicU8 = AtomicU8::new(0);
+    /// The names the stand-in lookup was asked, in order.
+    static ASKED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+    /// The object the stand-in answers for the title's own name.
+    const TITLES_CLASS: usize = 0x7171;
+    /// The object it answers for a name of ours that is found.
+    const OUR_CLASS: usize = 0x0042;
+
+    /// A value as the lookup writes it: its kind in the first word, an
+    /// object's pointer at `VALUE_OBJECT_OFFSET_WORDS`.
+    fn value(kind: u32, object: usize) -> [u32; 8] {
+        let mut words = [0u32; 8];
+        words[0] = kind;
+        let pointer = object.to_le_bytes();
+        for (word, bytes) in words[VALUE_OBJECT_OFFSET_WORDS..].iter_mut().zip(pointer.chunks(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        words
+    }
+
+    /// Stands in for the title's lookup: the title's own names are found;
+    /// a name of ours gets [`ALTERNATE_ANSWER`] (0 found, 1 a null object,
+    /// 2 a value of another kind).
+    unsafe extern "system" fn stand_in(_vm: usize, _domain: usize, out: *mut u32, name: *const u8, len: u32) {
+        // SAFETY: the name the hook passes, `len` bytes long.
+        let name = unsafe { std::slice::from_raw_parts(name, len as usize) }.to_vec();
+        let ours = LOOK_MARKERS.contains(&&*name);
+        ASKED.lock().unwrap().push(name);
+        let answer = match (ours, ALTERNATE_ANSWER.load(Ordering::Relaxed)) {
+            (false, _) => value(VALUE_OBJECT, TITLES_CLASS),
+            (true, 0) => value(VALUE_OBJECT, OUR_CLASS),
+            (true, 1) => value(VALUE_OBJECT, 0),
+            (true, _) => value(0, 0),
+        };
+        // SAFETY: the test's answer buffer, as long as `answer`.
+        unsafe { std::ptr::copy_nonoverlapping(answer.as_ptr(), out, answer.len()) };
+    }
+
+    #[test]
+    fn a_lookup_of_ours_that_finds_no_class_falls_back_to_the_titles_name() {
+        CLASS_LOOKUP.store(stand_in as *const () as usize, Ordering::Release);
+        // The live icons' probe is always looked up as a name of ours.
+        let asked = LOOK_PROBE;
+        let object = |out: &[u32; 8]| {
+            let mut pointer = [0u8; 8];
+            for (bytes, word) in pointer.chunks_mut(4).zip(&out[VALUE_OBJECT_OFFSET_WORDS..]) {
+                bytes.copy_from_slice(&word.to_le_bytes());
+            }
+            usize::from_le_bytes(pointer)
+        };
+        for (answer, expected, calls) in [(0, OUR_CLASS, 1), (1, TITLES_CLASS, 2), (2, TITLES_CLASS, 2)] {
+            ALTERNATE_ANSWER.store(answer, Ordering::Relaxed);
+            ASKED.lock().unwrap().clear();
+            let mut out = [0u32; 8];
+            // SAFETY: a value buffer of eight words and a name of `asked.len()` bytes.
+            unsafe { class_lookup(0, 0, out.as_mut_ptr(), asked.as_ptr(), asked.len() as u32) };
+            let names = ASKED.lock().unwrap().clone();
+            assert_eq!(names.len(), calls, "answer {answer}: {names:?}");
+            assert!(LOOK_MARKERS.contains(&&*names[0]), "ours is asked first");
+            if calls == 2 {
+                assert_eq!(names[1], asked, "then the title's own name");
+            }
+            assert_eq!(object(&out), expected, "answer {answer}");
+        }
+    }
+
+    #[test]
+    fn only_an_object_with_a_pointer_counts_as_a_found_class() {
+        // SAFETY: null, or values of eight words.
+        unsafe {
+            assert!(!holds_object(std::ptr::null()));
+            assert!(holds_object(value(VALUE_OBJECT, OUR_CLASS).as_ptr()));
+            assert!(!holds_object(value(VALUE_OBJECT, 0).as_ptr()));
+            assert!(!holds_object(value(0, OUR_CLASS).as_ptr()));
+            assert!(!holds_object(value(VALUE_OBJECT | 0x20, 0).as_ptr()));
+        }
     }
 }

@@ -200,14 +200,92 @@ fn the_budget_is_the_lowest_bound_and_none_overwrites_another() {
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
 /// is lower. Call before the title runs. `LARP_PRETEND_GPU=pascal` holds it
-/// to an 11 GB card's (`crate::hostcaps`).
+/// to an 11 GB card's (`crate::hostcaps`), and `LARP_VRAM_BUDGET_MB` to its
+/// MB ([`vram_budget_switch`]).
 pub fn ask(budget: Option<u64>) {
     let pascal = crate::hostcaps::pretend_pascal().then_some(crate::hostcaps::PASCAL_BUDGET_MB << 20);
-    let budget = budget.into_iter().chain(pascal).min();
+    let test_aid = vram_budget_switch();
+    let budget = budget.into_iter().chain(pascal).chain(test_aid).min();
     LAUNCH.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
-        tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
+        tracing::info!(
+            "card memory: budget {} MB (--card-budget{}); the lower of it and the system's holds",
+            b >> 20,
+            if test_aid == Some(b) { ", LARP_VRAM_BUDGET_MB" } else { "" }
+        );
     }
+}
+
+/// A card of this much memory or less is a small card (`crate::memwatch`,
+/// `LARP_SMALL_CARD_TRIM`): 12 GB cards report 12,288 MiB, so the bound has
+/// room above it; 16 GB cards are not small.
+pub(crate) const SMALL_CARD: u64 = 12_800 << 20;
+
+/// The card's size for the small-card rules: its own memory (`DXGI`'s
+/// dedicated video memory), or the launch's budget where that is lower
+/// (`--card-budget`, `LARP_VRAM_BUDGET_MB`: a large card run as a small one).
+/// `None` with neither known.
+pub(crate) fn card_size() -> Option<u64> {
+    let own = crate::host::host().and_then(|h| h.dedicated_video_memory()).filter(|&b| b > 0);
+    size_of_card(own, LAUNCH.load(Relaxed))
+}
+
+fn size_of_card(own: Option<u64>, launch: u64) -> Option<u64> {
+    own.into_iter().chain((launch > 0).then_some(launch)).min()
+}
+
+/// Whether the card is a small one ([`SMALL_CARD`], [`card_size`]).
+pub(crate) fn small_card() -> bool {
+    card_size().is_some_and(|b| b <= SMALL_CARD)
+}
+
+#[cfg(test)]
+#[test]
+fn small_cards_by_their_memory_or_the_launch_budget() {
+    const MB: u64 = 1 << 20;
+    let small = |own: Option<u64>, launch: u64| size_of_card(own, launch).is_some_and(|b| b <= SMALL_CARD);
+    assert!(small(Some(8_192 * MB), 0), "8 GB");
+    assert!(small(Some(6_144 * MB), 0), "6 GB");
+    assert!(small(Some(12_288 * MB), 0), "12 GB");
+    assert!(!small(Some(16_376 * MB), 0), "16 GB");
+    assert!(small(Some(16_376 * MB), 7_000 * MB), "16 GB run with LARP_VRAM_BUDGET_MB=7000");
+    assert!(!small(Some(16_376 * MB), 20_000 * MB), "a launch budget over the card's memory");
+    assert!(small(None, 7_000 * MB));
+    assert!(!small(None, 0), "nothing known");
+}
+
+/// `LARP_VRAM_BUDGET_MB=<n>` (test aid, 1.4; off): the card's budget is
+/// treated as n MB (at least `larp_core::sense::LEAST_BUDGET_MB`), the same
+/// as `larp run --card-budget n` (the lower of the two holds), so that a run
+/// on a large card meets the trims, give-backs and small-card rules of a
+/// small one: `7000` on a 16 GB card is about an 8 GB card's budget (a
+/// 3070's system budget was 7,250 MB). It bounds the layer's own budget
+/// only: the card does not page past it, so the frame rate past it is not
+/// a small card's. The bench harness sets switches as environment
+/// variables, not run options, hence the second name. Read once.
+fn vram_budget_switch() -> Option<u64> {
+    let v = std::env::var("LARP_VRAM_BUDGET_MB").unwrap_or_default();
+    let mb = parse_vram_budget_mb(&v);
+    if mb.is_none() && !matches!(v.trim(), "" | "0" | "off") {
+        tracing::warn!("LARP_VRAM_BUDGET_MB: {v:?} is not a number of MB; off");
+    }
+    larp_core::sense::budget_mb("LARP_VRAM_BUDGET_MB", mb).map(|mb| mb << 20)
+}
+
+fn parse_vram_budget_mb(v: &str) -> Option<u64> {
+    v.trim().parse::<u64>().ok().filter(|&mb| mb > 0)
+}
+
+#[cfg(test)]
+#[test]
+fn vram_budget_mb_parses_a_positive_number_only() {
+    assert_eq!(parse_vram_budget_mb(" 7000 "), Some(7000));
+    assert_eq!(parse_vram_budget_mb("0"), None);
+    assert_eq!(parse_vram_budget_mb("off"), None);
+    assert_eq!(parse_vram_budget_mb("7 GB"), None);
+    // The floor is the run option's (`--card-budget`).
+    assert_eq!(larp_core::sense::budget_mb("LARP_VRAM_BUDGET_MB", Some(1000)), Some(larp_core::sense::LEAST_BUDGET_MB));
+    assert_eq!(larp_core::sense::budget_mb("LARP_VRAM_BUDGET_MB", Some(7000)), Some(7000));
 }
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -335,9 +413,265 @@ fn look() -> (Option<Figures>, u64) {
     }
     let (figures, heaps) = (l.figures, l.heaps);
     drop(l);
-    crate::texheap::keep_spares(spare_blocks(figures));
+    note_over(figures);
+    note_spike(figures);
+    // (`LARP_SPIKE_GIVE_BACK=1`: few spares while a burst's extra memory goes back.)
+    crate::texheap::keep_spares(if settling() { SPARES_TIGHT } else { spare_blocks(figures) });
     note_pressure(figures);
     (figures, heaps)
+}
+
+// ------------------------------------------------------------ time over the budget
+
+/// Milliseconds since the first call (the clock of the spike rules and the
+/// time over the budget).
+fn now_ms() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// The last look's time (ms) and whether its use was over the budget, and the
+/// milliseconds over the budget since the start: between two looks the time
+/// counts as the earlier look found it. In every run (a few atomics a frame),
+/// for the bench's measure of the small-card switches.
+static OVER_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+static OVER_MS: AtomicU64 = AtomicU64::new(0);
+
+fn note_over(figures: Option<Figures>) {
+    let now = now_ms();
+    let was = OVER_LAST.swap(match figures {
+        Some(f) if f.used > f.budget => now << 1 | 1,
+        _ => now << 1,
+    }, Relaxed);
+    if was != u64::MAX && was & 1 == 1 {
+        // At most a second between looks counts (a load with no frames).
+        OVER_MS.fetch_add(now.saturating_sub(was >> 1).min(1_000), Relaxed);
+    }
+}
+
+/// Milliseconds the card's use was over its budget since the start.
+pub(crate) fn over_ms() -> u64 {
+    OVER_MS.load(Relaxed)
+}
+
+// ------------------------------------------------------------ memory back after spikes
+
+// `LARP_SPIKE_GIVE_BACK=0|1` (0, off; 1.4, #318). A burst (the map opened, an
+// interior entered) fills the card's free room: heaps are made ahead for the
+// burst's rate and kept as spares (`crate::heaps`, two empty card heaps for a
+// minute after a kind grew twice, the line of up to 256 MB), the streamed
+// textures' pools keep up to 64 empty heaps while the use is under 85% of the
+// budget (`SPARES_ROOM`), and the reserved buffers keep idle chunks. On 1.3 a
+// 4050 (6 GB) went to 116% with the map open and the frame rate stayed low
+// after it closed. With `1`, a burst is a use past the budget or a rise of a
+// tenth of the budget within [`SPIKE_WINDOW_MS`]; once the use is back under
+// the budget (and down a twentieth of the budget from the burst's peak, or
+// the burst [`BURST_MOST_MS`] old) for [`SETTLE_MS`] in a row, for
+// [`HOLD_MS`] the texture pools keep [`SPARES_TIGHT`] empty heaps, the card
+// heaps keep none and make none ahead, and the reserved buffers' idle chunks
+// are short-held: what the burst left empty goes back, once, instead of
+// standing for the next one. A new burst in the hold starts over.
+
+/// The window a rise of a tenth of the budget counts as a burst in, ms.
+const SPIKE_WINDOW_MS: u64 = 10_000;
+/// How long the use must stay back under the budget before the give-back, ms.
+const SETTLE_MS: u64 = 10_000;
+/// A burst this old with the use under the budget is over even with no fall, ms.
+const BURST_MOST_MS: u64 = 60_000;
+/// How long the give-back holds, ms.
+const HOLD_MS: u64 = 60_000;
+
+/// `LARP_SPIKE_GIVE_BACK` (off unless `1`), read once.
+pub(crate) fn spike_give_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SPIKE_GIVE_BACK").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "LARP_SPIKE_GIVE_BACK=1: after a burst of card memory (past the budget, or up a tenth of it within {} s), \
+                 once the use is back under the budget for {} s, for {} s the empty heaps and spares are given back \
+                 (texture pools keep {SPARES_TIGHT}, card heaps none, none made ahead, idle chunks short-held)",
+                SPIKE_WINDOW_MS / 1000,
+                SETTLE_MS / 1000,
+                HOLD_MS / 1000
+            );
+        }
+        on
+    })
+}
+
+/// Where the spike rules stand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Phase {
+    /// No burst: the lowest use in the window and when it was seen.
+    Calm { low: u64, low_at: u64 },
+    /// A burst: its peak, when it began, and since when the use has been back
+    /// (none: not back).
+    Burst { peak: u64, began: u64, back_since: Option<u64> },
+    /// The give-back, until then.
+    Hold { until: u64 },
+}
+
+/// What a look did to the spike rules.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    None,
+    /// A burst began at this use.
+    Began(u64),
+    /// The use is back: the give-back begins, after a burst whose peak this was.
+    Settled(u64),
+}
+
+impl Phase {
+    /// The rules at a look at `now` (ms) with `used` of `budget`.
+    fn step(&mut self, used: u64, budget: u64, now: u64) -> Step {
+        let rise = budget / 10;
+        let burst = |low: u64| used > budget || used >= low.saturating_add(rise);
+        match *self {
+            Phase::Calm { low, low_at } => {
+                if burst(low) {
+                    *self = Phase::Burst { peak: used, began: now, back_since: None };
+                    return Step::Began(used);
+                }
+                *self = if used <= low || now.saturating_sub(low_at) > SPIKE_WINDOW_MS {
+                    Phase::Calm { low: used, low_at: now }
+                } else {
+                    Phase::Calm { low, low_at }
+                };
+                Step::None
+            }
+            Phase::Burst { peak, began, back_since } => {
+                let peak = peak.max(used);
+                let back = used <= budget && (peak - used >= budget / 20 || now.saturating_sub(began) >= BURST_MOST_MS);
+                let back_since = if back { Some(back_since.unwrap_or(now)) } else { None };
+                if back_since.is_some_and(|t| now.saturating_sub(t) >= SETTLE_MS) {
+                    *self = Phase::Hold { until: now + HOLD_MS };
+                    return Step::Settled(peak);
+                }
+                *self = Phase::Burst { peak, began, back_since };
+                Step::None
+            }
+            Phase::Hold { until } => {
+                if used > budget {
+                    *self = Phase::Burst { peak: used, began: now, back_since: None };
+                    return Step::Began(used);
+                }
+                if now >= until {
+                    *self = Phase::Calm { low: used, low_at: now };
+                }
+                Step::None
+            }
+        }
+    }
+}
+
+static SPIKE: Mutex<Option<Phase>> = Mutex::new(None);
+/// Until when (ms) the give-back holds; 0 none.
+static SETTLING_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the give-back after a burst holds now (`LARP_SPIKE_GIVE_BACK=1`):
+/// one atomic load, for `crate::heaps` and the look.
+pub(crate) fn settling() -> bool {
+    let until = SETTLING_UNTIL.load(Relaxed);
+    until != 0 && now_ms() < until
+}
+
+fn note_spike(figures: Option<Figures>) {
+    if !spike_give_back() {
+        return;
+    }
+    let Some(f) = figures else { return };
+    let now = now_ms();
+    let step = {
+        let mut g = SPIKE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let phase = g.get_or_insert(Phase::Calm { low: f.used, low_at: now });
+        let step = phase.step(f.used, f.budget, now);
+        if let Phase::Hold { until } = *phase {
+            SETTLING_UNTIL.store(until, Relaxed);
+        } else {
+            SETTLING_UNTIL.store(0, Relaxed);
+        }
+        step
+    };
+    match step {
+        Step::None => {}
+        Step::Began(used) => {
+            spike_add(SP_BURSTS, 1);
+            tracing::info!(
+                "card memory: a burst ({} of a budget of {} MB): its extra memory goes back once the use is under the \
+                 budget for {} s (LARP_SPIKE_GIVE_BACK)",
+                used >> 20,
+                f.budget >> 20,
+                SETTLE_MS / 1000
+            );
+        }
+        Step::Settled(peak) => {
+            spike_add(SP_SETTLED, 1);
+            // The texture pools' spares past the tight count go at this look.
+            let spares = crate::texheap::blocks().map_or(0, |b| b[3]).saturating_sub(SPARES_TIGHT as u64);
+            spike_add(SP_TEX_BYTES, spares * crate::texheap::block_now());
+            tracing::info!(
+                "card memory: back under the budget for {} s after a burst (peak {} MB, now {} of {} MB): for {} s the \
+                 empty heaps and spares go back ({} texture heaps, {} MB, now; card heaps by the heaps' worker) \
+                 (LARP_SPIKE_GIVE_BACK)",
+                SETTLE_MS / 1000,
+                peak >> 20,
+                f.used >> 20,
+                f.budget >> 20,
+                HOLD_MS / 1000,
+                spares,
+                (spares * crate::texheap::block_now()) >> 20
+            );
+        }
+    }
+}
+
+/// Spike counts, window [0] and run [1]: bursts, give-backs begun, texture
+/// heap spares' bytes and card heaps' bytes given back by them.
+const SP_BURSTS: usize = 0;
+const SP_SETTLED: usize = 1;
+const SP_TEX_BYTES: usize = 2;
+const SP_HEAP_BYTES: usize = 3;
+static SP_COUNTS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+
+fn spike_add(at: usize, n: u64) {
+    for w in &SP_COUNTS {
+        w[at].fetch_add(n, Relaxed);
+    }
+}
+
+/// The heaps' worker released `bytes` of card heaps in a give-back.
+pub(crate) fn spike_heaps_given(bytes: u64) {
+    spike_add(SP_HEAP_BYTES, bytes);
+}
+
+/// The time over the budget and (`LARP_SPIKE_GIVE_BACK=1`) the spike rules'
+/// counts, for the heaps' 5 s line (`crate::heaps`): the last window's, or at
+/// exit (`exit`) the run's.
+pub(crate) fn over_and_spike_part(exit: bool) -> String {
+    static OVER_WAS: AtomicU64 = AtomicU64::new(0);
+    let over = over_ms();
+    let window = if exit { over } else { over - OVER_WAS.swap(over, Relaxed).min(over) };
+    let mut part = format!(
+        "; the card over its budget {:.1} s {} ({:.1} s in the run)",
+        window as f64 / 1000.0,
+        if exit { "in the run" } else { "of the last 5 s" },
+        over as f64 / 1000.0
+    );
+    if spike_give_back() {
+        let c: [u64; 4] =
+            std::array::from_fn(|i| if exit { SP_COUNTS[1][i].load(Relaxed) } else { SP_COUNTS[0][i].swap(0, Relaxed) });
+        part += &format!(
+            "; spikes (LARP_SPIKE_GIVE_BACK=1): bursts {}, given back after them {} (texture heap spares {} MB, card \
+             heaps {} MB), giving back now {}",
+            c[SP_BURSTS],
+            c[SP_SETTLED],
+            c[SP_TEX_BYTES] >> 20,
+            c[SP_HEAP_BYTES] >> 20,
+            if settling() { "yes" } else { "no" },
+        );
+    }
+    part
 }
 
 /// The share of the budget, percent, at which the card counts as near it
@@ -376,6 +710,30 @@ pub(crate) fn pressed() -> bool {
 /// The use and the budget at the last look, bytes (0 before figures).
 pub(crate) fn pressure_figures() -> (u64, u64) {
     (NEAR_USED.load(Relaxed), NEAR_BUDGET.load(Relaxed))
+}
+
+/// Whether `bytes` more would take the use past the target, by the last
+/// look's figures ([`pressure_figures`]): two atomic loads, no lock and no
+/// call into the system, for a take on any thread (`crate::heaps`,
+/// `LARP_HEAPS_BUDGET=1`). False before figures.
+pub(crate) fn past_target_with(bytes: u64) -> bool {
+    let (used, budget) = pressure_figures();
+    past_target(used, budget, bytes)
+}
+
+fn past_target(used: u64, budget: u64, bytes: u64) -> bool {
+    budget > 0 && used + bytes > Figures { budget, system: budget, used, bound: Bound::System }.target()
+}
+
+#[cfg(test)]
+#[test]
+fn past_the_target_with_a_heap() {
+    const MB: u64 = 1 << 20;
+    // 8 GB: a budget of 7,250 MB, its target 6,797 MB.
+    assert!(!past_target(6_000 * MB, 7_250 * MB, 128 * MB));
+    assert!(past_target(6_700 * MB, 7_250 * MB, 128 * MB));
+    assert!(past_target(7_735 * MB, 7_250 * MB, 0), "the parlour's 3070, over the budget");
+    assert!(!past_target(9_000 * MB, 0, 128 * MB), "no figures yet");
 }
 
 /// Empty heaps each of the streamed textures' pools keeps while the use is
@@ -462,6 +820,41 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
     f.used + grown + bytes <= f.target()
+}
+
+/// Room asked of the cache ([`Class::Cache`]: the kept mip textures) by a
+/// card heap made past the target (`crate::heaps`, `LARP_HEAPS_BUDGET=1`),
+/// bytes; taken by the next frame's trim (`crate::mips` `Store::trim`).
+static ROOM_ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// A take short of room past the target asks the cache for `bytes`, with no
+/// lock and no wait: the kept textures make that much more room at the next
+/// frame's trim. Asks add up to [`MOST_ROOM_ASKED`] between two trims.
+pub(crate) fn ask_room(bytes: u64) {
+    let _ = ROOM_ASKED.fetch_update(Relaxed, Relaxed, |r| Some(r.saturating_add(bytes).min(MOST_ROOM_ASKED)));
+}
+
+/// The most room asked between two trims: a burst of takes asks once a
+/// heap, and the kept textures are a cache of a few hundred MB on a small card.
+const MOST_ROOM_ASKED: u64 = 512 << 20;
+
+/// The room asked since the last trim ([`ask_room`]), taken.
+pub(crate) fn take_room_asked() -> u64 {
+    ROOM_ASKED.swap(0, Relaxed)
+}
+
+#[cfg(test)]
+#[test]
+fn room_asked_adds_up_to_a_bound_and_is_taken_once() {
+    let _ = take_room_asked();
+    ask_room(128 << 20);
+    ask_room(128 << 20);
+    assert_eq!(take_room_asked(), 256 << 20);
+    assert_eq!(take_room_asked(), 0);
+    for _ in 0..10 {
+        ask_room(128 << 20);
+    }
+    assert_eq!(take_room_asked(), MOST_ROOM_ASKED);
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -670,6 +1063,52 @@ mod tests {
         assert!(near_budget(&f));
         // The memory watch's hold: the budget is the use.
         assert!(near(9 * GB, 9 * GB));
+    }
+
+    #[test]
+    fn a_burst_gives_back_once_the_use_is_back_under_the_budget() {
+        use super::{HOLD_MS, Phase, SETTLE_MS, Step};
+        const MB: u64 = 1 << 20;
+        let b = 5_600 * MB; // a 4050 (6 GB)
+        let mut p = Phase::Calm { low: 4_800 * MB, low_at: 0 };
+        // Calm at 86%.
+        assert_eq!(p.step(4_800 * MB, b, 1_000), Step::None);
+        // The map opens: 116%.
+        assert_eq!(p.step(6_500 * MB, b, 2_000), Step::Began(6_500 * MB));
+        // Closed: back under the budget, down from the peak; 10 s later the give-back.
+        assert_eq!(p.step(5_300 * MB, b, 5_000), Step::None);
+        assert_eq!(p.step(5_300 * MB, b, 5_000 + SETTLE_MS - 1), Step::None);
+        assert_eq!(p.step(5_300 * MB, b, 5_000 + SETTLE_MS), Step::Settled(6_500 * MB));
+        assert!(matches!(p, Phase::Hold { until } if until == 5_000 + SETTLE_MS + HOLD_MS));
+        // Over the budget in the hold: a burst again.
+        assert_eq!(p.step(5_700 * MB, b, 20_000), Step::Began(5_700 * MB));
+    }
+
+    #[test]
+    fn a_burst_that_stays_over_the_budget_gives_nothing_back_and_a_rise_counts() {
+        use super::{BURST_MOST_MS, Phase, SETTLE_MS, Step};
+        const MB: u64 = 1 << 20;
+        let b = 7_000 * MB;
+        let mut p = Phase::Calm { low: 5_000 * MB, low_at: 0 };
+        // A rise of a tenth of the budget within the window is a burst, under the budget too.
+        assert_eq!(p.step(5_500 * MB, b, 1_000), Step::None);
+        assert_eq!(p.step(5_700 * MB, b, 2_000), Step::Began(5_700 * MB));
+        // It stays at the new level (an interior): no fall, but past BURST_MOST_MS it counts as back.
+        for t in (3..60).map(|s| s * 1_000) {
+            assert_eq!(p.step(5_700 * MB, b, t), Step::None, "{t}");
+        }
+        assert_eq!(p.step(5_700 * MB, b, 2_000 + BURST_MOST_MS), Step::None);
+        assert_eq!(p.step(5_700 * MB, b, 2_000 + BURST_MOST_MS + SETTLE_MS), Step::Settled(5_700 * MB));
+        // Over the budget for good: never settles.
+        let mut q = Phase::Calm { low: 6_900 * MB, low_at: 0 };
+        assert_eq!(q.step(7_100 * MB, b, 0), Step::Began(7_100 * MB));
+        for t in (1..300).map(|s| s * 1_000) {
+            assert_eq!(q.step(7_050 * MB, b, t), Step::None);
+        }
+        // The hold ends back to calm.
+        let mut h = Phase::Hold { until: 100 };
+        assert_eq!(h.step(5_000 * MB, b, 100), Step::None);
+        assert!(matches!(h, Phase::Calm { .. }));
     }
 
     #[test]

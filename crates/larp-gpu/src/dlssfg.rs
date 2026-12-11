@@ -10,8 +10,11 @@
 //! generator offers ([`offered`]: DLSS up to three, FSR one); off until
 //! asked. Unless one is named, DLSS generates where NGX (or Streamline, when
 //! it is the backend) offers it, else FSR where AMD's runtime does; DLSS (or
-//! Skodar) named on an NVIDIA card without DLSS frame generation (RTX 20/30,
-//! GTX) is FSR's too ([`pick`]). Either
+//! Skodar) named where NGX (or Streamline) says it is not there (RTX 20/30
+//! without the MFG Unlocker, GTX) is that default's too ([`pick`]). The only
+//! limits on the count are the hardware's: DLSS 2x on RTX 20/30 (with the
+//! unlocker), 3x and 4x where NGX or Streamline say so (RTX 50, RTX 40
+//! unlocked), FSR 2x; and the safety net of [`small_card`]. Either
 //! generator works with either of the layer's upscalers: both answer the
 //! title's upscaler dispatch, which gives frame generation its inputs.
 //!
@@ -157,8 +160,9 @@ const FSR_MOST: u32 = 1;
 /// What generates the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Generator {
-    /// NVIDIA's, through NGX; or through Streamline
-    /// ([`crate::streamline`]), which then also shows the frames.
+    /// "DLSS" to players: NVIDIA's, through NGX; or through Streamline
+    /// ([`crate::streamline`], `LARP_FG_BACKEND=streamline`), which then also
+    /// shows the frames. Settings value `dlss` (1).
     Dlss,
     /// AMD's, through its FidelityFX runtime ([`crate::fsrfg`]).
     Fsr,
@@ -168,9 +172,11 @@ pub enum Generator {
     /// ([`crate::ffx::Library::Ditto`]); one frame to each of the title's.
     /// Named only, never the default.
     Ditto,
-    /// Skodar: NVIDIA's, through Streamline, whose swap chain shows and
-    /// paces the frames ([`crate::skodar`], the larp-framegen build's);
-    /// chosen at the start. Named only, never the default.
+    /// "Skodar" to players: NVIDIA's, through Streamline, whose swap chain
+    /// shows and paces the frames ([`crate::skodar`], the larp-framegen
+    /// build's); chosen at the start, named (settings value `skodar`, 5, or
+    /// the old `streamline`) or by Automatic on an RTX 40/50 card
+    /// ([`crate::skodar`]'s `choose_automatically`).
     Skodar,
 }
 
@@ -265,7 +271,37 @@ static DLSS_MOST: AtomicU32 = AtomicU32::new(0);
 fn most_now(generator: Generator, offered: u32) -> u32 {
     // Past what the card reports with the RTX 40 unlock on (`crate::mfg_unlock`).
     let most = if crate::mfg_unlock::lifts(generator) { MOST_GENERATED } else { most_of(generator, offered, DLSS_MOST.load(Relaxed)) };
-    small_card(most, crate::vendor::own_mb())
+    let turing_or_ampere = crate::vendor::turing_or_ampere(crate::vendor::vendor(), crate::vendor::device());
+    small_card(rtx_20_30(generator, most, turing_or_ampere), crate::vendor::own_mb())
+}
+
+/// `most` held to one generated frame (2x) for DLSS frame generation (the layer's or Skodar's) on an
+/// RTX 20/30 card (`turing_or_ampere`): DLSS frame generation runs there only through the MFG Unlocker
+/// (NGX then says it is available), and at most 2x (owner, 1.4: "RTX 20/30 with the unlocker, then at
+/// most 2x"), whatever the unlocked model reports. The layer's other generators keep their own most.
+fn rtx_20_30(generator: Generator, most: u32, turing_or_ampere: bool) -> u32 {
+    if turing_or_ampere && matches!(generator, Generator::Dlss | Generator::Skodar) { most.min(1) } else { most }
+}
+
+/// Why `generator` makes at most `most` (fewer than asked) on this card, in one line for the menu.
+fn why_most(generator: Generator, most: u32) -> &'static str {
+    let (vendor, device) = (crate::vendor::vendor(), crate::vendor::device());
+    let own_mb = crate::vendor::own_mb();
+    match generator {
+        Generator::Fsr | Generator::Ditto => "FSR frame generation makes one picture to each frame (MVFG makes up to 4x)",
+        _ if most <= 1 && own_mb != 0 && own_mb < SMALL_CARD_MB && !small_card_lifted() => {
+            "cards under 10 GB are held to 2x (3x and 4x filled 8 GB cards until the driver reset them; \
+             LARP_FG_SMALL_CARD_ANY=1 lifts it)"
+        }
+        Generator::Dlss | Generator::Skodar if crate::vendor::turing_or_ampere(vendor, device) => {
+            "DLSS frame generation makes 2x on RTX 20/30 cards (MVFG makes up to 4x)"
+        }
+        Generator::Dlss | Generator::Skodar => {
+            "DLSS 3x and 4x need an RTX 50 card, or an RTX 40 with the MFG Unlocker or RTX 40: DLSS 3x and 4x on \
+             (MVFG makes up to 4x)"
+        }
+        Generator::Mvfg => "MVFG makes up to 4x",
+    }
 }
 
 /// Below this much of the card's own memory frame generation shows at most 2x.
@@ -275,13 +311,11 @@ pub(crate) const SMALL_CARD_MB: u32 = 10 * 1024;
 /// memory (`own_mb`, 0: not known yet), said once: 3x and 4x keep more full-size frames on the card,
 /// and a card that reports 8 GB filled its memory with them (and Ray Reconstruction) and was reset
 /// by the driver every few minutes (a player's three logs, 1.2.4.2). The owner's rule: no setting
-/// may break the game. `LARP_FG_SMALL_CARD_ANY=1` lifts it (testing).
+/// may break the game. Kept in 1.4, when the other limits on frame generation went, as a safety net
+/// against that device removal (#322 and #323 too: DLSS frame generation on cards at their memory
+/// budget). `LARP_FG_SMALL_CARD_ANY=1` lifts it (testing).
 fn small_card(most: u32, own_mb: u32) -> u32 {
-    if most <= 1 || own_mb == 0 || own_mb >= SMALL_CARD_MB {
-        return most;
-    }
-    static LIFTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *LIFTED.get_or_init(|| larp_core::switch::on("LARP_FG_SMALL_CARD_ANY")) {
+    if most <= 1 || own_mb == 0 || own_mb >= SMALL_CARD_MB || small_card_lifted() {
         return most;
     }
     if ASKED.load(Relaxed) > 1 {
@@ -293,6 +327,12 @@ fn small_card(most: u32, own_mb: u32) -> u32 {
         );
     }
     1
+}
+
+/// `LARP_FG_SMALL_CARD_ANY=1`: [`small_card`] holds nothing back (testing).
+fn small_card_lifted() -> bool {
+    static LIFTED: OnceLock<bool> = OnceLock::new();
+    *LIFTED.get_or_init(|| larp_core::switch::on("LARP_FG_SMALL_CARD_ANY"))
 }
 
 /// [`most_now`] with what Streamline said (`said`, 0: nothing).
@@ -349,8 +389,8 @@ fn at_least_buffers(text: Option<&str>) -> u32 {
     }
 }
 
-/// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// The generator [`ask_generator`] named, where it can run; else (and unless it named one) DLSS where
+/// it can generate, else FSR where it can ([`pick`]).
 /// [`chosen`] said that the generator named needs an NVIDIA card.
 static SAID_NOT_NVIDIA: AtomicBool = AtomicBool::new(false);
 
@@ -366,39 +406,46 @@ fn chosen() -> Generator {
         larp_core::sense::fixed("frame_generator", if asked == 1 { "dlss" } else { "skodar" }, &why, "automatic");
     }
     let nvidia = vendor == crate::vendor::NVIDIA;
-    let fg_card = nvidia && crate::vendor::dlss_fg_card();
-    let generator = pick(asked, nvidia, skodar_ok, fg_card, can);
-    // Owner 2026-12-07: "add frame gen and dlss for every nvidia card for 1.2.4".
-    if matches!(asked, 1 | 5) && nvidia && generator == Generator::Fsr && !SAID_FSR_IN_PLACE.swap(true, Relaxed) {
-        let dlss = matches!(crate::dlss::upscaler(), crate::dlss::DLSS | crate::dlss::DLSS_RR);
-        let upscaling = if dlss { "DLSS" } else { "FSR" };
+    let missing = |g: Generator| matches!(found(g), Some(Err(_)));
+    let generator = pick(asked, nvidia, skodar_ok, can, missing);
+    // DLSS or Skodar named where it cannot run (an RTX 20/30 card without the MFG Unlocker, Streamline
+    // refusing the card): what runs in its place, said once.
+    if matches!(asked, 1 | 5) && nvidia && generator.index() + 1 != asked as usize && !SAID_IN_PLACE.swap(true, Relaxed) {
+        let named = if asked == 1 { Generator::Dlss } else { Generator::Skodar };
         tracing::warn!(
-            "frame generation: DLSS frame generation needs an RTX 40/50 card; FSR frame generation is used with \
-             {upscaling} upscaling (frame_generator {} asked)",
-            if asked == 1 { "dlss" } else { "skodar" }
+            "frame generation: {} is not there on this card ({}); {} generates in its place",
+            named.name(),
+            offered_by(named).err().unwrap_or_default(),
+            generator.name()
         );
     }
     generator
 }
 
-/// [`chosen`] said that FSR's frame generation runs in place of DLSS's.
-static SAID_FSR_IN_PLACE: AtomicBool = AtomicBool::new(false);
+/// [`chosen`] said that another generator runs in place of the one named.
+static SAID_IN_PLACE: AtomicBool = AtomicBool::new(false);
 
 /// The generator for `asked` ([`ask_generator`]'s number) on a card that is NVIDIA's (`nvidia`), where
-/// NVIDIA's features may be tried (`skodar_ok`), and that runs DLSS frame generation (`fg_card`: an
-/// RTX 40/50 card, `crate::vendor::dlss_fg_card`), with what `can` generate. DLSS or Skodar named on
-/// an NVIDIA card without DLSS frame generation (RTX 20/30, GTX): FSR's where it can.
-fn pick(asked: u32, nvidia: bool, skodar_ok: bool, fg_card: bool, can: impl Fn(Generator) -> bool) -> Generator {
+/// NVIDIA's features may be tried (`skodar_ok`), with what `can` generate and what is `missing` in this
+/// run (what NGX, Streamline and AMD's runtime said, not the card's name). Automatic (0): DLSS where it
+/// can (an RTX 40/50 card, or an RTX 20/30 one with the MFG Unlocker loaded), else FSR; Skodar is
+/// Automatic's at the start where it loads (`crate::skodar::init`). DLSS or Skodar named where it is not
+/// there (NGX says no on an RTX 20/30 card without the unlocker; Streamline, which checks the card
+/// itself, refused it): what Automatic gives, where that can run; else the one named, which says why it
+/// is not there. One that was there and was given up stays (no other generator over Streamline's swap
+/// chain).
+fn pick(asked: u32, nvidia: bool, skodar_ok: bool, can: impl Fn(Generator) -> bool, missing: impl Fn(Generator) -> bool) -> Generator {
+    let automatic = if !can(Generator::Dlss) && can(Generator::Fsr) { Generator::Fsr } else { Generator::Dlss };
     match asked {
-        1 | 5 if nvidia && !fg_card && can(Generator::Fsr) => Generator::Fsr,
+        1 if nvidia && !missing(Generator::Dlss) => Generator::Dlss,
+        5 if skodar_ok && !missing(Generator::Skodar) => Generator::Skodar,
+        1 | 5 if can(automatic) => automatic,
         1 if nvidia => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
         5 if skodar_ok => Generator::Skodar,
-        // DLSS asked on another card (AMD, Intel), where it is not there: FSR's
-        _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
-        _ => Generator::Dlss,
+        _ => automatic,
     }
 }
 
@@ -485,7 +532,7 @@ pub fn status() -> String {
             Generator::Skodar => {
                 let each = count.min(crate::skodar::generating().max(1));
                 format!(
-                    "Skodar (DLSS through Streamline) generates {each} to each frame ({}x); the driver showed {} for the last.",
+                    "Skodar generates {each} to each frame ({}x); the driver showed {} for the last.",
                     each + 1,
                     crate::skodar::shown_each()
                 )
@@ -493,7 +540,7 @@ pub fn status() -> String {
         }
     };
     if asked > most {
-        said.push_str(&format!(" Its most is {}x.", most + 1));
+        said.push_str(&format!(" Its most here is {}x: {}.", most + 1, why_most(generator, most)));
     }
     said
 }
@@ -1275,26 +1322,53 @@ fn generators_by_their_settings_number() {
 
 #[cfg(test)]
 #[test]
-fn dlss_frame_generation_named_without_an_rtx_40_or_50_card_is_fsrs() {
+fn dlss_frame_generation_named_where_it_is_not_there_is_automatics() {
     use Generator::*;
     let all = |_: Generator| true;
-    // NGX's DLSS frame generation is not there (RTX 20/30, GTX); FSR's is.
+    let nothing_missing = |_: Generator| false;
+    // NGX's DLSS frame generation is not there (RTX 20/30 without the MFG Unlocker, GTX): Streamline
+    // refuses Skodar too; FSR's is there.
     let no_dlss = |g: Generator| g != Dlss && g != Skodar;
-    // RTX 40/50: as named.
-    for (asked, g) in [(0, Dlss), (1, Dlss), (2, Fsr), (3, Mvfg), (5, Skodar)] {
-        assert_eq!(pick(asked, true, true, true, all), g, "RTX 40/50, {asked}");
+    let dlss_missing = |g: Generator| g == Dlss || g == Skodar;
+    // RTX 40/50, and RTX 20/30 with the MFG Unlocker (NGX says DLSS frame generation is there): as named.
+    for (asked, g) in [(0, Dlss), (1, Dlss), (2, Fsr), (3, Mvfg), (4, Ditto), (5, Skodar)] {
+        assert_eq!(pick(asked, true, true, all, nothing_missing), g, "DLSS there, {asked}");
     }
-    // RTX 20/30 and GTX: DLSS and Skodar named, and Automatic, are FSR's; others as named.
+    // RTX 20/30 without the unlocker, GTX: DLSS and Skodar named, and Automatic, are FSR's; others as named.
     for (asked, g) in [(0, Fsr), (1, Fsr), (2, Fsr), (3, Mvfg), (4, Ditto), (5, Fsr)] {
-        assert_eq!(pick(asked, true, true, false, no_dlss), g, "RTX 20/30, GTX, {asked}");
+        assert_eq!(pick(asked, true, true, no_dlss, dlss_missing), g, "no DLSS, {asked}");
     }
-    // Without FSR's runtime: as before (DLSS or Skodar, which say why they are not there).
+    // RTX 20/30 with the unlocker: NGX says yes, Streamline refuses Skodar (#247): Skodar named is DLSS's.
+    let no_skodar = |g: Generator| g != Skodar;
+    let skodar_missing = |g: Generator| g == Skodar;
+    assert_eq!(pick(5, true, true, no_skodar, skodar_missing), Dlss);
+    assert_eq!(pick(0, true, true, no_skodar, skodar_missing), Dlss);
+    assert_eq!(pick(1, true, true, no_skodar, skodar_missing), Dlss);
+    // Not known yet (before NGX and AMD's runtime are asked), or nothing else there: as named, which says why.
     let none = |_: Generator| false;
-    assert_eq!(pick(1, true, true, false, none), Dlss);
-    assert_eq!(pick(5, true, true, false, none), Skodar);
-    // AMD and Intel: unchanged.
-    assert_eq!(pick(1, false, false, false, no_dlss), Fsr);
-    assert_eq!(pick(5, false, false, false, no_dlss), Fsr);
+    assert_eq!(pick(1, true, true, none, nothing_missing), Dlss);
+    assert_eq!(pick(5, true, true, none, nothing_missing), Skodar);
+    assert_eq!(pick(1, true, true, none, dlss_missing), Dlss);
+    assert_eq!(pick(5, true, true, none, dlss_missing), Skodar);
+    // Given up in the run (there, but no longer can): it stays, nothing over Streamline's swap chain.
+    assert_eq!(pick(5, true, true, no_skodar, nothing_missing), Skodar);
+    // AMD and Intel: FSR.
+    assert_eq!(pick(1, false, false, no_dlss, dlss_missing), Fsr);
+    assert_eq!(pick(5, false, false, no_dlss, dlss_missing), Fsr);
+}
+
+#[cfg(test)]
+#[test]
+fn dlss_frame_generation_on_rtx_20_30_is_2x_at_most() {
+    use Generator::*;
+    // The MFG Unlocker's model may say 3x or 4x: an RTX 20/30 card is held to 2x.
+    assert_eq!(rtx_20_30(Dlss, 3, true), 1);
+    assert_eq!(rtx_20_30(Skodar, 3, true), 1);
+    assert_eq!(rtx_20_30(Dlss, 1, true), 1);
+    // The other generators keep theirs; RTX 40/50 keep DLSS's.
+    assert_eq!(rtx_20_30(Mvfg, 3, true), 3);
+    assert_eq!(rtx_20_30(Fsr, 1, true), 1);
+    assert_eq!(rtx_20_30(Dlss, 3, false), 3);
 }
 
 #[cfg(test)]

@@ -90,6 +90,10 @@ const NOTICE_COMMIT_PCT: u64 = 92;
 /// Looks in a row (a minute apart) the use or the commit must stay over its
 /// point before the notice shows.
 const NOTICE_LOOKS: u32 = 3;
+/// The same on a small card with `LARP_SMALL_CARD_TRIM` ([`small_card_trim`]):
+/// the 3070 of #313 went past its budget 6-12 minutes in and was at 3-5 fps
+/// two minutes later, when its log ended with no notice shown.
+const NOTICE_LOOKS_SMALL: u32 = 2;
 const NOTICE_FOR: u64 = 15;
 const NOTICE_EVERY: u64 = 600;
 const NOTICE: &str = "Memory running low - save and restart soon";
@@ -135,7 +139,9 @@ struct Sample {
 #[derive(Debug, Clone, Copy, Default)]
 struct Acted {
     cap: Option<u64>,
-    totals: [u64; 5],
+    /// The kept textures' bytes dropped by the cap and for the budget, spare
+    /// cuts, trims, geometry heaps released and their bytes.
+    totals: [u64; 6],
 }
 
 /// What acted from `from` to `to`, said in the info line and at a trim.
@@ -151,7 +157,7 @@ fn acted(from: &Acted, to: &Acted) -> String {
         d(2),
         d(3),
         d(4),
-        crate::heaps::heap_bytes(d(4)) >> 20,
+        d(5) >> 20,
     )
 }
 
@@ -243,6 +249,9 @@ struct Watch {
     /// The card's use and the private bytes.
     slope_warn: [Latch; 2],
     cat_warn: [Latch; CATS],
+    /// A small card with `LARP_SMALL_CARD_TRIM`: the notice after
+    /// [`NOTICE_LOOKS_SMALL`] looks over the budget.
+    small: bool,
 }
 
 impl Watch {
@@ -259,6 +268,7 @@ impl Watch {
             next_line: LINE_EVERY,
             slope_warn: [Latch::default(); 2],
             cat_warn: [Latch::default(); CATS],
+            small: false,
         }
     }
 
@@ -357,7 +367,8 @@ impl Watch {
         for (high, over) in self.high.iter_mut().zip([card, commit]) {
             *high = if over { high.saturating_add(1) } else { 0 };
         }
-        self.high.iter().any(|&n| n >= NOTICE_LOOKS) && self.notices.allows(s.at, NOTICE_EVERY)
+        let looks = [if self.small { NOTICE_LOOKS_SMALL } else { NOTICE_LOOKS }, NOTICE_LOOKS];
+        self.high.iter().zip(looks).any(|(&n, looks)| n >= looks) && self.notices.allows(s.at, NOTICE_EVERY)
     }
 
     /// What this look asks of the card's budget.
@@ -442,7 +453,14 @@ fn summary_memory() -> String {
                 &Acted::default(),
                 &Acted {
                     cap,
-                    totals: [by_cap, for_budget, crate::texheap::spare_cuts(), l[L_TRIMS], crate::heaps::given_back()],
+                    totals: [
+                        by_cap,
+                        for_budget,
+                        crate::texheap::spare_cuts(),
+                        l[L_TRIMS],
+                        crate::heaps::given_back(),
+                        crate::heaps::given_back_bytes(),
+                    ],
                 },
             )
         },
@@ -451,6 +469,33 @@ fn summary_memory() -> String {
 
 fn env_num<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+/// `LARP_SMALL_CARD_TRIM=0|1|<90-95>` (0, off; 1.4): on a card of 12 GB or
+/// less (`crate::cardmem::small_card`, the launch's budget counted, so
+/// `LARP_VRAM_BUDGET_MB=7000` makes a 16 GB card one) the trim comes at
+/// [`SMALL_TRIM_PCT`] (`1`) or the percentage given instead of at the
+/// budget itself, and the notice shows after two looks over the budget
+/// instead of three. Since 1.2.4.1 the trim waited for the budget, as an 8 GB
+/// card sits at 90-98% by design; on 1.3 the small cards went past it in
+/// minutes and paged (#302 117%, #313 3-5 fps 6-12 minutes in, #318 116%
+/// after the map), and a trim at the budget holds nothing (the hold is the
+/// use, over the system's budget). `LARP_MEM_TRIM_PCT` still wins. The
+/// percentage, `None` when off.
+fn small_card_trim(value: Option<&str>) -> Option<u64> {
+    match value.map(str::trim)? {
+        "1" | "on" => Some(SMALL_TRIM_PCT),
+        v => v.parse::<u64>().ok().filter(|p| (90..=95).contains(p)),
+    }
+}
+
+/// The small cards' trim with `LARP_SMALL_CARD_TRIM=1`.
+const SMALL_TRIM_PCT: u64 = 93;
+
+/// The trim's percentage: `LARP_MEM_TRIM_PCT` where set (`asked`), else the
+/// small card's ([`small_card_trim`], `small`), else [`TRIM_PCT`].
+fn trim_pct(asked: Option<u64>, small: Option<u64>) -> u64 {
+    asked.or(small).unwrap_or(TRIM_PCT).min(100)
 }
 
 /// Starts the thread once (the frame line's second calls this).
@@ -462,15 +507,33 @@ pub(crate) fn start() {
             return;
         }
         let warn = env_num("LARP_MEM_WATCH_WARN_MB_MIN", WARN_MB_MIN);
-        let trim = env_num("LARP_MEM_TRIM_PCT", TRIM_PCT).min(100);
+        let asked = std::env::var("LARP_MEM_TRIM_PCT").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let small_switch = small_card_trim(std::env::var("LARP_SMALL_CARD_TRIM").ok().as_deref());
+        let small = small_switch.filter(|_| crate::cardmem::small_card());
+        let trim = trim_pct(asked, small);
         tracing::info!(
             "memory watch: a look a minute; warns at {warn} MB/min over 30 minutes (LARP_MEM_WATCH_WARN_MB_MIN) or a \
-             category +1 GB; trims at {} (LARP_MEM_TRIM_PCT)",
-            if trim == 0 { "never".to_owned() } else { format!("{trim}% of the card's budget") }
+             category +1 GB; trims at {} (LARP_MEM_TRIM_PCT){}",
+            if trim == 0 { "never".to_owned() } else { format!("{trim}% of the card's budget") },
+            match (small_switch, small) {
+                (None, _) => String::new(),
+                (Some(_), Some(p)) => format!(
+                    "; a small card ({} MB, LARP_SMALL_CARD_TRIM): trims at {p}%{}, the low-memory notice after \
+                     {NOTICE_LOOKS_SMALL} looks over the budget",
+                    crate::cardmem::card_size().unwrap_or(0) >> 20,
+                    if asked.is_some() { " unless LARP_MEM_TRIM_PCT is set (it is)" } else { "" }
+                ),
+                (Some(_), None) => format!(
+                    "; not a small card ({} MB): LARP_SMALL_CARD_TRIM changes nothing",
+                    crate::cardmem::card_size().unwrap_or(0) >> 20
+                ),
+            }
         );
         let _ = larp_core::CRASH_NOTE.set(summary);
         crate::stall::on_exit(|| tracing::info!("{} (at exit)", summary()));
-        let _ = std::thread::Builder::new().name("larp memory watch".into()).spawn(move || run(Watch::new(warn, trim)));
+        let mut watch = Watch::new(warn, trim);
+        watch.small = small.is_some();
+        let _ = std::thread::Builder::new().name("larp memory watch".into()).spawn(move || run(watch));
     });
 }
 
@@ -518,6 +581,8 @@ fn run(mut w: Watch) {
                 LAST[L_TRIMS].fetch_add(1, Relaxed);
                 crate::cardmem::press(used);
                 let geometry = crate::heaps::trim_for_watch();
+                // (The views' table's empty pages held as spares go too.)
+                crate::descriptor::give_back_table_spares();
                 tracing::info!(
                     "memory watch: trim: the card's use {} of a budget of {} MB ({}%) is at or over LARP_MEM_TRIM_PCT {}%: \
                      the layer's budget is held at {} MB until the use is under {}% (kept mip textures dropped, empty \
@@ -530,7 +595,7 @@ fn run(mut w: Watch) {
                     mb(used),
                     w.trim_pct.saturating_sub(RELEASE_BELOW),
                     geometry,
-                    mb(crate::heaps::heap_bytes(geometry)),
+                    mb(if geometry > 0 { crate::heaps::last_swept_bytes() } else { 0 }),
                     acted(&before, &s.acted)
                 );
             }
@@ -601,6 +666,7 @@ fn read(at: u64, kept: &mut u64) -> Sample {
             crate::texheap::spare_cuts(),
             LAST[L_TRIMS].load(Relaxed),
             crate::heaps::given_back(),
+            crate::heaps::given_back_bytes(),
         ],
     };
     s.spares = crate::texheap::blocks().map_or(0, |b| b[3]);
@@ -818,7 +884,7 @@ mod tests {
         let mut last = None;
         for m in 1..=10 {
             let mut s = sample(m * 60, 9000, 16000);
-            s.acted = Acted { cap: Some(640 * MB), totals: [m * 30 * MB, m * MB, m / 5, 0, m / 2] };
+            s.acted = Acted { cap: Some(640 * MB), totals: [m * 30 * MB, m * MB, m / 5, 0, m / 2, m / 2 * 128 * MB] };
             s.spares = 2;
             w.push(s);
             last = w.line(&s).or(last);
@@ -833,6 +899,50 @@ mod tests {
         );
         let none = acted(&Acted::default(), &Acted::default());
         assert!(none.starts_with("kept textures dropped by their cap (none) 0 MB"), "{none}");
+    }
+
+    #[test]
+    fn small_card_trim_parses_and_yields_to_the_trim_pct() {
+        assert_eq!(small_card_trim(None), None);
+        assert_eq!(small_card_trim(Some("0")), None);
+        assert_eq!(small_card_trim(Some("1")), Some(SMALL_TRIM_PCT));
+        assert_eq!(small_card_trim(Some(" 90 ")), Some(90));
+        assert_eq!(small_card_trim(Some("95")), Some(95));
+        assert_eq!(small_card_trim(Some("89")), None, "under 90: off");
+        assert_eq!(small_card_trim(Some("100")), None);
+        assert_eq!(trim_pct(None, None), TRIM_PCT);
+        assert_eq!(trim_pct(None, Some(93)), 93);
+        assert_eq!(trim_pct(Some(0), Some(93)), 0, "LARP_MEM_TRIM_PCT wins");
+        assert_eq!(trim_pct(Some(97), Some(93)), 97);
+        assert_eq!(trim_pct(Some(150), None), 100);
+    }
+
+    #[test]
+    fn a_small_card_trims_at_93_and_shows_the_notice_after_two_looks_over() {
+        // #313's 3070 (a budget of 7,046 MB): 89% at load, 92% at 8 minutes, then over.
+        let mut w = Watch::new(WARN_MB_MIN, trim_pct(None, Some(SMALL_TRIM_PCT)));
+        w.small = true;
+        let mut old = Watch::new(WARN_MB_MIN, TRIM_PCT);
+        let uses = [6287, 6400, 6530, 6600, 6700, 7200, 7250, 7300];
+        let mut trims = (0, 0);
+        let mut notices = Vec::new();
+        for (m, &used) in uses.iter().enumerate() {
+            let s = sample((m as u64 + 1) * 60, used, 7046);
+            let n = w.notice(&s);
+            if matches!(w.press(&s), Press::Hold(_)) {
+                trims.0 += 1;
+            }
+            if n {
+                notices.push(m + 1);
+            }
+            let _ = old.notice(&s);
+            if matches!(old.press(&s), Press::Hold(_)) {
+                trims.1 += 1;
+            }
+        }
+        // 93% of 7,046 MB is 6,553 MB: from the 4th look on.
+        assert_eq!(trims, (5, 3), "the small card trims from 93%, the default only over the budget");
+        assert_eq!(notices, [7], "two looks over the budget after a trim");
     }
 
     #[test]
