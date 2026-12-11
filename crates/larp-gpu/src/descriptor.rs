@@ -606,6 +606,45 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
 fn shape_hash(shape: &Shape) -> u64 {
+    if shape_hash_fast() { shape_hash_lanes(shape) } else { shape_hash_chain(shape) }
+}
+
+/// `LARP_SHAPE_HASH_FAST` (on in this build; `0` as before): a placed view's shape is hashed
+/// in four lanes of 64-bit words, not as one chain of 29 multiplies, at each view the title
+/// creates of memory it placed (tens of thousands a frame on its recording threads). The
+/// hash lives only in this process (the threads' lists, [`SHAPE_INDEX`], `setnames`): the
+/// same shapes get the same numbers either way. Asked once.
+fn shape_hash_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on_by_default("LARP_SHAPE_HASH_FAST");
+        tracing::info!(on, "placed views: shapes hashed in four lanes (LARP_SHAPE_HASH_FAST, on by default; 0 as before)");
+        on
+    })
+}
+
+/// [`shape_hash`] in four independent lanes of the shape's 14 64-bit words, then mixed
+/// whole (the finalizer of MurmurHash3), so its low and high bits both spread.
+fn shape_hash_lanes(shape: &Shape) -> u64 {
+    const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0xD6E8_FEB8_6659_FD93];
+    let word = |a: &[u32; 14], i: usize| u64::from(a[2 * i]) | u64::from(a[2 * i + 1]) << 32;
+    let mut lanes = [u64::from(shape.0) ^ K[1], K[2], K[3], K[0]];
+    for i in 0..14 {
+        let w = if i < 7 { word(&shape.1, i) } else { word(&shape.2, i - 7) };
+        let l = &mut lanes[i % 4];
+        *l = (*l ^ w).wrapping_mul(K[i % 4]);
+        *l ^= *l >> 29;
+    }
+    let mut h = lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(31) ^ lanes[3].rotate_left(47);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    h ^ h >> 33
+}
+
+/// [`shape_hash`] as before `LARP_SHAPE_HASH_FAST`: one chain over the 29 words.
+fn shape_hash_chain(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
     for &word in shape.1.iter().chain(&shape.2) {
         h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -2053,6 +2092,39 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod placed_tests {
     use super::*;
+
+    /// `LARP_SHAPE_HASH_FAST`: the lanes see every word, and spread shapes that differ in one
+    /// bit of any word over both the low bits (a thread's list) and the high bits (the index).
+    #[test]
+    fn lane_hash_sees_every_word_and_spreads_both_ends() {
+        let base: Shape = (false, [7; 14], [9; 14]);
+        let h = shape_hash_lanes(&base);
+        assert_eq!(h, shape_hash_lanes(&base));
+        let mut lows = std::collections::HashSet::new();
+        let mut highs = std::collections::HashSet::new();
+        let mut n = 0;
+        for which in 0..3 {
+            for i in 0..14 {
+                for bit in [0, 13, 31] {
+                    let mut s = base;
+                    match which {
+                        0 if i == 0 && bit == 0 => s.0 = true,
+                        0 => continue,
+                        1 => s.1[i] ^= 1 << bit,
+                        _ => s.2[i] ^= 1 << bit,
+                    }
+                    let other = shape_hash_lanes(&s);
+                    assert_ne!(other, h, "word {which}/{i} bit {bit}");
+                    lows.insert(other as usize % SHAPE_NUMBERS_KEPT);
+                    highs.insert(other >> 52);
+                    n += 1;
+                }
+            }
+        }
+        // 85 shapes: nearly all apart at either end.
+        assert!(lows.len() >= n - 4, "{} of {n} low places", lows.len());
+        assert!(highs.len() >= n - 4, "{} of {n} high places", highs.len());
+    }
 
     fn placed(address: u64, size: u32) -> View {
         let mut resource = [0u32; 14];
