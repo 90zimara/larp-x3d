@@ -389,6 +389,7 @@ fn build(kernel: &Kernel, fast: bool, drop: bool) -> Built {
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        direct_constants: l.direct_constants,
     };
     Built { p, shader, meetings: l.lds_meetings, made: l.lds_made }
 }

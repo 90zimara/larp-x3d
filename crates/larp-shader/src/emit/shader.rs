@@ -139,6 +139,40 @@ pub const SLOT_TABLES: u8 = 252;
 /// that says its constants lie in title memory the card reads in place.
 pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 
+/// `b<SLOT_CONSTANTS + k>` in [`ROOT_CBV_SPACE`]: a root constant buffer view the host
+/// binds at the constants of a table's constant view the shader reads only at offsets
+/// fixed in its code, from one fixed place in its table ([`super::DirectConstant`];
+/// [`constants_cached_on`]). The shader reads it with `cbufferLoadLegacy` (the card's
+/// constant path) in place of the raw reads through the view's dword in the lists
+/// ([`SLOT_TABLES`]). Clear of the title's root parameters (below 64) and of our own
+/// root views (from [`super::SLOT_NAN_COUNTS`] up).
+pub const SLOT_CONSTANTS: u8 = 128;
+/// How many [`SLOT_CONSTANTS`] views a shader may take.
+pub const CONSTANTS_VIEWS: u8 = 16;
+
+/// Whether root CBV `slot` is a table constant view's ([`SLOT_CONSTANTS`]).
+pub const fn is_constants_slot(slot: u8) -> bool {
+    slot >= SLOT_CONSTANTS && slot < SLOT_CONSTANTS + CONSTANTS_VIEWS
+}
+
+/// The end (in bytes from the view's start) past which a shader reads no
+/// [`SLOT_CONSTANTS`] view: the 64 KiB a constant buffer view shows less the 240 bytes
+/// of its skew ([`USER_CONSTANTS_SKEW`]), so every row read is inside what the view
+/// shows.
+pub const CONSTANTS_DIRECT_END: u32 = (1 << 16) - 256;
+
+/// `LARP_CONSTANTS_CACHED` (on; `=0` off): a table's constant view read only at
+/// offsets fixed in the code, from one fixed place in its table, through a root
+/// constant buffer view of its own ([`SLOT_CONSTANTS`]) and the card's constant path,
+/// in place of raw reads through the lists (the list's dword, the view's descriptor
+/// and then the bytes: two dependent reads in front of each). Host and translation
+/// agree by [`super::HostShader::direct_constants`]; the switch is in `SWITCHES`
+/// (cache key). Off: the translation of before.
+pub fn constants_cached_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_CONSTANTS_CACHED").is_some_and(|v| v == "0"))
+}
+
 /// The bit of a buffer view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its bytes lie in title memory the card reads in place, in the
 /// form of [`CONSTANTS_IN_HEAP`]: the view's first byte is at the offset in
@@ -268,6 +302,13 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// reads them at the named rows again (`super::nv_user_zero`). Ported from
 /// larpcity/larp#2811 (cafeoh).
 pub const USER_ZERO: u32 = 0x10a;
+
+/// A user-data dword the host sets for the shader's [`SLOT_CONSTANTS`] views: dword `d`
+/// holds, in bits `4k..4k + 3`, the skew of view `8d + k`, the rows of 16 bytes its
+/// constants begin past the start of the root view (the host binds the view at their
+/// address taken down to 256 bytes, which a constant buffer view must lie on). The
+/// shader adds it to each row it reads.
+pub const USER_CONSTANTS_SKEW: u32 = 0x10b;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

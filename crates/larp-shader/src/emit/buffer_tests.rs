@@ -323,6 +323,7 @@ mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            direct_constants: l.direct_constants,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -1682,6 +1683,324 @@ mod gpu {
             let ops = atomic_ops(op, false);
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
+        }
+    }
+
+    // --- Table constants through a root constant buffer view of their own (`LARP_CONSTANTS_CACHED`) ---
+
+    /// The byte offsets the constants program ([`build_constants_cs`]) reads with single-dword
+    /// scalar loads, in store order: the first rows, the last dword of 256 bytes and the first
+    /// past them, rows up to the end of 2 KiB.
+    const CONSTANT_OFFSETS: [u32; 10] = [0, 4, 12, 16, 0xF0, 0xFC, 0x100, 0x1F0, 0x3FC, 0x7F0];
+    /// And the offset of its four-dword load, stored after those.
+    const CONSTANT_X4: u32 = 0x120;
+
+    /// A one-thread console compute program whose table holds a raw buffer's descriptor at
+    /// entry 0 (`s[8:11]`) and a constant view's at entry 1 (`s[12:15]`, loaded from table byte
+    /// 32): it reads the constant view with `s_buffer_load_dword` at [`CONSTANT_OFFSETS`] and
+    /// `s_buffer_load_dwordx4` at [`CONSTANT_X4`], and stores each dword it read to the buffer
+    /// in turn. Translated as `emit` does (with `lists`: every table's constant view through
+    /// the lists, `lower::with_lists`), and validated where `dxil.dll` is.
+    fn build_constants_cs(lists: bool) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        // s_load_dwordx4 s[12:15], s[4:5], 32
+        words.extend_from_slice(&[0x3D << 26 | 0x02 << 18 | 12 << 6 | 2, 125 << 25 | 32]);
+        let mut at = 0u16;
+        for &off in &CONSTANT_OFFSETS {
+            // s_buffer_load_dword s20, s[12:15], off
+            words.extend_from_slice(&[0x3D << 26 | 8 << 18 | 20 << 6 | 6, 125 << 25 | off]);
+            words.push(vop1(0x001, 1, sgpr(20)));
+            words.extend_from_slice(&buffer_store_dword(1, 8, at));
+            at += 4;
+        }
+        // s_buffer_load_dwordx4 s[20:23], s[12:15], CONSTANT_X4
+        words.extend_from_slice(&[0x3D << 26 | 10 << 18 | 20 << 6 | 6, 125 << 25 | CONSTANT_X4]);
+        for k in 0..4u8 {
+            words.push(vop1(0x001, 1, sgpr(20 + k)));
+            words.extend_from_slice(&buffer_store_dword(1, 8, at));
+            at += 4;
+        }
+        words.push(S_ENDPGM);
+        let used = |kind: ResourceType, at: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: at / 8,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![used(ResourceType::Uav, 0), used(ResourceType::Cbv, 8)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            postfx: Vec::new(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let emit = || super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        let shader = if lists { lower::with_lists(emit) } else { emit() };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// The dwords of the constants buffer of [`run_constants`]: each its own index, marked.
+    fn constant_word(i: u32) -> u32 {
+        0xC000_0000 | i
+    }
+
+    /// Where a [`run_constants`] run's constant view lies, as the host places a table's
+    /// constants: in a buffer of [`constant_word`]s 4 KiB long, from byte `start` (on 16
+    /// bytes), `shown` bytes of it shown (what the raw view the lists name shows; reads past
+    /// it give zeros); none: the null view.
+    #[derive(Clone, Copy, Debug)]
+    struct Placed {
+        start: u32,
+        shown: u32,
+    }
+
+    /// Runs `shader` (from [`build_constants_cs`]) once on `host` with its constant view at
+    /// `placed`, as the host binds it: through the lists, the raw view of the constants at heap
+    /// slot 1 (the null view for none); through its root constant buffer view
+    /// (`shader.direct_constants`), the root view at their address taken down to 256 bytes with
+    /// the skew in user data, in the constants buffer itself where it shows all the shader
+    /// reads, else in a copy of what the raw view shows followed by zeros (the host's
+    /// `table_constants` with the reader's reach); the buffer of zeros for the null view. The
+    /// dwords stored.
+    fn run_constants(host: &Host, shader: &HostShader, placed: Option<Placed>) -> Result<Vec<u32>, String> {
+        let stores = CONSTANT_OFFSETS.len() + 4;
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
+        // outlive its execution (waited for below).
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .map_err(|e| e.to_string())?;
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
+            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let back = buffer(device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let fill = |bytes: u64, f: &dyn Fn(u32) -> u32| -> Result<ID3D12Resource, String> {
+                let b = buffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut p = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                for i in 0..(bytes / 4) as u32 {
+                    p.cast::<u32>().add(i as usize).write(f(i));
+                }
+                b.Unmap(0, None);
+                Ok(b)
+            };
+            let constants = fill(4096, &constant_word)?;
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            let samplers: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 64, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            device.CreateUnorderedAccessView(&target, None, Some(&uav), cpu);
+            let srv = |first: u32, n: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: u64::from(first),
+                        NumElements: n,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            let at1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step };
+            match placed {
+                Some(p) => device.CreateShaderResourceView(&constants, Some(&srv(p.start / 4, p.shown / 4)), at1),
+                None => device.CreateShaderResourceView(None, Some(&srv(0, 0)), at1),
+            }
+            // the table's list: entry 0 the raw buffer (slot 0), entry 1 the constants (slot 1)
+            let lists = fill(256, &|i| u32::from(i == 1))?;
+            // where the root constant buffer view of the constants is bound, and its skew
+            let end = shader.direct_constants.first().map_or(0, |d| d.end);
+            let mut kept = Vec::new();
+            let (cbv, skew) = match placed {
+                Some(p) if p.shown >= end => {
+                    let gpu = constants.GetGPUVirtualAddress() + u64::from(p.start);
+                    (gpu & !255, ((gpu & 255) >> 4) as u32)
+                }
+                Some(p) => {
+                    let room = end.max(p.shown).next_multiple_of(256);
+                    let copy = fill(u64::from(room), &|i| if i * 4 < p.shown { constant_word(p.start / 4 + i) } else { 0 })?;
+                    let gpu = copy.GetGPUVirtualAddress();
+                    kept.push(copy);
+                    (gpu, 0)
+                }
+                None => (zeros.GetGPUVirtualAddress(), 0),
+            };
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            let zero_va = zeros.GetGPUVirtualAddress();
+            for (k, &(slot, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                match kind {
+                    0 if super::super::is_constants_slot(slot) => list.SetComputeRootConstantBufferView(param, cbv),
+                    0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                    1 if slot == super::super::SLOT_TABLES => list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress()),
+                    1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    _ => return Err(format!("an unexpected root UAV {slot}")),
+                }
+            }
+            let dwords = shader.user_data_dwords().max(1) as usize;
+            let mut ud = vec![0u32; dwords];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) | (RootType::Table, 1) => 0,
+                    (RootType::Other(super::super::USER_CONSTANTS_SKEW), _) => skew,
+                    (RootType::Other(super::super::USER_ZERO), _) => 0,
+                    other => return Err(format!("unexpected user data {other:?}")),
+                };
+            }
+            list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &target, 0, 256);
+            list.Close().map_err(|e| e.to_string())?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+            queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {e}"));
+                }
+                if start.elapsed().as_secs() > 60 {
+                    return Err("the dispatch did not complete".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), stores).to_vec();
+            back.Unmap(0, None);
+            drop(kept);
+            Ok(out)
+        }
+    }
+
+    /// What the program of [`build_constants_cs`] stores for a constant view at `placed`: the
+    /// constants buffer's dword at each byte read where the view shows it, else zero.
+    fn constants_model(placed: Option<Placed>) -> Vec<u32> {
+        let offsets = CONSTANT_OFFSETS.iter().copied().chain((0..4).map(|k| CONSTANT_X4 + 4 * k));
+        offsets
+            .map(|off| match placed {
+                Some(p) if off < p.shown => constant_word((p.start + off) / 4),
+                _ => 0,
+            })
+            .collect()
+    }
+
+    /// The translation reads a table's constant view read only at offsets fixed in the code
+    /// through a root constant buffer view of its own, with its skew from user data; the one
+    /// through the lists reads it as raw bytes.
+    #[test]
+    fn constants_read_at_fixed_offsets_take_a_root_view_of_their_own() {
+        let direct = build_constants_cs(false);
+        let lists = build_constants_cs(true);
+        if !super::super::constants_cached_on() {
+            assert_eq!(direct.dxil, lists.dxil, "LARP_CONSTANTS_CACHED=0: the translation of before");
+            return;
+        }
+        assert_eq!(direct.direct_constants.len(), 1, "{:?}", direct.direct_constants);
+        let d = direct.direct_constants[0];
+        assert_eq!((d.slot, d.table, d.entry, d.end), (super::super::SLOT_CONSTANTS, 1, 1, 0x7F4));
+        assert_eq!(direct.root_cbvs, vec![super::super::SLOT_CONSTANTS]);
+        assert!(direct.user_data.iter().any(|u| u.root == RootType::Other(super::super::USER_CONSTANTS_SKEW)));
+        assert!(lists.direct_constants.is_empty() && lists.root_cbvs.is_empty());
+        assert!(!lists.user_data.iter().any(|u| u.root == RootType::Other(super::super::USER_CONSTANTS_SKEW)));
+    }
+
+    /// On the card, the constants read through the root view of their own are those read
+    /// through the lists, for every place the host gives them: on 256 bytes and off them (a
+    /// skew of 1 to 15 rows), shown whole or cut short of what the shader reads (the reads
+    /// past what the raw view shows give zeros through both: a copy with zeros after it), the
+    /// last dword of a short view, and the null view; and both are the model's.
+    #[test]
+    fn constants_through_their_root_view_read_as_through_the_lists_on_the_card() {
+        if !super::super::constants_cached_on() {
+            return;
+        }
+        let host = match device(false) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+        let direct = build_constants_cs(false);
+        let lists = build_constants_cs(true);
+        let places = [
+            Some(Placed { start: 0, shown: 4096 }),
+            Some(Placed { start: 0x300, shown: 0x200 }),
+            Some(Placed { start: 0x330, shown: 4096 - 0x330 }),
+            Some(Placed { start: 0x3F0, shown: 4096 - 0x3F0 }),
+            Some(Placed { start: 0x110, shown: 0x100 }),
+            Some(Placed { start: 0x800, shown: 0x7F4 }),
+            Some(Placed { start: 0x800, shown: 0x7F0 }),
+            Some(Placed { start: 0x40, shown: 0x10 }),
+            None,
+        ];
+        for placed in places {
+            let want = constants_model(placed);
+            let old = run_constants(&host, &lists, placed).expect("through the lists");
+            let new = run_constants(&host, &direct, placed).expect("through the root view");
+            assert_eq!(old, want, "through the lists, {placed:?}");
+            assert_eq!(new, old, "through the root view against the lists, {placed:?}");
         }
     }
 }

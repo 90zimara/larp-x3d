@@ -398,6 +398,10 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage runs its program's translation with every table's constant view read
+    /// through the lists (`Shader::lists_translated`): the pipeline's stages passed the
+    /// root signature's 64 dwords with views of their own (`LARP_CONSTANTS_CACHED`).
+    pub(crate) lists: bool,
     /// The root parameter of the layer's constants (`crate::tonemap`), where
     /// its replacement binds them.
     pub(crate) layer_constants: Option<u32>,
@@ -553,8 +557,14 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        if self.quad {
+            self.shader.quad_translated()
+        } else if self.lists {
+            self.shader.lists_translated()
+        } else {
+            self.shader.translated()
+        }
+        .expect("host pipelines are made from translated shaders")
     }
 }
 
@@ -699,6 +709,27 @@ fn retry_conservative(
     }
 }
 
+/// The root signature dwords `build` gives a stage running `t` (the program `hash`'s):
+/// the layer's constants where its replacement binds them, its user data, one for a
+/// one-view table (the lists, the title's root UAVs), two for a root descriptor.
+fn root_dwords(t: &Translated, hash: &str) -> u32 {
+    let h = &t.host;
+    let layer = if crate::shader_replace::layer_constants(hash) { crate::tonemap::LAYER_CONSTANTS_DWORDS } else { 0 };
+    let srvs: u32 = h.root_srvs.iter().map(|&s| if s == larp_shader::emit::SLOT_TABLES { 1 } else { 2 }).sum();
+    let uavs: u32 = h
+        .root_uavs
+        .iter()
+        .map(|&s| {
+            let descriptor = s == larp_shader::emit::SLOT_FAULTS
+                || s == larp_shader::emit::SLOT_NAN_COUNTS
+                || s == larp_shader::emit::sites::SLOT_RT_COUNTS
+                || crate::rt::is_positions_slot(s);
+            if descriptor { 2 } else { 1 }
+        })
+        .sum();
+    layer + h.user_data_dwords() + 2 * h.root_cbvs.len() as u32 + srvs + uavs
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -836,18 +867,43 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
+        fn translation(s: &Shader, quad: bool, lists: bool) -> Option<&Translated> {
+            if quad {
+                s.quad_translated()
+            } else if lists {
+                s.lists_translated()
+            } else {
+                s.translated()
+            }
         }
         for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+            translation(s, quad, false)?;
+        }
+        // Past the root signature's 64 dwords with the stages' table constant views read
+        // through root views of their own (`LARP_CONSTANTS_CACHED`): every stage reads them
+        // through the lists.
+        let lists = {
+            let total: u32 = stages
+                .iter()
+                .filter_map(|&(s, _, quad)| Some(root_dwords(translation(s, quad, false)?, &s.hash)))
+                .sum();
+            total > 64
+                && stages.iter().any(|&(s, _, quad)| {
+                    translation(s, quad, false).is_some_and(|t| !t.host.direct_constants.is_empty())
+                })
+        };
+        if lists {
+            tracing::debug!(?shaders, "host pipeline: its tables' constants read through the lists (64 root dwords)");
+            for &(s, _, quad) in &stages {
+                translation(s, quad, true)?;
+            }
         }
         let host = host()?;
         // What the card lacks (`crate::hostcaps`): said here once a reason, not left to the
         // driver's refusal of each pipeline.
         let caps = crate::hostcaps::of(&host.device);
         for &(s, _, quad) in &stages {
-            if let Some(why) = caps.lacks(crate::hostcaps::features(&translation(s, quad)?.host.dxil)) {
+            if let Some(why) = caps.lacks(crate::hostcaps::features(&translation(s, quad, lists)?.host.dxil)) {
                 return refuse(why, shaders);
             }
         }
@@ -862,7 +918,7 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+            let translated = translation(shader, quad, lists)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -874,6 +930,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                lists,
                 layer_constants: None,
                 plan: Plan::of(translated),
             };
@@ -1028,7 +1085,7 @@ impl HostPipeline {
         let mut root_blob = root_sig.clone();
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, lists)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -1181,8 +1238,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad, lists));
+            let vs = &translation(stages[0].0, false, lists)?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),

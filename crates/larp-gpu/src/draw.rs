@@ -845,12 +845,15 @@ struct Scratch {
     /// [`State::table_lists`]: the byte views a stage reads as slots, with
     /// their classes.
     viewed: Vec<(u32, ResourceType)>,
+    /// [`State::direct_constants`]: where each of a stage's root constant
+    /// buffer views of a table's constants is bound, by its k.
+    direct: Vec<u64>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, direct } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -860,6 +863,7 @@ impl Scratch {
         starts.reuse();
         selected.reuse();
         viewed.reuse();
+        direct.reuse();
     }
 }
 
@@ -1495,12 +1499,12 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// None where a program was declared to write it (the card's bytes are not
 /// the system copy's) or with no scratch memory: the copy on the card is
 /// kept.
-fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
+fn piece_constants(list: &HostList, address: u64, size: u32, reach: u64) -> Option<Constants> {
     let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
         crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size).max(reach)) else {
         crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
         return None;
     };
@@ -1510,7 +1514,19 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
+    zero_past(to, size, reach);
     Some(Constants::At(buffer.to_owned(), offset))
+}
+
+/// Zeros from byte `size` to `reach` of scratch memory at `to` that holds that many, where
+/// `reach` passes the bytes a raw view of `size` shows (`size` taken up to 256): a reader of
+/// `reach` bytes (a root constant buffer view of a table's constants,
+/// `LARP_CONSTANTS_CACHED`) reads zeros there, as through that view.
+fn zero_past(to: *mut u8, size: u32, reach: u64) {
+    if reach > u64::from(size).next_multiple_of(256) {
+        // SAFETY: the caller's scratch memory holds `reach` bytes at `to`.
+        unsafe { std::ptr::write_bytes(to.add(size as usize), 0, (reach - u64::from(size)) as usize) };
+    }
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -1531,13 +1547,23 @@ enum Constants {
 /// piece, off 256 bytes: the list's scratch memory, filled now from the
 /// piece's system copy); else the list's scratch memory, filled
 /// when it is submitted (none without scratch memory).
+///
+/// `reach`: the bytes from the start the reader reads (`size` for the
+/// lists' raw view). Past what a raw view of the constants shows (`size`
+/// taken up to 256 bytes; the heap view's end), a reader of `reach` bytes
+/// (a root constant buffer view, `LARP_CONSTANTS_CACHED`) is given a place
+/// where they read zeros there, as through that view: a copy with zeros
+/// after it, not the bytes in place.
 fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
     address: u64,
     size: u32,
+    reach: u64,
 ) -> Option<Constants> {
+    // Read past the bytes a raw view of the constants shows.
+    let past = reach > u64::from(size).next_multiple_of(256);
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
     // Fed in the card's memory (`crate::heapfeed`): read where it is, at its
@@ -1549,7 +1575,9 @@ fn table_constants(
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
-        if let Some(units) = host.heap_view(address, size) {
+        if let Some(units) = host.heap_view(address, size)
+            && host.heap_view_place(units).is_none_or(|(_, left)| left >= reach)
+        {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
             crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -1559,7 +1587,8 @@ fn table_constants(
         // No heap view: on 256 bytes with the view's room, bound in the card
         // buffer where it is, as a root view is; else filled from title
         // memory below.
-        if shadow.room(address) >= u64::from(size).next_multiple_of(256)
+        if !past
+            && shadow.room(address) >= u64::from(size).next_multiple_of(256)
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
@@ -1588,7 +1617,7 @@ fn table_constants(
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
                 crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
-                if let Some(at) = piece_constants(list, address, size) {
+                if let Some(at) = piece_constants(list, address, size, reach) {
                     crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
                     return Some(at);
                 }
@@ -1598,9 +1627,11 @@ fn table_constants(
         } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
             crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
             "no room for the view in the host buffer"
-        } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
+        } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256) && !past) {
             crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
             return Some(Constants::At(shadow.buffer.clone(), offset));
+        } else if past {
+            "read past the bytes a view of them shows"
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
@@ -1618,7 +1649,8 @@ fn table_constants(
             );
         }
         drop(named);
-        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
+        list.card_constants_at(shadow, address, u64::from(size), if past { reach } else { u64::from(size) })
+            .map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
@@ -1639,7 +1671,8 @@ fn table_constants(
     if crate::regions::touches_owned(address as usize, size as usize) {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
-    let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+    let (buffer, offset, _, to) = list.scratch_view(u64::from(size).max(reach))?;
+    zero_past(to, size, reach);
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
@@ -3078,6 +3111,86 @@ impl State {
         crate::descriptor::view(table + u64::from(dword) * 4).as_ref().and_then(crate::bvh::structure_view)
     }
 
+    /// Where a draw of `list` binds each of the root constant buffer views
+    /// of tables' constants a stage running `t` reads (`LARP_CONSTANTS_CACHED`,
+    /// `larp_shader::emit::DirectConstant`), into `out` by its k: the address
+    /// of their bytes taken down to 256 bytes, with the rows of 16 bytes they
+    /// begin past it in nibble k % 8 of `skews[k / 8]`. The bytes up to the
+    /// view's `end` read there as through the raw view the lists name for it
+    /// ([`table_constants`] with that reach: zeros past what that view
+    /// shows); a null view, an entry with no constant view (a view of another
+    /// kind, no record, no table) and a table outside the bound view heap read
+    /// the buffer of zeros, as the null slot the lists name reads. False if
+    /// the bytes have no place (no scratch memory).
+    fn direct_constants(
+        &mut self,
+        list: &HostList,
+        t: &crate::pipeline::Translated,
+        compute: bool,
+        out: &mut Vec<u64>,
+        skews: &mut [u32],
+    ) -> bool {
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let host = heap.and_then(|h| h.host());
+        for d in &t.host.direct_constants {
+            let k = usize::from(d.slot - larp_shader::emit::SLOT_CONSTANTS);
+            // The entry's record, in the bound view heap (as the lists find it: past the
+            // heap's end, or in another heap, none).
+            let record = match (self.roots_ref(compute).get(usize::from(d.table)), heap) {
+                (Some(&Root::Table(table)), Some(heap)) if heap.index(table).is_some() && entries_in(heap, table) > d.entry => {
+                    // A table nothing described: the draw is dropped, as with the lists.
+                    let described = self.table_slots[usize::from(compute)]
+                        .get(usize::from(d.table))
+                        .filter(|s| s.table == table)
+                        .is_some_and(|s| !matches!(s.described, Described::None));
+                    if !described {
+                        once!("descriptor table: a draw or dispatch reads its constants from one nothing described, it is dropped");
+                        return false;
+                    }
+                    Some(table + u64::from(d.entry) * 32)
+                }
+                _ => None,
+            };
+            let view = record.and_then(crate::descriptor::view);
+            #[cfg(feature = "diagnostics")]
+            if view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
+                crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::CONSTANTS_OTHER_RECORD, 1);
+            }
+            let placed = match (view, host) {
+                (Some(View::Constant(address, size)), Some(host)) if address != 0 && size != 0 => {
+                    match table_constants(list, host, &mut self.memo, address, size, u64::from(d.end)) {
+                        Some(Constants::InHeap(units)) => match host.heap_view_place(units) {
+                            Some((gpu, _)) => Some(gpu),
+                            None => return false,
+                        },
+                        // SAFETY: a live buffer.
+                        Some(Constants::At(buffer, offset)) => Some(unsafe { buffer.GetGPUVirtualAddress() } + offset),
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            let gpu = match placed {
+                Some(gpu) => gpu,
+                None => match crate::shadow::zeros() {
+                    Some(gpu) => gpu,
+                    None => return false,
+                },
+            };
+            if out.len() <= k {
+                out.resize(k + 1, 0);
+            }
+            out[k] = gpu & !255;
+            if let Some(w) = skews.get_mut(k / 8) {
+                *w |= (((gpu & 255) >> 4) as u32) << (4 * (k % 8));
+            }
+        }
+        true
+    }
+
     /// A user-data dword the host computes for a translated shader
     /// (`larp_shader::emit::USER_MEMORY_BASE`, `USER_VIEW_ADDRESS`).
     fn host_word(
@@ -3094,6 +3207,11 @@ impl State {
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
+            return 0;
+        }
+        // Set by the bind, from where the stage's tables' constants are placed
+        // (`State::direct_constants`).
+        if kind == larp_shader::emit::USER_CONSTANTS_SKEW {
             return 0;
         }
         // Added to the row of every other user-data read on NVIDIA (`USER_ZERO`).
@@ -3534,6 +3652,16 @@ impl State {
             } else {
                 None
             };
+            // Its tables' constant views read through root constant buffer views of their own
+            // (`LARP_CONSTANTS_CACHED`): where each is bound, and their skews.
+            let mut direct = std::mem::take(&mut self.scratch.direct);
+            direct.clear();
+            let mut skews = [0u32; (larp_shader::emit::CONSTANTS_VIEWS as usize).div_ceil(8)];
+            if !t.host.direct_constants.is_empty() && !self.direct_constants(list, t, compute, &mut direct, &mut skews) {
+                self.scratch.direct = direct;
+                once!("draw: dropped, its tables' constants read through root views had no place (no scratch memory)");
+                return false;
+            }
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
@@ -3544,6 +3672,10 @@ impl State {
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find(a, 1, Asker::ViewBias)
                         });
+                        continue;
+                    }
+                    if u.root == RootType::Other(larp_shader::emit::USER_CONSTANTS_SKEW) {
+                        values[u.index as usize] = skews.get(u.dword as usize).copied().unwrap_or(0);
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
@@ -3579,6 +3711,15 @@ impl State {
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if !srv && larp_shader::emit::is_constants_slot(slot) {
+                        // Ours: a table's constants, where `direct_constants` placed them.
+                        let k = usize::from(slot - larp_shader::emit::SLOT_CONSTANTS);
+                        if let Some(&gpu) = direct.get(k) {
+                            // SAFETY: an open list; the bytes live while the list holds them.
+                            unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                        }
+                        continue;
+                    }
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -3669,6 +3810,7 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
+            self.scratch.direct = direct;
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // (written by the structure builds: `crate::host`'s wait for those on the compute queue)
@@ -6459,7 +6601,7 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size, u64::from(size)) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the

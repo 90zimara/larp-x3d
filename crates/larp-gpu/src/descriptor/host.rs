@@ -62,6 +62,8 @@ pub(crate) struct HostHeap {
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
+    /// The GPU address of the heap view's first byte ([`Self::heap_view_place`]).
+    heap_view_gpu: std::sync::atomic::AtomicU64,
     /// The record (view index and generation) each slot was last made from
     /// ([`HostHeap::make_from`]). Protected per slot by the heap's fixed stripe
     /// mapping (`LARP_DESCRIPTOR_STRIPES`) so all 8 recording threads do not
@@ -533,6 +535,7 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
+            heap_view_gpu: Default::default(),
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
             stripes,
             made: (0..count as usize)
@@ -1127,6 +1130,8 @@ impl HostHeap {
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
         self.raw_at(self.dynamic_base, &buffer, 0, len);
+        // SAFETY: a live buffer.
+        self.heap_view_gpu.store(unsafe { buffer.GetGPUVirtualAddress() }, Release);
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1135,6 +1140,20 @@ impl HostHeap {
         range[0].store(from, Release);
         range[1].store(from + len, Release);
         within(from, from + len)
+    }
+
+    /// The GPU address of the bytes at `units` (of 16 bytes) in the heap view
+    /// ([`Self::heap_view`] gave them) and how many bytes the view shows from
+    /// there: where a root constant buffer view of them reads what the heap
+    /// view shows (`LARP_CONSTANTS_CACHED`).
+    pub(crate) fn heap_view_place(&self, units: u32) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::Acquire;
+        let (range, _) = &self.heap_view;
+        let end = range[1].load(Acquire);
+        let start = range[0].load(Acquire);
+        let gpu = self.heap_view_gpu.load(Acquire);
+        let at = u64::from(units) * 16;
+        (end != 0 && gpu != 0 && start.saturating_add(at) <= end).then(|| (gpu + at, end - start - at))
     }
 
     /// The null slot that ends the title's slots in a view heap, what a

@@ -11220,19 +11220,22 @@ impl HostList {
     /// shaders wrote without the wait; title writes to them reach the copy
     /// first, through its refresh.
     pub(crate) fn card_constants(&self, shadow: &crate::shadow::Shadow, address: u64, len: u64) -> Option<u64> {
-        let (buffer, at) = self.card_constants_at(shadow, address, len)?;
+        let (buffer, at) = self.card_constants_at(shadow, address, len, len)?;
         // SAFETY: a live buffer.
         Some(unsafe { buffer.GetGPUVirtualAddress() } + at)
     }
 
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256
     /// bytes) the copy is at: what a raw view of the bytes is made from (a
-    /// table's constants, `crate::draw`).
+    /// table's constants, `crate::draw`). Zeros follow the `len` bytes up to
+    /// `zeroed` (a reader of more bytes than a view of them shows: a root
+    /// constant buffer view of a table's constants, `LARP_CONSTANTS_CACHED`).
     pub(crate) fn card_constants_at(
         &self,
         shadow: &crate::shadow::Shadow,
         address: u64,
         len: u64,
+        zeroed: u64,
     ) -> Option<(ID3D12Resource, u64)> {
         const SIZE: u64 = 1 << 20;
         let host = host()?;
@@ -11240,7 +11243,12 @@ impl HostList {
         if len == 0 || shadow.left(address) < len {
             return None;
         }
-        let room = len.next_multiple_of(256);
+        let zeros = match zeroed.saturating_sub(len) {
+            0 => None,
+            n if n <= 1 << 16 => Some((crate::shadow::zeros_buffer()?, n)),
+            _ => return None,
+        };
+        let room = len.max(zeroed).next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
             let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
@@ -11271,6 +11279,9 @@ impl HostList {
                 ..Default::default()
             }]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            if let Some((zeros, n)) = zeros {
+                self.list.CopyBufferRegion(buffer, at + len, zeros, 0, n);
+            }
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((

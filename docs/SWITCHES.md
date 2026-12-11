@@ -1406,6 +1406,25 @@ against it); a run whose game gives another value than its console's warns once.
   `GetCachedBlob`) from 1,812,944 to 1,794,944 bytes (-1.0 %; one program +2.7 %). `=2` (pass bit 4096 as well) moves
   a read only where every path on meets one of them (no path runs a read it did not): 1,036 to 984. Part of the
   shader cache's key: changing it translates every shader again.
+- `LARP_CONSTANTS_CACHED` (on; this fork's own, 11-dec-2026, after larpcity #3458 by egemego; `=0` off): a table's
+  constant view that a program reads only at offsets fixed in its code (below 64 KiB less 256 bytes), from one fixed
+  place in its table, is read through a root constant buffer view of its own (`b128` to `b143`, space 1;
+  `cbufferLoadLegacy`, the card's constant path) instead of raw bytes through the lists (the list's word `t252`, the
+  view's descriptor from the heap, then the bytes: two dependent reads in front of each, and no constant cache). The
+  host binds the view at the constants' address taken down to 256 bytes (a constant buffer view's alignment) and
+  gives the shader their skew in rows of 16 bytes in a user-data dword (8 views a dword). Bounded: the host makes the
+  bytes up to the end the shader reads read as through the raw view the lists name: in place where that view shows
+  them all (the heap view, a buffer on 256 bytes with room), else a copy with zeros after what that view shows (#3458
+  as opened read neighbours or garbage there; this reads nothing a view of today's does not). A null view, an entry
+  with no constant view and a table outside the bound heap read a buffer of zeros (the null slot the lists name);
+  a table nothing described drops the draw, as the lists do. Reads at offsets the code computes, by lane or through a
+  chosen descriptor stay on the lists, which the host still writes for every entry. Each stage keeps within its share
+  of the root signature's 64 dwords (32 a graphics stage, 64 compute; each view takes 2 and its skew's share); a
+  pipeline whose stages still pass 64 is made with every stage read through the lists, and so are a replacement's
+  bindings and the quad mask variant. In the 21 measured pixel and compute programs (the atlas's most expensive and
+  the 8 pixel programs of the driver harness) 1,552 of 6,227 raw reads go (1,379 to the constant path) and the
+  driver's code (RTX 5080, `GetCachedBlob`) is 5.6 % smaller, 8.8 % weighted by the programs' ms (`8bbcbda6` -16 %,
+  `be6ce5d8` -9 %). Part of the shader cache's key: changing it translates every shader again.
 - `LARP_SWEEP_BEHIND=1` (off; 1.3): with the present sent ahead, the sweep of idle host copies runs with flights in
   the air instead of settling every flight every 5 s for it (a long frame each time). What it lets go of is named by
   no list or slot and is retired behind the running submissions (SomeRandomGame 8dbf8b5).

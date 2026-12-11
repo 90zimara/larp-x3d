@@ -224,6 +224,15 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// The translation with every table's constant view read through the lists
+/// (`larp_shader::emit::translate_with_lists`), from the cache when there is one: an entry
+/// of its own. For a pipeline whose stages would pass the root signature's 64 dwords with
+/// views of their own, and for a replacement written for the lists.
+pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
+    translation(container, "shader-lists.dxil", translate)
+}
+
 /// The conservative translation (`larp_shader::emit::translate_conservative`), for the retry
 /// after the host refused a compute program's pipeline: an entry of its own.
 pub(crate) fn host_shader_conservative(container: &[u8]) -> Result<HostShader, String> {
@@ -442,6 +451,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.direct_constants.len() as u32);
+    for d in &s.direct_constants {
+        for value in [u32::from(d.slot), u32::from(d.table), d.entry, d.end] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -527,6 +542,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut direct_constants = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        direct_constants.push(larp_shader::emit::DirectConstant {
+            slot: u8::try_from(r.word()?).ok().filter(|&s| larp_shader::emit::is_constants_slot(s))?,
+            table: u8::try_from(r.word()?).ok()?,
+            entry: r.word()?,
+            end: r.word()?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -542,6 +567,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        direct_constants,
     })
 }
 
@@ -608,4 +634,35 @@ fn the_key_differs_by_the_effective_no_live_quads() {
     assert_ne!(off, list);
     assert_ne!(all, list);
     assert_eq!(all, key(Some("all")));
+}
+
+#[cfg(test)]
+#[test]
+fn a_translation_with_constants_through_root_views_of_their_own_reads_back_whole() {
+    use larp_shader::emit::{DirectConstant, SLOT_CONSTANTS, USER_CONSTANTS_SKEW};
+    let s = HostShader {
+        stage: HwStage::Ps,
+        dxil: vec![1, 2, 3, 4],
+        user_data: vec![UserData { index: 3, slot: 0, root: RootType::Other(USER_CONSTANTS_SKEW), dword: 0 }],
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: vec![SLOT_CONSTANTS, SLOT_CONSTANTS + 1],
+        root_srvs: vec![larp_shader::emit::SLOT_TABLES],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: vec![(1, 8, 0x7F4, 0)],
+        slot_views: Vec::new(),
+        direct_constants: vec![
+            DirectConstant { slot: SLOT_CONSTANTS, table: 1, entry: 1, end: 0x7F4 },
+            DirectConstant { slot: SLOT_CONSTANTS + 1, table: 2, entry: 9, end: 4 },
+        ],
+    };
+    assert_eq!(decode(&encode(&s)), Some(s.clone()));
+    // A slot that is no table constant view's does not read back.
+    let mut bad = s;
+    bad.direct_constants[1].slot = larp_shader::emit::SLOT_TABLES;
+    assert_eq!(decode(&encode(&bad)), None);
 }

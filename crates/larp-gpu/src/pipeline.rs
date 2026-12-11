@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Its translation with every table's constant view read through the lists
+    /// ([`Shader::lists_translated`]).
+    lists: OnceLock<Option<Translated>>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
     pub(crate) cull: bool,
     /// One of the title's final composite programs (`crate::postfx`).
@@ -127,6 +130,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                lists: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
                 ambient: crate::ambient::role_of(bytes),
                 taa2: crate::gametaa::is_resolve(bytes),
@@ -200,7 +204,17 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        let mut applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        // A replacement reads its views through the lists: its bindings are
+                        // those of the translation with no view of its own
+                        // (`LARP_CONSTANTS_CACHED`).
+                        if applied.is_some()
+                            && !t.host.direct_constants.is_empty()
+                            && let Ok(mut listed) = translate_lists(&self.container)
+                        {
+                            applied = crate::shader_replace::apply(&self.hash, self.stage, &mut listed.host);
+                            *t = listed;
+                        }
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
@@ -275,6 +289,33 @@ impl Shader {
                 done.ok()
             },
         )
+    }
+
+    /// The translation with every table's constant view read through the lists
+    /// (`larp_shader::emit::translate_with_lists`), made on first use: for a pipeline
+    /// whose stages together pass the root signature's 64 dwords with views of their own
+    /// (`LARP_CONSTANTS_CACHED`). The translation itself where it has none (a replaced
+    /// program's has none).
+    pub(crate) fn lists_translated(&self) -> Option<&Translated> {
+        let t = self.translated()?;
+        if t.host.direct_constants.is_empty() {
+            return Some(t);
+        }
+        timed(&self.lists, || {
+            let zone = larp_tracy::zone!("shader translation (lists)", "{}", self.hash);
+            let done = translate_lists(&self.container);
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    tracing::debug!(hash = %self.hash, "shader: translated with its tables' constants through the lists");
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(hash = %self.hash, error = %e, "shader: no translation through the lists");
+                    None
+                }
+            }
+        })
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -402,6 +443,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        lists: OnceLock::new(),
         cull: first.cull,
         composite: first.composite,
         ambient: None,
@@ -442,6 +484,20 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     .inspect_err(|_| {
         TRANSLATE_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     })?;
+    Ok(native_half(host, programs))
+}
+
+/// The translation of `container` with every table's constant view read through the
+/// lists (`larp_shader::emit::translate_with_lists`).
+fn translate_lists(container: &[u8]) -> Result<Translated, String> {
+    use larp_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = crate::shader_cache::host_shader_with_lists(container)?;
     Ok(native_half(host, programs))
 }
 

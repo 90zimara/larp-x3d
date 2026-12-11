@@ -140,7 +140,8 @@ pub use rect::rect_list_gs;
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, PACKED_SHIFT_MASK, pack_table_word, shift_packed_on, table_word_slot, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_CONSTANTS, CONSTANTS_VIEWS, CONSTANTS_DIRECT_END, USER_CONSTANTS_SKEW,
+    constants_cached_on, is_constants_slot, PACKED_SHIFT_MASK, pack_table_word, shift_packed_on, table_word_slot, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -507,6 +508,28 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// The tables' constant views the program reads through root constant buffer
+    /// views of their own ([`SLOT_CONSTANTS`], `LARP_CONSTANTS_CACHED`), not through
+    /// the lists; by slot.
+    pub direct_constants: Vec<DirectConstant>,
+}
+
+/// A table's constant view the program reads only by scalar loads at offsets fixed in
+/// its code, from one fixed place in its table: through root CBV `b<slot>` in
+/// [`ROOT_CBV_SPACE`] ([`SLOT_CONSTANTS`]). The host binds it at the view's constants
+/// taken down to 256 bytes, with their skew in [`USER_CONSTANTS_SKEW`], where the bytes
+/// up to `end` read as they read through the view the lists name (the raw view of
+/// [`SLOT_TABLES`]: zeros past what that view shows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectConstant {
+    /// [`SLOT_CONSTANTS`] + k.
+    pub slot: u8,
+    /// The table's root parameter.
+    pub table: u8,
+    /// The view's entry in the table (its byte offset over 32).
+    pub entry: u32,
+    /// The end of the bytes the program reads of it (1..=[`CONSTANTS_DIRECT_END`]).
+    pub end: u32,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -596,6 +619,15 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] with every table's constant view read through the lists
+/// ([`SLOT_TABLES`]), none through a root view of its own: no
+/// [`HostShader::direct_constants`]. For a pipeline whose stages together would pass
+/// the root signature's 64 dwords, and the interface a replacement written for the
+/// lists reads its views by (`larp-gpu`'s `shader_replace`).
+pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_lists(|| translate(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -636,6 +668,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -1620,6 +1653,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        direct_constants: l.direct_constants,
     };
     Ok((shader, wave_size))
 }
