@@ -215,6 +215,13 @@ pub fn set_host_vendor(id: u32) {
     HOST_VENDOR.store(id, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// What this fork (`opt/7800x3d`) translates differently by default, for the start's line:
+/// the f16 narrowing's form (`LARP_F16_NATIVE`) and the default-on levers. Call it after
+/// [`set_host_vendor`] and [`set_host_driver`].
+pub fn fork_translation_line() -> String {
+    format!("f16 narrowing {}; {}", f16_form_name(), lower::fork_line())
+}
+
 /// The host GPU's PCI vendor id ([`set_host_vendor`]; 0 not known).
 pub(crate) fn host_vendor() -> u32 {
     HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed)

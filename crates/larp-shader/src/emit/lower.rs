@@ -33,6 +33,7 @@ mod halves;
 /// Translation levers behind `LARP_*` switches, a child module likewise.
 #[path = "levers.rs"]
 mod levers;
+pub(super) use levers::fork_line;
 /// Analyses of lanes and waves made before lowering, a child module likewise.
 #[path = "lanes.rs"]
 mod lanes;

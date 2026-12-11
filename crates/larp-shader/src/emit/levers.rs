@@ -2,6 +2,10 @@
 //! unless its `LARP_*` switch is `1`. Every switch is in [`crate::SWITCHES`], so the
 //! shader cache keys on it.
 //!
+//! This fork (`opt/7800x3d`, for one machine) turns three of them on by default, each off
+//! with `=0`: `LARP_MINMAX_NONZERO`, `LARP_BFE_NATIVE` and `LARP_LEGACY_NEUTRAL` (with a
+//! normal constant only, [`zero_test`]); [`fork_line`] says what is on.
+//!
 //! - `LARP_MINMAX_NONZERO`: `max`/`min` of floats without the two-zeros test where one
 //!   operand is a constant that is no zero. Exact.
 //! - `LARP_BFE_NATIVE`: `v_bfe_*`/`s_bfe_*` as DXIL `Ibfe`/`Ubfe`. Exact.
@@ -76,6 +80,14 @@ macro_rules! once {
     }};
 }
 
+/// A switch this fork (`opt/7800x3d`, one machine) turns on by default: on unless `=0`.
+macro_rules! once_on {
+    ($name:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| on_unless_zero($name))
+    }};
+}
+
 /// Whether `name` is not `0`: the picture fixes on by default.
 fn on_unless_zero(name: &str) -> bool {
     !std::env::var_os(name).is_some_and(|v| v == "0")
@@ -97,7 +109,7 @@ pub(super) fn w32_dst_reads() -> bool {
 /// (`LARP_MINMAX_NONZERO=1`): one of them is a constant whose magnitude bits are not
 /// all zero (a denormal or NaN counts), so the two are never both zeros.
 pub(super) fn minmax_skips(m: &Module, a: V, b: V) -> bool {
-    once!("LARP_MINMAX_NONZERO") && never_both_zero(m.float_k(a), m.float_k(b))
+    minmax_nonzero_on() && never_both_zero(m.float_k(a), m.float_k(b))
 }
 
 fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
@@ -105,13 +117,35 @@ fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
     nonzero(a) || nonzero(b)
 }
 
+/// What this fork's default-on levers are, for the start's line.
+pub(crate) fn fork_line() -> String {
+    let say = |on: bool| if on { "on" } else { "off (=0)" };
+    format!(
+        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}",
+        say(minmax_nonzero_on()),
+        say(bfe_native_on()),
+        say(legacy_neutral_on())
+    )
+}
+
 /// `LARP_DXIL_EXACT=1`: see the module comment (one switch with `bitcode::opt::EXACT`).
 pub(super) fn dxil_exact_on() -> bool {
     crate::emit::dxil_exact_on()
 }
 
+/// `LARP_MINMAX_NONZERO`: on by default in this fork (`=0` turns it off).
+pub(super) fn minmax_nonzero_on() -> bool {
+    once_on!("LARP_MINMAX_NONZERO")
+}
+
+/// `LARP_BFE_NATIVE`: on by default in this fork (`=0` turns it off).
 pub(super) fn bfe_native_on() -> bool {
-    once!("LARP_BFE_NATIVE")
+    once_on!("LARP_BFE_NATIVE")
+}
+
+/// `LARP_LEGACY_NEUTRAL`: on by default in this fork (`=0` turns it off).
+pub(super) fn legacy_neutral_on() -> bool {
+    once_on!("LARP_LEGACY_NEUTRAL")
 }
 
 fn colour_guard_on() -> bool {
@@ -166,8 +200,13 @@ enum ZeroTest {
 /// The product differs from the plain one only where one factor is 0 and the other an
 /// infinity or NaN (and in the sign of a zero), so two finite factors or a finite constant
 /// other than 0 need no test, and one finite factor is the one to test.
+///
+/// A constant counts as no zero only when it is a normal number (this fork): a denormal
+/// constant read as 0 by a card that flushes f32 denormals would make 0 x infinity a NaN in
+/// the plain product where the console gives +0; with a normal one, the plain product
+/// differs from the console's only in the sign of a zero.
 fn zero_test(neutral: bool, finite: bool, (fa, ka): (bool, Option<f32>), (fb, kb): (bool, Option<f32>)) -> ZeroTest {
-    let nonzero = |k: Option<f32>| k.is_some_and(|k| k != 0.0 && k.is_finite());
+    let nonzero = |k: Option<f32>| k.is_some_and(f32::is_normal);
     let (fa, fb) = (finite && fa, finite && fb);
     if fa && fb || neutral && (nonzero(ka) || nonzero(kb)) {
         ZeroTest::Plain
@@ -257,7 +296,7 @@ impl Lower<'_> {
             let nan = self.s.m.cmp(c, pred::UNO, m, m);
             return Some(self.s.m.select(c, nan, zero, m));
         }
-        let (neutral, finite) = (once!("LARP_LEGACY_NEUTRAL"), once!("LARP_LEGACY_FINITE"));
+        let (neutral, finite) = (legacy_neutral_on(), once!("LARP_LEGACY_FINITE"));
         if !neutral && !finite {
             return None;
         }
@@ -404,6 +443,10 @@ mod tests {
         assert_eq!(zero_test(false, false, (true, Some(2.0)), (true, None)), ZeroTest::Both, "both switches off");
         assert_eq!(zero_test(true, false, (true, None), (true, None)), ZeroTest::Min, "finite off");
         assert_eq!(zero_test(false, true, (false, Some(2.0)), (true, None)), ZeroTest::B, "neutral off");
+        // (this fork) a denormal constant is no proof of a factor other than 0: tested
+        let tiny = f32::from_bits(1);
+        assert_eq!(zero_test(true, false, (false, Some(tiny)), (false, None)), ZeroTest::Min, "denormal constant");
+        assert_eq!(zero_test(true, false, (false, Some(2.0)), (false, None)), ZeroTest::Plain, "normal constant");
     }
 
     /// The hardware's bit field extract, as [`Lower::bfe`] writes it.
