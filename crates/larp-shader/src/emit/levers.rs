@@ -131,7 +131,7 @@ fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
 pub(crate) fn fork_line() -> String {
     let say = |on: bool| if on { "on" } else { "off (=0)" };
     format!(
-        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}, LARP_TABLE_UNCLAMPED {}, LARP_FAULT_COLD {}, LARP_CLASS_SHORT {}, LARP_SHIFT_PACKED {}",
+        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}, LARP_TABLE_UNCLAMPED {}, LARP_FAULT_COLD {}, LARP_CLASS_SHORT {}, LARP_SHIFT_PACKED {}, LARP_MESH_FOLD {}",
         say(minmax_nonzero_on()),
         say(bfe_native_on()),
         say(legacy_neutral_on()),
@@ -140,7 +140,8 @@ pub(crate) fn fork_line() -> String {
         say(table_unclamped_on()),
         say(fault_cold_on()),
         say(class_short_on()),
-        say(crate::emit::shift_packed_on())
+        say(crate::emit::shift_packed_on()),
+        say(mesh_fold_on())
     )
 }
 
@@ -205,6 +206,17 @@ pub(super) fn class_by_magnitude(mask: u32) -> Option<u8> {
         0x207 => Some(pred::IUGE),
         _ => None,
     }
+}
+
+/// `LARP_MESH_FOLD` (on by default, `=0` turns it off; larpcity/larp #5449 by BeegSchmooze,
+/// after #773 by Bud-Open, GPL-3.0-or-later, CREDITS.md): on waves of 32, a mesh shader of
+/// 64, 96 or 128 lanes whose lanes never meet (no LDS, barriers, quad or wave exchanges but
+/// `waveReadLaneFirst`, no memory writes, one return where it reads the first lane) runs
+/// as one wave of 32 that takes the lanes 32 at a time, each pass the lanes one host wave
+/// of the group had (`bitcode::Module::fold_mesh_wave32`); and `v_mbcnt` of the all-ones
+/// mask in a mesh shader is the console lane itself. The same values for every lane.
+pub(crate) fn mesh_fold_on() -> bool {
+    once_on!("LARP_MESH_FOLD")
 }
 
 /// `LARP_DXIL_EXACT=1`: see the module comment (one switch with `bitcode::opt::EXACT`).

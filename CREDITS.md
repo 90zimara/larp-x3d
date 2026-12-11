@@ -919,3 +919,7 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
   `descriptor/host.rs` `shift_of`, `shader_replace.rs` t253 for replacements, `crates/larp-shader/src/emit/shader.rs`
   `pack_table_word`, `lower.rs` `listed`, `in_heap`, `listed_shift`). Only that part of the pull request; ours: the
   host packs only with the switch on.
+- BeegSchmooze, larpcity #5449 (head 5a5ba4452d and its follow-up, open), after Bud-Open's #773: a mesh shader of
+  64-128 lanes that never meet run as one wave of 32 in passes, and `v_mbcnt` of the all-ones mask in a mesh shader as
+  the lane, with their tests (`LARP_MESH_FOLD`; `bitcode.rs` `fold_mesh_wave32`, `shader.rs` `try_fold_mesh_wave32`,
+  `lower/valu.rs`, `buffer_tests.rs`).

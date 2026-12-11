@@ -33,7 +33,7 @@ mod halves;
 /// Translation levers behind `LARP_*` switches, a child module likewise.
 #[path = "levers.rs"]
 mod levers;
-pub(super) use levers::{fault_cold_on, fork_line, shift_fold_on, table_unclamped_on};
+pub(super) use levers::{fault_cold_on, fork_line, mesh_fold_on, shift_fold_on, table_unclamped_on};
 /// Analyses of lanes and waves made before lowering, a child module likewise.
 #[path = "lanes.rs"]
 mod lanes;
