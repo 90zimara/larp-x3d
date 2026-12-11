@@ -4267,164 +4267,28 @@ impl<'a> Lower<'a> {
 
     /// [`Self::f16_narrow`] of `f` that is a half already (`exact`: an infinity, a NaN or
     /// a value with no more than a half's bits, as a maximum, minimum, median or rounding of
-    /// halves is, clamped or not): with `LARP_F16_NATIVE=1` and `LARP_DXIL_EXACT=1`, without
-    /// the rounding, which leaves such a value as it is (GIMZZY's exact `f16_short`, by way of
-    /// larpcity/larp PR #272).
+    /// halves is, clamped or not): with the short form (`LARP_F16_NATIVE=1`) and
+    /// `LARP_DXIL_EXACT=1`, without the rounding, which leaves such a value as it is
+    /// (GIMZZY's exact `f16_short`, by way of larpcity/larp PR #272).
     fn f16_narrow_exact(&mut self, f: V, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
-        if exact && levers::dxil_exact_on() && super::f16native::f16_native_live() {
-            return self.f16_short(f, rtz, true);
+        if exact && levers::dxil_exact_on() && super::f16native::f16_form() == super::f16native::F16Form::Short {
+            let x = self.as_int(f);
+            return super::f16native::short(&mut self.s, self.cur, x, rtz, true);
         }
         self.f16_bits(f, rtz)
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
-    /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
-    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
-    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, as
+    /// RDNA2 converts: f32 denormals read as zero; an overflow is infinity to nearest, the
+    /// largest half toward zero; a NaN keeps the top of its payload, quieted. By the form
+    /// `LARP_F16_NATIVE` and the host decide ([`super::f16native`]): the emulation on the
+    /// bits, its short form, or the host's own conversion where a test on the card proved
+    /// it gives the same bits for every f32.
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        if super::f16native::f16_native_live() {
-            return self.f16_short(f, rtz, false);
-        }
-        let c = self.cur;
         let x = self.as_int(f);
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
-        let t = self.s.m.bin(c, Bin::LShr, x, k16);
-        let m = k(self, 0x8000);
-        let sign = self.s.m.bin(c, Bin::And, t, m);
-        let m = k(self, 0x7FFF_FFFF);
-        let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
-        let bias = k(self, 0x3800_0000);
-        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
-            self.s.m.bin(c, Bin::LShr, rebased, k13)
-        } else {
-            let one = k(self, 1);
-            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
-            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-            let half = k(self, 0xFFF);
-            let up = self.s.m.bin(c, Bin::Add, rebased, half);
-            let up = self.s.m.bin(c, Bin::Add, up, lsb);
-            self.s.m.bin(c, Bin::LShr, up, k13)
-        };
-        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
-        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let normal = self.s.m.select(c, over, big, normal);
-        let infinity = k(self, 0x7F80_0000);
-        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
-        let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
-        } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
-        };
-        let min_normal = k(self, 0x3880_0000);
-        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
-        let r = self.s.m.select(c, small, den, normal);
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
-        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-        let payload = self.s.m.bin(c, Bin::And, payload, low10);
-        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-        let r = self.s.m.select(c, is_nan, nan, r);
-        self.s.m.bin(c, Bin::Or, r, sign)
-    }
-
-    /// `LARP_F16_NATIVE=1`: [`Self::f16_bits`]'s result by a shorter sequence of operations
-    /// D3D fixes exactly (integers, bit casts, `Round_ne`/`Round_z` to an integer, `fptoui`
-    /// of an integer under 2^11): the normal halves as there; below the smallest normal half
-    /// `fptoui(round(|x| * 2^24))`, the product made exactly by adding 24 to the exponent
-    /// field; the NaN as there. Proof: [`super::f16native`]'s tests (every half, a sample
-    /// of f32, every f32 behind `--ignored`).
-    ///
-    /// `exact` (`f` a half already, [`Self::f16_narrow_exact`]): no rounding. A half's
-    /// mantissa has its low 13 bits clear, so the normal shift drops nothing; a half below
-    /// the smallest normal one times 2^24 is an integer, so `fptoui` needs no rounding; a
-    /// half is never past the largest one, so only an infinity is one (toward zero too).
-    fn f16_short(&mut self, f: V, rtz: bool, exact: bool) -> V {
-        let c = self.cur;
-        let x = self.as_int(f);
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16) = (k(self, 13), k(self, 16));
-        let t = self.s.m.bin(c, Bin::LShr, x, k16);
-        let m = k(self, 0x8000);
-        let sign = self.s.m.bin(c, Bin::And, t, m);
-        let m = k(self, 0x7FFF_FFFF);
-        let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
-        let bias = k(self, 0x3800_0000);
-        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if exact || rtz {
-            self.s.m.bin(c, Bin::LShr, rebased, k13)
-        } else {
-            let one = k(self, 1);
-            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
-            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-            let half = k(self, 0xFFF);
-            let up = self.s.m.bin(c, Bin::Add, rebased, half);
-            let up = self.s.m.bin(c, Bin::Add, up, lsb);
-            self.s.m.bin(c, Bin::LShr, up, k13)
-        };
-        let inf = k(self, 0x7C00);
-        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let infinity = k(self, 0x7F80_0000);
-        let normal = if rtz && !exact {
-            // An overflow is the largest half toward zero; an infinity stays one.
-            let big = k(self, 0x7BFF);
-            let normal = self.s.m.select(c, over, big, normal);
-            let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
-            self.s.m.select(c, is_inf, inf, normal)
-        } else {
-            // (to nearest an infinity is past the largest half too)
-            self.s.m.select(c, over, inf, normal)
-        };
-        // Below the smallest normal half: |x| * 2^24 (exact: the exponent field moved up by
-        // 24), rounded to an integer, is the half's bits; an f32 denormal gives 0.
-        let scale = k(self, 0x0C00_0000);
-        let scaled = self.s.m.bin(c, Bin::Add, a, scale);
-        let scaled = self.as_float(scaled);
-        // (DXIL unary 29 Round_z, 26 Round_ne; none for a half, an integer here already)
-        let scaled = if exact { scaled } else { self.unary(if rtz { 29 } else { 26 }, scaled) };
-        let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
-        let min_normal = k(self, 0x3880_0000);
-        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
-        let r = self.s.m.select(c, small, den, normal);
-        // NaN: the top of its payload, quieted (as the emulation, as RDNA2 converts).
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
-        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-        let payload = self.s.m.bin(c, Bin::And, payload, low10);
-        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-        let r = self.s.m.select(c, is_nan, nan, r);
-        self.s.m.bin(c, Bin::Or, r, sign)
+        let form = super::f16native::f16_form();
+        super::f16native::narrow(&mut self.s, self.cur, x, rtz, form)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's

@@ -90,6 +90,9 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    /// A 16-bit float (`half`): only between a narrowing `fptrunc` and its bit cast
+    /// (`super::f16native`); a module with one declares native 16-bit types.
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -169,6 +172,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// To a narrower float (`half`, `super::f16native`).
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -352,6 +357,21 @@ impl Module {
     }
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
+    }
+    /// How many instructions the module has made (a count of a lowering's operations).
+    #[cfg(test)]
+    pub fn inst_count(&self) -> usize {
+        self.insts.len()
+    }
+    /// The 16-bit float type (`super::f16native`).
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
+    /// Whether an instruction makes a 16-bit float: the module then needs native 16-bit
+    /// types (`Shader::finish`'s flags, the data layout [`Self::write`] gives).
+    pub fn uses_half(&self) -> bool {
+        let Some(&half) = self.type_ids.get(&TypeDef::Half) else { return false };
+        self.insts.iter().any(|i| i.ty.0 == half)
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
@@ -1026,6 +1046,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -1054,11 +1075,13 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        // (DXC's layout with native 16-bit types: 8- and 16-bit values in their own size)
+        let layout: &[u8] = if self.uses_half() {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], layout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id

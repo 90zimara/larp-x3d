@@ -204,6 +204,8 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     VENDOR.store(desc.VendorId, Relaxed);
     DEVICE.store(desc.DeviceId, Relaxed);
     larp_shader::emit::set_host_vendor(desc.VendorId);
+    // (the f16 narrowing's host form is proven by card and driver: `larp_shader::emit::f16native`)
+    larp_shader::emit::set_host_driver(&driver_text(desc.VendorId, umd));
     say_no_live_quads();
     // On by default on AMD and Intel (#296): decided and said here, before any pipeline is made.
     crate::pipeline::say_compiler_guard();

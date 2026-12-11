@@ -111,6 +111,7 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod f16native;
+pub use f16native::{f16_form_name, f16_host_form, set_host_driver};
 mod interphigh;
 mod lower;
 mod made;
@@ -212,6 +213,11 @@ static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// Tells the translator the host GPU's PCI vendor id, for the AMD switches below.
 pub fn set_host_vendor(id: u32) {
     HOST_VENDOR.store(id, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's PCI vendor id ([`set_host_vendor`]; 0 not known).
+pub(crate) fn host_vendor() -> u32 {
+    HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The default of a switch for AMD's D3D12 shader compiler: what is asked (`1` / `0`), else on

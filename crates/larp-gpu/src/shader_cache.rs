@@ -114,6 +114,8 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::join_edges()),
             u8::from(larp_shader::emit::mad64_carry_dwords()),
             u8::from(larp_shader::emit::i64_compare_dwords()),
+            // the f16 narrowing by the host's conversion: by card and driver, not the switch alone
+            u8::from(larp_shader::emit::f16_host_form()),
         ]);
         // And `LARP_NO_LIVE_QUADS` as this host takes it (on by default on AMD under Windows).
         key_no_live_quads(&mut hash, larp_shader::emit::no_live_quads_key().as_deref());
