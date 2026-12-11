@@ -233,6 +233,7 @@ fn out_text(out: Out) -> String {
         Out::LeftStick(d) => stick("left", d),
         Out::RightStick(d) => stick("right", d),
         Out::MiniGame => "[minigame] on or off".into(),
+        Out::Walk => "walk (the left stick shortened)".into(),
         Out::Nothing => "no pad input known yet".into(),
     }
 }

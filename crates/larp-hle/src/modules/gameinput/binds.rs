@@ -67,6 +67,9 @@ pub(super) enum Out {
     RightStick(Dir),
     /// The [minigame] section on or off (`mini_game`, a toggle).
     MiniGame,
+    /// Walking slowly while held: the left stick shortened to [`Binds::walk_scale`] (larpcity's
+    /// `walk`, release/v1.3.0 f2d29fea).
+    Walk,
     /// Known to the keymap; no pad input of this game is known for it yet.
     Nothing,
 }
@@ -238,6 +241,9 @@ const FOOT: &[Action] = &[
     // Older names, from before sections.
     a(&["horn"], P(LEFT_STICK)),
     a(&["headlights"], P(B)),
+    // Held: walk slowly, the move keys' left stick shortened to `walk_scale` (larpcity's `walk`,
+    // its Classic PC profile's G). Unbound in the keymap.
+    a(&["walk"], Out::Walk),
 ];
 const AIM: &[Action] = &[
     // The game's SNIPER_ZOOM_IN / _OUT_SECONDARY (modeape's LARP_SCROLL_SCOPE_ZOOM too).
@@ -632,6 +638,8 @@ pub(super) struct Binds {
     mouse: HashMap<Ctx, MouseMode>,
     /// [mouse]'s `stick_speed`: the mouse as the right stick, times this.
     pub(super) stick_speed: f32,
+    /// [mouse]'s `walk_scale`: the left stick's length while a `walk` key is held (0.1 - 0.95, 0.4).
+    pub(super) walk_scale: f32,
     /// The weapon wheel's keys [tab_menu]'s keep_open took (#280: the file's keep_open lacked them).
     kept_open: Vec<Key>,
 }
@@ -804,6 +812,7 @@ const SETTINGS: &[&str] = &[
     "aim_sensitivity",
     "vehicle_sensitivity",
     "aircraft_sensitivity",
+    "walk_scale",
 ];
 
 impl Binds {
@@ -936,6 +945,8 @@ impl Binds {
         let long = setting("long_press_ms").and_then(|v| v.parse::<u64>().ok()).filter(|ms| (100..=5000).contains(ms)).unwrap_or(600);
         let stick_speed =
             setting("stick_speed").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && (0.1..=10.0).contains(v)).unwrap_or(1.0);
+        // larpcity's walk_scale: 0.4, held within 0.1 - 0.95.
+        let walk_scale = setting("walk_scale").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(0.4, |v| v.clamp(0.1, 0.95));
         let mut mouse = HashMap::new();
         for (ctx, name) in SECTIONS {
             let mode = match setting(name).as_deref() {
@@ -949,7 +960,7 @@ impl Binds {
             };
             mouse.insert(ctx, mode);
         }
-        (Binds { list, long: Duration::from_millis(long), mouse, stick_speed, kept_open }, problems)
+        (Binds { list, long: Duration::from_millis(long), mouse, stick_speed, walk_scale, kept_open }, problems)
     }
 
     /// The pad buttons of the game's `scheme`: the tables' (the default scheme's) or [`CLASSIC`]'s.
@@ -1058,6 +1069,8 @@ pub(super) struct Pressed {
     pub(super) right_trigger: f32,
     pub(super) left: [f32; 2],
     pub(super) right: [f32; 2],
+    /// A `walk` key is held: the left stick is shortened (already, in `left`).
+    pub(super) walk: bool,
 }
 
 /// One binding's state between polls.
@@ -1102,6 +1115,13 @@ pub(super) struct State {
 pub(super) fn within_circle([x, y]: [f32; 2]) -> [f32; 2] {
     let len = x.hypot(y);
     if len > 1.0 { [x / len, y / len] } else { [x, y] }
+}
+
+/// The left stick while walking: its direction kept, its length `scale` (still: still). After
+/// larpcity's `walk_stick` (release/v1.3.0 f2d29fea, GPL-3.0).
+fn walk_stick([x, y]: [f32; 2], scale: f32) -> [f32; 2] {
+    let len = x.hypot(y);
+    if len <= 0.001 { [x, y] } else { [x / len * scale, y / len * scale] }
 }
 
 impl State {
@@ -1264,6 +1284,7 @@ impl State {
                 RT => out.right_trigger = 1.0,
                 Out::LeftStick(dir) => stick(&mut out.left, dir),
                 Out::RightStick(dir) => stick(&mut out.right, dir),
+                Out::Walk => out.walk = true,
                 Out::MiniGame | Nothing => {}
             }
         }
@@ -1282,6 +1303,9 @@ impl State {
                 *v = v.clamp(-1.0, 1.0);
             }
             *axes = within_circle(*axes);
+        }
+        if out.walk {
+            out.left = walk_stick(out.left, binds.walk_scale);
         }
         self.holds.retain(|h| raw(&h.key));
         out
@@ -1970,6 +1994,30 @@ dpad_right = Right
         assert_eq!(keys(&b, Ctx::Aim, "scope_in"), vec![Key { vk: WHEEL_UP, with: 0x10 }]);
         assert_eq!(native_key(Key { vk: 0xBE, with: 0 }).as_deref(), Some("0xBE"));
         assert_eq!(native_key(Key { vk: 0x63, with: 0 }).as_deref(), Some("Numpad3"));
+    }
+
+    /// larpcity's walk: held, the move keys' left stick is as long as `walk_scale` (0.4 unless said), its
+    /// direction kept; alone it moves nothing; in a vehicle the key is the section's (G: the horn there).
+    #[test]
+    fn walk_shortens_the_left_stick() {
+        let t = Instant::now();
+        let b = binds("[foot]\nwalk = G\n[vehicle]\nhorn = G\n");
+        assert_eq!(b.walk_scale, 0.4);
+        let len = |v: [f32; 2]| v[0].hypot(v[1]);
+        let p = at(&b, &mut State::new(), Ctx::Foot, &["W", "G"], t);
+        assert!(p.walk && (p.left[1] - 0.4).abs() < 1e-6 && p.left[0] == 0.0, "{p:?}");
+        let p = at(&b, &mut State::new(), Ctx::Foot, &["W", "D", "G"], t);
+        assert!((len(p.left) - 0.4).abs() < 1e-5 && (p.left[0] - p.left[1]).abs() < 1e-6, "{p:?}");
+        assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["G"], t), Pressed { walk: true, ..Pressed::default() });
+        // Aiming on foot walks too ([aim] lies over [foot]); in a vehicle G is the horn.
+        assert!((len(at(&b, &mut State::new(), Ctx::Aim, &["S", "G"], t).left) - 0.4).abs() < 1e-6);
+        let p = at(&b, &mut State::new(), Ctx::Vehicle, &["G"], t);
+        assert_eq!((p.walk, p.buttons), (false, LEFT_STICK));
+        // walk_scale from [mouse], held within 0.1 - 0.95.
+        assert_eq!(binds("[mouse]\nwalk_scale = 0.6\n").walk_scale, 0.6);
+        assert_eq!(binds("[mouse]\nwalk_scale = 3\n").walk_scale, 0.95);
+        assert_eq!(binds("walk_scale = 0.05\n").walk_scale, 0.1);
+        assert_eq!(walk_stick([0.0, 0.0], 0.4), [0.0, 0.0]);
     }
 
     /// A player's controls.ini on disk (`LARP_CHECK_CONTROLS_INI`, its path) reads whole: none of its
