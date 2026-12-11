@@ -1188,6 +1188,40 @@ enum Source {
     Own(usize),
 }
 
+/// `LARP_SHIFT_PACKED` (`larp_shader::emit::shift_packed_on`; after larpcity/larp #5478 by
+/// xinsys, GPL-3.0-or-later, CREDITS.md): a list's word for the view at host slot `word`,
+/// with the raw view's shift (4, 8 or 12 bytes, its `SLOT_SHIFTS` dword) in bits 28..29,
+/// which the translation reads in place of the shift table. A word with `BYTES_IN_HEAP`
+/// as it is.
+#[inline]
+fn pack_table_word(word: u32, host: &crate::descriptor::host::HostHeap) -> u32 {
+    if word & larp_shader::emit::BYTES_IN_HEAP != 0 || !larp_shader::emit::shift_packed_on() {
+        return word;
+    }
+    let slot = table_word_slot(word);
+    larp_shader::emit::pack_table_word(slot, host.shift_of(slot))
+}
+
+/// The host slot a list's word names ([`pack_table_word`]).
+#[inline]
+fn table_word_slot(word: u32) -> u32 {
+    larp_shader::emit::table_word_slot(word)
+}
+
+/// Whether a list's words hold a packed shift ([`pack_table_word`]).
+#[inline]
+fn has_packed_shift(words: &[u32]) -> bool {
+    words.iter().any(|&w| w & larp_shader::emit::BYTES_IN_HEAP == 0 && w & larp_shader::emit::PACKED_SHIFT_MASK != 0)
+}
+
+/// A replacement's list: its words with no packed shift (a replacement reads `SLOT_SHIFTS`).
+#[inline]
+fn strip_table_words_shifts(words: &mut [u32]) {
+    for w in words {
+        *w = table_word_slot(*w);
+    }
+}
+
 /// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
 /// tables named in its host list, a bit each: named (the state's lists
 /// named the slot since it was made live, [`State::live`]), and made
@@ -5606,7 +5640,8 @@ impl State {
                         }),
                 );
             }
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            let strip_shifts = t.replaced && has_packed_shift(&built.words);
+            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -5649,6 +5684,9 @@ impl State {
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
+                }
+                if t.replaced {
+                    strip_table_words_shifts(&mut words[start..]);
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
@@ -5730,7 +5768,7 @@ impl State {
                     Source::Table(table) => &self.built_ref(compute, table).words,
                     Source::Own(start) => &words[start..start + p.len],
                 };
-                crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
+                crate::shows::listed(list_words, |word| host.cpu(table_word_slot(word)).ptr, || program_of(self.pipeline, t));
             }
         }
         let view = match self.list_views.get(&(heap_key, target)) {
@@ -5890,7 +5928,9 @@ impl State {
                     // A single slot of the list's own with a view of the
                     // record: taken again for the same record, as at a walk
                     // again. (A constant view's bytes are taken anew.)
-                    Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
+                    Some(old) if Own::of(old) != Own::Place => {
+                        Some((Own::of(old), table_word_slot(built.words[k as usize])))
+                    }
                     _ => None,
                 };
                 if from_before {
@@ -5946,7 +5986,8 @@ impl State {
                 let word = &mut built.words[k as usize];
                 let kept = match Own::of(*e) {
                     Own::None => None,
-                    own => Some((own, *word)),
+                    Own::Place => Some((Own::Place, *word)),
+                    own => Some((own, table_word_slot(*word))),
                 };
                 let entry =
                     self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
@@ -6072,7 +6113,7 @@ impl State {
         // in the thread's new set, and the list's word shows the same view
         // until the list ends (`stage::moved`), as a standing list's does.
         let record = crate::descriptor::staged_record(handle);
-        if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(word) {
+        if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(table_word_slot(word)) {
             tablefill::add(N::CarrySetEnded, 1);
             return;
         }
@@ -6113,10 +6154,16 @@ impl State {
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle)
+        let slot = if word & larp_shader::emit::BYTES_IN_HEAP == 0 {
+            Some(table_word_slot(word))
+        } else {
+            None
+        };
+        if let Some(slot) = slot
+            && let Some(r) = crate::descriptor::staged_record(handle)
             && let Some(q) = stage::quick(&r)
-            && q.index == word
-            && let Some(n) = stage::numbered(word)
+            && q.index == slot
+            && let Some(n) = stage::numbered(slot)
         {
             if self.seen.named.test(n)
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
@@ -6127,7 +6174,7 @@ impl State {
                 return Some(lasts);
             }
             if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == word
+                && taken.index() == slot
             {
                 return match readable(list, kind, taken.view(), Some(&taken)) {
                     Some(steady) if self.seen.named.test(n) => {
@@ -6298,7 +6345,7 @@ impl State {
                 count(staged_kind);
                 as_constants();
                 let lasts = ready.unwrap_or(Lasts::Counts);
-                return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
+                return Some(Entry { word: pack_table_word(q.index, host), owed: ready.is_none(), lasts, own: Own::None });
             }
         }
         // What follows a view's slot: its memory made readable if the stage
@@ -6361,7 +6408,7 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
-                    return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
+                    return Some(Entry { word: pack_table_word(index, host), owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
                 Got::Refused(view) => {
@@ -6377,7 +6424,7 @@ impl State {
                     let steady = after(&view, None);
                     count(single_kind);
                     as_constants();
-                    return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
+                    return Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                 }
                 Got::Gone => None,
             },
@@ -6455,7 +6502,7 @@ impl State {
                 let steady = after(&view, None);
                 count(single_kind);
                 as_constants();
-                Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
+                Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
             }
             None => {
                 once!("table entry: one its layout names holds no view, it is given the null slot");
@@ -6489,7 +6536,7 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        Some(index)
+        Some(pack_table_word(index, host))
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
@@ -6512,7 +6559,7 @@ impl State {
         }
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
-        Some(index)
+        Some(pack_table_word(index, host))
     }
 
     /// Diagnostics builds, at an entry of
@@ -8140,5 +8187,45 @@ mod pr272_tests {
         assert!(cache.hit_or_record(k2, ptr, address, len));
         cache.clear();
         assert!(!cache.hit_or_record(k2, ptr, address, len));
+    }
+}
+
+#[cfg(test)]
+mod table_word_tests {
+    use super::{has_packed_shift, strip_table_words_shifts, table_word_slot};
+    use larp_shader::emit::{BYTES_IN_HEAP, PACKED_SHIFT_MASK, SHIFT_STRUCTURE, pack_table_word, shift_packed_on};
+
+    /// `LARP_SHIFT_PACKED` (after larpcity/larp #5478): shifts 4, 8 and 12 go into bits
+    /// 28..29 of a slot's word and come back out; a word with `BYTES_IN_HEAP` is never
+    /// changed; a replacement's words lose them.
+    #[test]
+    fn a_list_word_carries_its_raw_views_shift() {
+        if !shift_packed_on() {
+            return;
+        }
+        let slot = 0x000A_BCDE;
+        for shift in [0u32, 4, 8, 12] {
+            let w = pack_table_word(slot, shift);
+            assert_eq!(w & BYTES_IN_HEAP, 0);
+            assert_eq!(w & (1 << 30), 0);
+            assert_eq!(table_word_slot(w), slot);
+            assert_eq!((w >> 26) & 12, shift, "the translation's decode");
+            assert_eq!(pack_table_word(w, shift), w);
+        }
+        for shift in [1u32, 2, 3, 5, 7, 9, 13, 16, SHIFT_STRUCTURE, 255, 260] {
+            assert_eq!(pack_table_word(slot, shift), slot, "{shift}");
+        }
+        let heap_word = BYTES_IN_HEAP | 0x0234_5678;
+        for shift in [0u32, 4, 8, 12] {
+            assert_eq!(pack_table_word(heap_word, shift), heap_word);
+        }
+        assert_eq!(table_word_slot(heap_word), heap_word);
+        let mut table = vec![pack_table_word(123, 0), pack_table_word(456, 4), pack_table_word(789, 8), pack_table_word(999_999, 12), heap_word];
+        assert!(has_packed_shift(&table));
+        strip_table_words_shifts(&mut table);
+        assert!(!has_packed_shift(&table));
+        assert_eq!(table, vec![123, 456, 789, 999_999, heap_word]);
+        assert!(table.iter().all(|w| w & BYTES_IN_HEAP != 0 || w & PACKED_SHIFT_MASK == 0));
+        assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
     }
 }

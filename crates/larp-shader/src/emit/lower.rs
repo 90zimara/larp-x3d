@@ -33,7 +33,7 @@ mod halves;
 /// Translation levers behind `LARP_*` switches, a child module likewise.
 #[path = "levers.rs"]
 mod levers;
-pub(super) use levers::{fork_line, shift_fold_on, table_unclamped_on};
+pub(super) use levers::{fault_cold_on, fork_line, mesh_fold_on, shift_fold_on, table_unclamped_on};
 /// Analyses of lanes and waves made before lowering, a child module likewise.
 #[path = "lanes.rs"]
 mod lanes;
@@ -1044,18 +1044,53 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
     Some(out)
 }
 
-/// [`branches_around`] for the program being emitted: with `by_hash::ALIKE`, the branches
-/// at which lanes may part are those [`super::alike`] finds.
+/// [`branches_around`] for the program being emitted: with [`use_alike`], the branches at
+/// which lanes may part are those [`super::alike`] finds.
 pub(super) fn branches_around_of(
     p: &Program,
     st: &Structured,
     res: &crate::resource::Resources,
+    native: &NativeProgram,
     needs: &[usize],
 ) -> Option<Vec<usize>> {
-    if super::by_hash::current_lowering().alike {
+    if use_alike(p, native) {
         return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);
     }
     branches_around(st, needs)
+}
+
+/// Whether the lowering asks [`super::alike`] what the console wave holds alike: for the
+/// programs `by_hash::ALIKE` names, and with `LARP_AUTO_ALIKE` ([`levers::auto_alike_on`])
+/// for every program of their shape: a console wave64 compute program of one wave per group
+/// (64 threads) on a host of 32-lane waves, with at least four `v_readfirstlane_b32`
+/// (wave-uniform data kept in VGPRs). The analysis is the same either way; only which programs
+/// get it differs (SomeRandomGame 4f515f8, from VIKit).
+fn use_alike(p: &Program, native: &NativeProgram) -> bool {
+    if super::by_hash::current_lowering().alike {
+        return true;
+    }
+    let group = match native.io {
+        StageIo::Cs(cs) => Some(cs.threads.iter().product::<u32>()),
+        _ => None,
+    };
+    let reads = || p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == "v_readfirstlane_b32").take(4).count();
+    auto_alike_candidate(levers::auto_alike_on(), native.wave64, host_uses_wave32(), group, reads)
+}
+
+/// [`use_alike`]'s automatic trigger.
+fn auto_alike_candidate(enabled: bool, wave64: bool, wave32: bool, group: Option<u32>, reads: impl FnOnce() -> usize) -> bool {
+    enabled && wave64 && wave32 && group == Some(64) && reads() >= 4
+}
+
+#[test]
+fn auto_alike_needs_the_whole_shape() {
+    assert!(auto_alike_candidate(true, true, true, Some(64), || 4));
+    assert!(!auto_alike_candidate(false, true, true, Some(64), || 4));
+    assert!(!auto_alike_candidate(true, false, true, Some(64), || 4));
+    assert!(!auto_alike_candidate(true, true, false, Some(64), || 4));
+    assert!(!auto_alike_candidate(true, true, true, Some(128), || 4));
+    assert!(!auto_alike_candidate(true, true, true, None, || 4));
+    assert!(!auto_alike_candidate(true, true, true, Some(64), || 3));
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
@@ -1888,7 +1923,7 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
-                    if super::by_hash::current_lowering().alike {
+                    if use_alike(p, x.native) {
                         alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
                     }
                     let every = match &alike {
@@ -3635,16 +3670,30 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
+        // The place: `page % (MEMORY_FAULTS - 1) + 1` dwords in. With `LARP_FAULT_COLD` (on)
+        // it is computed in the guarded block, which only a lane that stores enters
+        // (larpcity/larp #5518): the same store, no remainder on the path every access takes.
+        let place_at = |l: &mut Self, b: usize| {
+            let places = k(l, MEMORY_FAULTS - 1);
+            let place = l.s.m.bin(b, Bin::URem, page, places);
+            let one = k(l, 1);
+            let place = l.s.m.bin(b, Bin::Add, place, one);
+            let k2 = k(l, 2);
+            l.s.m.bin(b, Bin::Shl, place, k2)
+        };
+        let cold = fault_cold_on();
+        let place = if cold { None } else { Some(place_at(self, c)) };
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        let place = match place {
+            Some(place) => place,
+            None => {
+                let b = self.cur;
+                place_at(self, b)
+            }
+        };
         self.s.op(
             self.cur,
             "rawBufferStore.i32",
@@ -8615,6 +8664,12 @@ impl<'a> Lower<'a> {
         }
         if props != (11, 0) {
             self.note_slot(src);
+            if super::shader::shift_packed_on() && self.through_tables(src, false) {
+                // (`LARP_SHIFT_PACKED`: the word's slot without its view's shift; a view
+                // from the view heap is below 2^28, and a word with bit 31 keeps it.)
+                let keep = self.s.m.i32(super::shader::PACKED_WORD_KEEP);
+                return self.s.m.bin(self.cur, Bin::And, index, keep);
+            }
             return index;
         }
         if self.through_tables(src, false) { self.in_heap(index).1 } else { index }
@@ -8691,7 +8746,14 @@ impl<'a> Lower<'a> {
         let flag = self.s.m.bin(c, Bin::LShr, entry, top);
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let slot = self.s.m.select(c, in_heap, heap_view, entry);
+        // (`LARP_SHIFT_PACKED`: a slot's word without its view's shift.)
+        let slot = if super::shader::shift_packed_on() {
+            let keep = self.s.m.i32(super::shader::PACKED_WORD_KEEP);
+            self.s.m.bin(c, Bin::And, entry, keep)
+        } else {
+            entry
+        };
+        let slot = self.s.m.select(c, in_heap, heap_view, slot);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
@@ -9062,12 +9124,28 @@ impl<'a> Lower<'a> {
     /// through a table's list, the offset of its bytes in the heap view
     /// where the word names them there ([`Self::in_heap`]), as the raw
     /// handle of [`Self::listed`] is then the heap view's.
+    ///
+    /// With `LARP_SHIFT_PACKED` (`shader::shift_packed_on`) a word every leaf of `src` reads
+    /// from a list holds the shift itself, `(word >> 26) & 12`: no load. Where some leaf is
+    /// the view heap's, the shift is read by the word's slot (bits 28..29 cleared; a heap
+    /// slot is below 2^28).
     fn listed_shift(&mut self, src: &Source, index: V) -> V {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
-        let shift = self.shift_at(index);
+        let shift = if !super::shader::shift_packed_on() {
+            self.shift_at(index)
+        } else if self.through_tables(src, true) {
+            let c = self.cur;
+            let (k26, k12) = (self.s.m.i32(26), self.s.m.i32(12));
+            let s = self.s.m.bin(c, Bin::LShr, index, k26);
+            self.s.m.bin(c, Bin::And, s, k12)
+        } else {
+            let keep = self.s.m.i32(super::shader::PACKED_WORD_KEEP);
+            let slot = self.s.m.bin(self.cur, Bin::And, index, keep);
+            self.shift_at(slot)
+        };
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
@@ -12777,6 +12855,107 @@ mod int_image_load_tests {
             }
         }
         names
+    }
+
+    /// Calls `record` with the enclosing block's id, the code and the operands of every
+    /// record of a DXIL bitcode stream produced by `emit::bitcode::Module` (unabbreviated
+    /// LLVM 3.7 records), the reader of [`dxil_names`] (after larpcity/larp's, #5518).
+    fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+        let start = dxil.windows(4).position(|w| w == b"BC\xc0\xde").expect("BC magic in DXIL");
+        let bc = &dxil[start + 4..];
+        let mut pos = 0usize;
+        let mut read = |pos: &mut usize, n: usize| {
+            let mut v = 0u64;
+            for i in 0..n {
+                let bit = (bc[*pos / 8] >> (*pos % 8)) & 1;
+                v |= u64::from(bit) << i;
+                *pos += 1;
+            }
+            v
+        };
+        let vbr = |pos: &mut usize, width: usize, read: &mut dyn FnMut(&mut usize, usize) -> u64| {
+            let mask = (1u64 << (width - 1)) - 1;
+            let (mut v, mut shift) = (0u64, 0);
+            loop {
+                let chunk = read(pos, width);
+                v |= (chunk & mask) << shift;
+                if chunk >> (width - 1) == 0 {
+                    return v;
+                }
+                shift += width - 1;
+            }
+        };
+        let align32 = |pos: &mut usize| *pos = pos.div_ceil(32) * 32;
+        let mut stack: Vec<(u64, usize)> = Vec::new();
+        while pos + 2 <= bc.len() * 8 {
+            let width = stack.last().map_or(2, |s| s.1);
+            match read(&mut pos, width) {
+                0 => {
+                    align32(&mut pos);
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                1 => {
+                    let id = vbr(&mut pos, 8, &mut read);
+                    let new_width = vbr(&mut pos, 4, &mut read) as usize;
+                    align32(&mut pos);
+                    let _len_words = read(&mut pos, 32);
+                    stack.push((id, new_width));
+                }
+                3 => {
+                    let code = vbr(&mut pos, 6, &mut read);
+                    let n = vbr(&mut pos, 6, &mut read) as usize;
+                    let ops: Vec<u64> = (0..n).map(|_| vbr(&mut pos, 6, &mut read)).collect();
+                    record(stack.last().map(|s| s.0), code, &ops);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// `LARP_FAULT_COLD` (larpcity/larp #5518 by larp-local): the fault ring's place
+    /// (`page % (MEMORY_FAULTS - 1)`, plus one, times four) is computed only in the block of
+    /// the lanes that store a fault, not on the path every title memory access takes.
+    #[test]
+    fn memory_fault_place_is_in_the_cold_block() {
+        if !super::fault_cold_on() {
+            return;
+        }
+        // global_load_dword v0, v[1:2], off: FLAT (0x37), seg 2 (global), op 0x0C, saddr 0x7D
+        let global_load: [u32; 2] = [0x37 << 26 | 0x0C << 18 | 2 << 14, 0x7D << 16 | 1];
+        #[allow(unused_mut)]
+        let mut dxil = emit_image_load_cs(&global_load);
+        #[cfg(windows)]
+        if let Some(path) = crate::emit::validator::Validator::default_path()
+            && let Ok(mut val) = crate::emit::validator::Validator::load(Some(&path))
+        {
+            assert!(val.validate(&mut dxil).is_ok(), "the DXIL validates");
+        }
+        // FUNCTION_BLOCK (12) records cut into blocks at RET (10) and BR (11); a BINOP (2)
+        // of opcode 5 is a URem. Each block: its URems and its branch's operands.
+        let mut blocks: Vec<(usize, Option<Vec<u64>>)> = vec![(0, None)];
+        dxil_records(&dxil, |blk, code, ops| {
+            if blk != Some(12) {
+                return;
+            }
+            if code == 2 && ops.get(2) == Some(&5) {
+                blocks.last_mut().unwrap().0 += 1;
+            } else if code == 10 || code == 11 {
+                if code == 11 {
+                    blocks.last_mut().unwrap().1 = Some(ops.to_vec());
+                }
+                blocks.push((0, None));
+            }
+        });
+        let total: usize = blocks.iter().map(|b| b.0).sum();
+        assert_eq!(total, 1, "one URem: {blocks:?}");
+        // The URem's block is entered by a conditional branch only (the guarded store's).
+        let at = blocks.iter().position(|b| b.0 == 1).unwrap();
+        assert_ne!(at, 0, "not in the entry block: {blocks:?}");
+        let entered: Vec<&Vec<u64>> = blocks.iter().filter_map(|b| b.1.as_ref()).filter(|br| br.contains(&(at as u64))).collect();
+        assert!(entered.iter().all(|br| br.len() == 3 && br[0] == at as u64), "{blocks:?}");
+        assert!(!entered.is_empty(), "{blocks:?}");
     }
 
     #[test]

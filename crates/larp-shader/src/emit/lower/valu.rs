@@ -2119,6 +2119,32 @@ impl<'a> Lower<'a> {
                 // Bits of the mask's low (high) half below this lane, plus src1:
                 // with an all-ones mask, the lane index.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                // `LARP_MESH_FOLD` (larpcity/larp #5449, after #773 by Bud-Open): with the
+                // all-ones mask (`-1`) in a mesh shader, whose lanes are the console's, the
+                // count is the lane index itself (0..63): no shifts, mask and countbits.
+                if super::levers::mesh_fold_on()
+                    && self.s.mesh.is_some()
+                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))))
+                {
+                    let lane = self.console_lane();
+                    if !self.x.native.wave64 {
+                        return Ok(if name == "v_mbcnt_lo_u32_b32" {
+                            self.s.m.bin(c, Bin::Add, lane, b)
+                        } else {
+                            b
+                        });
+                    }
+                    let k32 = k(self, 32);
+                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                    let count = if name == "v_mbcnt_lo_u32_b32" {
+                        self.s.m.select(c, low, lane, k32)
+                    } else {
+                        let zero = k(self, 0);
+                        let high = self.s.m.bin(c, Bin::Sub, lane, k32);
+                        self.s.m.select(c, low, zero, high)
+                    };
+                    return Ok(self.s.m.bin(c, Bin::Add, count, b));
+                }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
                 if self.mask_data == MaskData::Host {
@@ -2172,7 +2198,7 @@ impl<'a> Lower<'a> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
         let r = match ty {
-            "f32" | "f16" if op == "class" => {
+            "f32" | "f16" if op == "class" => 'class: {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
                 let f16 = ty == "f16";
@@ -2195,6 +2221,17 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
+                // `LARP_CLASS_SHORT`: a constant mask that names each class for both signs
+                // alike is one compare of the magnitude's bits with infinity's
+                // (`levers::class_by_magnitude`), from the same bits as the decode below.
+                if let Some((32, fixed)) = self.s.m.int_k(mask)
+                    && let Some(p) = super::levers::class_short(fixed as u32)
+                {
+                    let (magnitude, inf) = if f16 { (0x7FFF, 0x7C00) } else { (0x7FFF_FFFF, 0x7F80_0000) };
+                    let (magnitude, inf) = (self.s.m.i32(magnitude), self.s.m.i32(inf));
+                    let a = self.s.m.bin(c, Bin::And, x, magnitude);
+                    break 'class self.s.m.cmp(c, p, a, inf);
+                }
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
                     (10, 15, 0x1F, 0x03FF, 0x0200)

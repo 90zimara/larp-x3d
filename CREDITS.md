@@ -912,3 +912,20 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
   lookup (`prompts/hook.rs` `class_lookup`), with their tests (`LARP_PROMPTS_LIVE`, on by default, 1.3.1). Ours: the
   key-cap look is our drawing of the bound keys of the keyboard's situation, the device used last is our own
   (`gameinput/lastused.rs`; its `LastInput` and mouse plumbing not ported).
+- larp-local, larpcity #5518 (head e9e1b80dff, open): the fault ring's place computed in the block of the lanes that
+  store a fault, not on every title memory access, and its test (`LARP_FAULT_COLD`; `crates/larp-shader/src/emit/lower.rs`
+  `memory`; the test's record reader after larpcity's `dxil_records`).
+- NoneNameDev, SomeRandomGame 4f515f8 (GPL-3.0-or-later): a class compare with a constant mask alike for both signs as
+  one compare of the magnitude with infinity (`LARP_CLASS_SHORT`; `levers.rs` `class_by_magnitude`, `lower/valu.rs`),
+  and the wave-alike analysis for every console wave64 compute program of one wave a group with four first-lane reads,
+  from VIKit (`LARP_AUTO_ALIKE`; `lower.rs` `use_alike`). Ours: the mask taken from any constant operand, the model
+  test over every f16 and a stride of the f32 bits.
+- xinsys, larpcity #5478 (merged as 36a6c68): a raw view's shift packed into bits 28..29 of its word in a table's list
+  and read from there (`LARP_SHIFT_PACKED`; `crates/larp-gpu/src/draw.rs` `pack_table_word` and its uses,
+  `descriptor/host.rs` `shift_of`, `shader_replace.rs` t253 for replacements, `crates/larp-shader/src/emit/shader.rs`
+  `pack_table_word`, `lower.rs` `listed`, `in_heap`, `listed_shift`). Only that part of the pull request; ours: the
+  host packs only with the switch on.
+- BeegSchmooze, larpcity #5449 (head 5a5ba4452d and its follow-up, open), after Bud-Open's #773: a mesh shader of
+  64-128 lanes that never meet run as one wave of 32 in passes, and `v_mbcnt` of the all-ones mask in a mesh shader as
+  the lane, with their tests (`LARP_MESH_FOLD`; `bitcode.rs` `fold_mesh_wave32`, `shader.rs` `try_fold_mesh_wave32`,
+  `lower/valu.rs`, `buffer_tests.rs`).

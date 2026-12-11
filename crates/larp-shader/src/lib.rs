@@ -104,9 +104,11 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_AUTO_ALIKE",
     "LARP_BARRIER_UAV",
     "LARP_BFE_NATIVE",
     "LARP_BVH_FENCES",
+    "LARP_CLASS_SHORT",
     "LARP_COLOUR_GUARD",
     "LARP_CVT_SATURATE",
     "LARP_DXIL_EXACT",
@@ -114,6 +116,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_DXIL_SALT",
     "LARP_EXEC_LOAD_SKIPS",
     "LARP_F16_NATIVE",
+    "LARP_FAULT_COLD",
     "LARP_I64_COMPARE_DWORDS",
     "LARP_INTERP_HIGH_HALF",
     "LARP_ISA_EXACT",
@@ -125,6 +128,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_REPORT",
     "LARP_MAD64_CARRY_DWORDS",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_MESH_FOLD",
     "LARP_MINMAX_NONZERO",
     "LARP_MOVREL_WATERFALL",
     "LARP_NAN_COUNT",
@@ -139,6 +143,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_SHIFT_FOLD",
+    "LARP_SHIFT_PACKED",
     "LARP_SPLIT_LDS_FAST",
     "LARP_TABLE_HOIST",
     "LARP_TABLE_UNCLAMPED",
