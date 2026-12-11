@@ -408,37 +408,35 @@ unsafe extern "C" fn ended(regs: *mut Regs) {
         return;
     }
     let _ = OPEN.try_with(|o| o.set((0, 0, 0)));
-    let t = tsc();
-    let _ = std::panic::catch_unwind(|| {
-        let d = t.saturating_sub(open.1);
-        let over = d >= MARK_MS.load(Relaxed) * TICKS_PER_MS.load(Relaxed).max(1);
-        let c = match (open.2 != 0, over) {
-            (true, false) => &C.under_woke,
-            (true, true) => &C.over_woke,
-            (false, false) => &C.under_not,
-            (false, true) => &C.over_not,
-        };
-        c.fetch_add(1, Relaxed);
-        C.ended.fetch_add(1, Relaxed);
-        C.ticks.fetch_add(d, Relaxed);
-        C.longest.fetch_max(d, Relaxed);
-        report(t);
-    });
+    // Only atomic counts here: the log line is written by our own thread
+    // (`reporter`), not from inside the title's join.
+    let d = tsc().saturating_sub(open.1);
+    let over = d >= MARK_MS.load(Relaxed) * TICKS_PER_MS.load(Relaxed).max(1);
+    let c = match (open.2 != 0, over) {
+        (true, false) => &C.under_woke,
+        (true, true) => &C.over_woke,
+        (false, false) => &C.under_not,
+        (false, true) => &C.over_not,
+    };
+    c.fetch_add(1, Relaxed);
+    C.ended.fetch_add(1, Relaxed);
+    C.ticks.fetch_add(d, Relaxed);
+    C.longest.fetch_max(d, Relaxed);
 }
 
-/// The counts so far in the log, at most once every 60 s (main thread only).
-fn report(now: u64) {
-    static LAST: AtomicU64 = AtomicU64::new(0);
+/// `larp-joinwake-report`: the counts so far in the log every 60 s, once
+/// joins have ended (the title's threads only count).
+fn reporter() {
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+        if C.ended.load(Relaxed) != 0 {
+            report();
+        }
+    }
+}
+
+fn report() {
     let per_ms = TICKS_PER_MS.load(Relaxed).max(1);
-    let last = LAST.load(Relaxed);
-    if last == 0 {
-        LAST.store(now, Relaxed);
-        return;
-    }
-    if now.saturating_sub(last) < 60_000 * per_ms {
-        return;
-    }
-    LAST.store(now, Relaxed);
     let ended = C.ended.load(Relaxed).max(1);
     tracing::info!(
         joins = C.joins.load(Relaxed),
@@ -530,8 +528,11 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         Relaxed,
     );
 
-    // SAFETY: bytes verified above; no title threads running yet.
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
+    // SAFETY: bytes verified above; no title threads running yet. The end is
+    // inside the function (its stack 16-aligned there): `hook_inside`, whose
+    // thunk aligns the stack itself; an entry thunk called `ended` 8 bytes
+    // off and its first aligned SSE spill faulted (0xc0000005 at -1).
+    if let Err(e) = unsafe { callhook::hook_inside(base + WAIT_END, &WAIT_END_BYTES, ended) } {
         tracing::warn!("join wake: failed to hook join end ({e}); nothing placed");
         return;
     }
@@ -551,6 +552,12 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         Relaxed,
     );
     ACTIVE.store(true, Relaxed);
+    if let Err(e) = std::thread::Builder::new()
+        .name("larp-joinwake-report".into())
+        .spawn(reporter)
+    {
+        tracing::warn!("join wake: no report thread ({e}); the counts are not logged");
+    }
     tracing::info!(
         "join wake (LARP_JOIN_WAKE={}, mark {} ms): active on TaskGraph_WaitAndReset 0x145098940 (main thread only)",
         mode.text(),

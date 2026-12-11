@@ -78,6 +78,38 @@ fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
     c
 }
 
+/// [`before_thunk`] for a place inside a function body, where the stack's
+/// alignment is the function's own (often 16, not the 8 of an entry): the
+/// thunk keeps `rsp` in `rbp` and aligns it to 16 itself before the call,
+/// so the routine always starts on a correctly aligned stack (an entry
+/// thunk reached by a jump from where `rsp` is 16-aligned would call the
+/// routine 8 bytes off, and its first aligned SSE spill faults). `rcx`
+/// points at the saved registers as in [`before_thunk`].
+fn inside_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
+    c.extend([0x55]); // push rbp
+    c.extend([0x48, 0x89, 0xE5]); // mov rbp, rsp
+    c.extend([0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16 (flags were saved above)
+    c.extend([0x48, 0x81, 0xEC, 0x80, 0, 0, 0]); // sub rsp, 0x80: shadow space + xmm0-5
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
+    }
+    c.extend([0x48, 0x8D, 0x4D, 0x08]); // lea rcx, [rbp+8]: the saved registers
+    c.extend([0x48, 0xB8]);
+    c.extend((before as u64).to_le_bytes()); // mov rax, before
+    c.extend([0xFF, 0xD0]); // call rax
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
+    }
+    c.extend([0x48, 0x89, 0xEC]); // mov rsp, rbp
+    c.extend([0x5D]); // pop rbp
+    c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
+    c.extend(replaced);
+    c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    c.extend((resume as u64).to_le_bytes());
+    c
+}
+
 /// The stub a function returns to when a [`Before`] routine took its
 /// return ([`after_stub`]).
 fn after_code(after: usize) -> Vec<u8> {
@@ -180,6 +212,33 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// Like [`hook_entry`], for a place inside a function body (not its
+/// entry): `replaced` (whole, position independent instructions, at least 5
+/// bytes) is turned into a jump to a thunk that aligns the stack itself
+/// (see [`inside_thunk`]), runs `before`, then `replaced`, then the code
+/// from `at + replaced.len()`. [`Regs::ret`] holds whatever the function
+/// has at the top of its stack there, not a return address: do not use it.
+///
+/// # Safety
+/// As [`hook_entry`]: `at` is mapped title code that no thread runs yet,
+/// and no code jumps into the middle of `replaced`.
+pub unsafe fn hook_inside(at: usize, replaced: &[u8], before: Before) -> Result<()> {
+    if replaced.len() < 5 {
+        bail!("{} bytes have no room for a jump", replaced.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(at as *const u8, replaced.len()) };
+    if found != replaced {
+        bail!("bytes at {at:#x} are {found:02x?}, expected {replaced:02x?}");
+    }
+    let thunk = place(at, &inside_thunk(before as usize, replaced, at + replaced.len()))?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(at + 5, thunk)?);
+    jump.resize(replaced.len(), 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(at, &jump) }
+}
+
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
 ///
@@ -213,4 +272,56 @@ pub fn after_stub(after: After) -> Result<usize> {
     NEAR.store(stub, Ordering::Relaxed);
     made.push((after as usize, stub));
     Ok(stub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static ALIGN: AtomicU64 = AtomicU64::new(u64::MAX);
+    static RCX: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "C" fn probe(regs: *mut Regs) {
+        #[repr(align(16))]
+        struct Aligned([u8; 16]);
+        let a = Aligned([1; 16]);
+        // The compiler takes a 16-aligned stack for granted here: a local
+        // asking for 16 lands 8 off if the thunk got it wrong.
+        let at = std::hint::black_box(&a) as *const Aligned as u64;
+        std::hint::black_box(a.0);
+        ALIGN.store(at % 16, Ordering::SeqCst);
+        // SAFETY: the thunk's saved registers.
+        RCX.store(unsafe { (*regs).rcx }, Ordering::SeqCst);
+    }
+
+    /// A function whose body has the stack 16-aligned (`push rbx` first,
+    /// as `TaskGraph_WaitAndReset` has it at its end) or 8 off (`pushes`
+    /// 0), hooked inside at `mov eax, imm32`: the routine sees an aligned
+    /// stack and the right `rcx`, and the function returns what it did.
+    fn run(pushes: usize) {
+        let mut code = Vec::new();
+        code.extend(std::iter::repeat_n(0x53u8, pushes)); // push rbx
+        let at = code.len();
+        let replaced = [0xB8, 0x78, 0x56, 0x34, 0x12]; // mov eax, 0x12345678
+        code.extend(replaced);
+        code.extend(std::iter::repeat_n(0x5Bu8, pushes)); // pop rbx
+        code.push(0xC3); // ret
+        let site = place(probe as Before as usize, &code).unwrap();
+        // SAFETY: our own code page, not running.
+        unsafe { hook_inside(site + at, &replaced, probe).unwrap() };
+        // SAFETY: the code above: a function of one argument returning eax.
+        let f: extern "C" fn(u64) -> u32 = unsafe { std::mem::transmute(site) };
+        ALIGN.store(u64::MAX, Ordering::SeqCst);
+        assert_eq!(f(0xC0FFEE + pushes as u64), 0x1234_5678);
+        assert_eq!(ALIGN.load(Ordering::SeqCst), 0, "pushes {pushes}");
+        assert_eq!(RCX.load(Ordering::SeqCst), 0xC0FFEE + pushes as u64);
+    }
+
+    #[test]
+    fn an_inside_hook_calls_its_routine_on_an_aligned_stack() {
+        run(1);
+        run(0);
+        run(2);
+    }
 }
