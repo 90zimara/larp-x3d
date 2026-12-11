@@ -2,10 +2,13 @@
 //! game to run on settings that dont make sense"), from whatever entry point: settings.ini, F10,
 //! the launcher or the environment. At the load and at every change in F10.
 //!
-//! What needs the card (DLSS on an RTX card, DLSS frame generation and Skodar on an RTX 40/50 card,
-//! Reflex on an NVIDIA card) is held where the card is known: `larp_gpu::dlss`, `dlssfg` and `reflex`
-//! fall back with one line each (DLSS to FSR upscaling, DLSS or Skodar frame generation to FSR's), and
-//! the menu does not offer those values on another card ([`offered`]).
+//! What needs the card (DLSS on an RTX card; DLSS frame generation where NGX says it is there: RTX
+//! 40/50, or RTX 20/30 with the MFG Unlocker; Skodar where Streamline takes the card; Reflex on an
+//! NVIDIA card) is held where the card is known: `larp_gpu::dlss`, `dlssfg` and `reflex` fall back with
+//! one line each (DLSS to FSR upscaling, DLSS or Skodar frame generation to the Automatic generator's),
+//! and the menu does not offer those values on another card ([`offered`]). Nothing else limits frame
+//! generation here (1.4): how many frames each generator makes is the card's and the generator's
+//! (`larp_gpu::dlssfg`).
 
 /// What the layer's options that depend on each other ask, as numbers (`None`: default).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -159,8 +162,12 @@ pub(super) struct Card {
     pub nvidia: bool,
     /// DLSS and DLSS Ray Reconstruction: an RTX card.
     pub dlss: bool,
-    /// DLSS frame generation and Skodar: an RTX 40/50 card.
+    /// DLSS frame generation: NGX says it is there (RTX 40/50; RTX 20/30 with the MFG Unlocker).
     pub dlss_fg: bool,
+    /// Skodar: Streamline takes the card (RTX 40/50).
+    pub skodar: bool,
+    /// The layer's own DLSS 3x and 4x unlock (`dlss_mfg_unlock`): an RTX 40 card, the only one it changes.
+    pub rtx_40: bool,
 }
 
 /// Whether the menu offers `value` of option `key`: not what the card cannot run (`card`). Frame
@@ -170,7 +177,10 @@ pub(super) fn offered(key: &str, value: f64, card: Card) -> bool {
         // DLSS 1, dlss-rr 3.
         "upscaler" => card.dlss || !(value == 1.0 || value == 3.0),
         // DLSS 1, Skodar 5.
-        "frame_generator" => card.dlss_fg || !(value == 1.0 || value == 5.0),
+        "frame_generator" if value == 1.0 => card.dlss_fg,
+        "frame_generator" if value == 5.0 => card.skodar,
+        // RTX 50 makes 3x and 4x already; RTX 20/30 make 2x at most; others have no DLSS.
+        "dlss_mfg_unlock" => card.rtx_40 || value == 0.0,
         "reflex" => card.nvidia || value == 0.0,
         _ => true,
     }
@@ -340,8 +350,18 @@ mod tests {
 
     #[test]
     fn the_menu_offers_only_what_the_card_runs() {
-        let rtx_40_50 = Card { nvidia: true, dlss: true, dlss_fg: true };
-        let rtx_20_30 = Card { dlss_fg: false, ..rtx_40_50 };
+        let rtx_40_50 = Card { nvidia: true, dlss: true, dlss_fg: true, skodar: true, rtx_40: true };
+        let rtx_20_30 = Card { dlss_fg: false, skodar: false, rtx_40: false, ..rtx_40_50 };
+        // RTX 20/30 with the MFG Unlocker: NGX says DLSS frame generation is there; Streamline still
+        // refuses Skodar (#247), and the layer's 3x/4x unlock is not for it.
+        let unlocked_20_30 = Card { dlss_fg: true, ..rtx_20_30 };
+        assert!(offered("frame_generator", 1.0, unlocked_20_30));
+        assert!(!offered("frame_generator", 5.0, unlocked_20_30));
+        assert!(!offered("dlss_mfg_unlock", 1.0, unlocked_20_30));
+        assert!(offered("dlss_mfg_unlock", 0.0, unlocked_20_30));
+        assert!(offered("dlss_mfg_unlock", 1.0, rtx_40_50));
+        let rtx_50 = Card { rtx_40: false, ..rtx_40_50 };
+        assert!(!offered("dlss_mfg_unlock", 1.0, rtx_50));
         let gtx = Card { dlss: false, ..rtx_20_30 };
         let amd = Card { nvidia: false, ..gtx };
         assert!(offered("upscaler", 1.0, rtx_40_50));
@@ -361,10 +381,13 @@ mod tests {
         assert!(offered("reflex", 2.0, gtx));
         assert!(!offered("reflex", 2.0, amd));
         assert!(offered("reflex", 0.0, amd));
-        // Upscaler off or not, frame generation is offered.
-        assert!(offered("frame_generation", 1.0, rtx_40_50));
-        assert!(offered("frame_generation", 0.0, rtx_40_50));
-        assert!(offered("frame_generation", 3.0, rtx_40_50));
+        // Upscaler off or not, frame generation is offered, every count on every card (MVFG makes up to
+        // 4x anywhere; what a generator cannot make, the menu's line says).
+        for card in [rtx_40_50, rtx_20_30, gtx, amd] {
+            for count in [0.0, 1.0, 2.0, 3.0] {
+                assert!(offered("frame_generation", count, card));
+            }
+        }
         assert!(offered("taa", 1.0, amd));
     }
 }

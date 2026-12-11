@@ -116,6 +116,8 @@ fn card() -> super::coherent::Card {
         nvidia: larp_gpu::vendor::nvidia_features(),
         dlss: larp_gpu::vendor::dlss_card(),
         dlss_fg: larp_gpu::vendor::dlss_fg_card(),
+        skodar: larp_gpu::vendor::skodar_card(),
+        rtx_40: larp_gpu::vendor::rtx_40_card(),
     }
 }
 

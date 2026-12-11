@@ -474,6 +474,9 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let now = crate::host::now_us();
+    // `LARP_HEAPS_FREE_RANGES=1` at 95% of the card's budget or more (or the memory watch's trim): an
+    // idle chunk is unmapped after a short hold, so its piece goes back to the heaps and they can empty.
+    let idle_us = crate::heaps::idle_hold_us(IDLE_US);
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -504,9 +507,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
+            let early = at + IDLE_US > now;
             idle.pop_front();
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
             if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
@@ -517,6 +521,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
+            if early {
+                crate::heaps::unmapped_early(e.chunk);
+            }
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);

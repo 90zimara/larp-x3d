@@ -236,6 +236,7 @@ impl Meter {
         crate::hostmem::second();
         crate::texlinks::second();
         crate::texplaces::second();
+        crate::keptagain::second();
         crate::drivercache::second();
         crate::barriers::loom_second(frames);
         crate::memwatch::start();

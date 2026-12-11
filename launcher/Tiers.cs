@@ -107,6 +107,109 @@ namespace Larp
         }
     }
 
+    // The small-card question (1.4, off by default: LARP_SMALL_CARD_PROMPT=1 in Further switches or the launcher's
+    // environment). Players on 6 to 8 GB cards with 1.3 went past the card's memory within minutes (a 3070 8 GB at
+    // 3-5 fps with textures 1 level down and frame generation 2x; a 4060 Ti 8 GB at 117% of its budget; a 5060 8 GB
+    // whose frame generation stopped at the memory alert; a 4050 6 GB at 116% after the map); what helped them was
+    // texture detail 2 levels down and frame generation off. On such a card the launcher suggests those two, once:
+    // only Apply changes them, Keep my settings (or the window closed) changes nothing; either answer is remembered.
+    static class SmallCard
+    {
+        // launcher.ini: "applied" or "kept" once answered; the question is not asked again.
+        public const string Key = "small_card_prompt";
+        public const string Applied = "applied", Kept = "kept";
+        public const string Switch = "LARP_SMALL_CARD_PROMPT";
+        public const string Textures = "2 levels down", FrameGen = "off";
+
+        // 8 GB and less, as Tiers.Recommend's Low end reads it (the registry's size: an 8 GB card reads 7.99, a
+        // 10 GB one 9.99): under 9.5 GB. No card or no size found: not small (nothing is suggested blind).
+        public static bool Small(string card, double vram) { return card != null && vram > 0 && vram < 9.5; }
+
+        // Whether the switch is on: LARP_SMALL_CARD_PROMPT (or SMALL_CARD_PROMPT) in Further switches `extra`, the
+        // last one given winning, else the launcher's own environment's `env`; a switch word as larp reads it
+        // (unset, 0, off, false, no or empty: off).
+        public static bool On(string extra, string env)
+        {
+            string v = env;
+            foreach (string item in Settings.ExtraItems(extra ?? ""))
+            {
+                int eq = item.IndexOf('=');
+                string name = item.Substring(0, eq).Trim().ToUpperInvariant();
+                if (name == Switch || name == "SMALL_CARD_PROMPT") v = item.Substring(eq + 1);
+            }
+            if (v == null) return false;
+            v = v.Trim().ToLowerInvariant();
+            return !(v == "" || v == "0" || v == "off" || v == "false" || v == "no");
+        }
+
+        public static bool On(Store s) { return On(s.Get("extra", ""), Environment.GetEnvironmentVariable(Switch)); }
+
+        // Whether the question is asked: the switch on, not answered yet, a card of 8 GB or less, and texture detail
+        // or frame generation (the rows' values, "full" / "1 level down" / "2 levels down" and "off" / "2x" / ...)
+        // still above the suggestion.
+        public static bool Ask(string card, double vram, string textures, string framegen, bool answered, bool on)
+        {
+            if (!on || answered || !Small(card, vram)) return false;
+            return textures != Textures || framegen != FrameGen;
+        }
+
+        static string TexturesName(string v) { return v == "full" ? "Full" : v; }
+        static string FrameGenName(string v) { return v == "off" ? "Off" : v; }
+
+        // The question's text: why, in two sentences, then each suggestion with the value now.
+        public static string Text(double vram, string textures, string framegen)
+        {
+            return string.Format("This card has {0:0} GB of video memory. On cards with 8 GB or less it can fill up within minutes of play, "
+                + "and the frame rate then drops to a few frames a second; texture detail 2 levels down and frame generation off "
+                + "use much less of it.", vram)
+                + "\n\nTexture detail: " + TexturesName(textures) + (textures == Textures ? " (already)" : " \u2192 2 levels down")
+                + "\nFrame generation: " + FrameGenName(framegen) + (framegen == FrameGen ? " (already)" : " \u2192 Off")
+                + "\n\nBoth can be changed again in the lists. This is asked once.";
+        }
+
+        // Apply: the two rows and the answer; the status line's text. The caller saves and pushes.
+        public static string Apply(Store s)
+        {
+            s.Set("textures", Textures);
+            s.Set("framegen", FrameGen);
+            s.Set(Key, Applied);
+            return "Settings for a card with 8 GB or less: texture detail 2 levels down, frame generation off. Each can still be changed in the lists.";
+        }
+
+        // Keep my settings (or the window closed): only the answer.
+        public static void Keep(Store s) { s.Set(Key, Kept); }
+    }
+
+    // The small-card question: its text, Apply the suggestions and Keep my settings (Esc).
+    class SmallCardForm : ScaledForm
+    {
+        public bool Apply;   // Apply the suggestions clicked; otherwise nothing changes
+
+        public SmallCardForm(string text)
+        {
+            Text = "Video memory";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Theme.Back;
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(520, 282);
+            Label head = Theme.Label("Lighter settings for this card?", Theme.Brand, Theme.Text);
+            head.Location = new Point(20, 18);
+            Label body = Theme.Label(text, Theme.Body, Theme.Dim);
+            body.AutoSize = false; body.SetBounds(20, 52, 480, 170);
+            Button keep = Theme.Button("Keep my settings", false);
+            keep.SetBounds(150, 232, 150, 32);
+            keep.Click += delegate { Apply = false; Close(); };
+            Button apply = Theme.Button("Apply the suggestions", true);
+            apply.SetBounds(310, 231, 190, 34);
+            apply.Click += delegate { Apply = true; Close(); };
+            Controls.AddRange(new Control[] { head, body, keep, apply });
+            AcceptButton = apply; CancelButton = keep;
+            ActiveControl = apply;
+        }
+    }
+
     // The picker: a tile for each tier (the one for this card tagged), Use and Keep my settings. Up and Down move
     // between the tiles, Enter uses the one picked, Esc keeps.
     class TierForm : ScaledForm

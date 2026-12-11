@@ -15,6 +15,8 @@ pub(crate) mod host;
 pub(crate) mod keptsweep;
 mod setnames;
 pub(crate) mod stage;
+#[cfg(test)]
+mod viewbench;
 
 /// Offline translation as on a host whose view heap ends in the null slot
 /// `null_slot`: the translator gets the two clamps the game sets from its
@@ -923,9 +925,24 @@ impl Views {
     /// cap's worth of others were made, and the table holds more than the
     /// cap only while more are in use.
     fn entry_kept(&mut self, view: View, cap: usize, aged: Option<fn(u32, u32) -> bool>) -> [u32; 2] {
-        let ownerless =
-            cap != 0 && view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..)) && !self.index.contains_key(&view);
-        let words = self.entry_made(view);
+        // One walk of the index, there or not (1.3 walked it twice for a
+        // view without a resource, and a new view's place twice).
+        let (words, ownerless) = match self.index.entry(view) {
+            std::collections::btree_map::Entry::Occupied(there) => {
+                let i = *there.get();
+                return [i, self.list.written_again(i)];
+            }
+            std::collections::btree_map::Entry::Vacant(place) => {
+                let view = place.key();
+                let ownerless = cap != 0 && view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+                let (i, generation) = self.list.add(view.clone());
+                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                    self.by_resource.entry(r).or_default().push(i);
+                }
+                place.insert(i);
+                ([i, generation], ownerless)
+            }
+        };
         if ownerless {
             self.ownerless.push_back((words[0], words[1]));
             let mut looks = 0;
@@ -966,27 +983,57 @@ impl Views {
         stage::forgot(i, generation);
     }
 
+    /// The record words of `view` as a table entry, with no cap on views
+    /// without a resource.
+    #[cfg(test)]
     fn entry_made(&mut self, view: View) -> [u32; 2] {
-        if let Some(&i) = self.index.get(&view) {
-            let generation = self.list.get(i).map_or(0, |(_, g)| g);
-            self.list.touch(i, generation);
-            return [i, generation];
-        }
-        let (i, generation) = self.list.add(view.clone());
-        for r in view.resources().into_iter().filter(|&r| r != 0) {
-            self.by_resource.entry(r).or_default().push(i);
-        }
-        self.index.insert(view, i);
-        [i, generation]
+        self.entry_kept(view, 0, None)
     }
 
-    /// Frees entry `i`, of `view`, which names `resource` the title
-    /// released (under the views' lock, [`forget`]). With
-    /// `LARP_VIEWS_TABLE_TRIM` the view's other resource (a counter) forgets
-    /// the entry too: before, it kept the entry's number until that
-    /// resource was released, if ever.
+    /// [`free_unindexed`](Self::free_unindexed) of a view still in the index.
+    #[cfg(test)]
     fn free_released(&mut self, i: u32, view: &View, resource: usize) {
         self.index.remove(view);
+        self.free_unindexed(i, view, resource);
+    }
+
+    /// The title released `resource`: frees the entries of the views that
+    /// name it, telling `ended` each one's number and the generation it had.
+    fn forget_resource(&mut self, resource: usize, mut ended: impl FnMut(u32, u32)) {
+        let Some(entries) = self.by_resource.remove(&resource) else {
+            return;
+        };
+        for i in entries {
+            // Entries freed through a view's other resource may be free, or
+            // hold another view by now.
+            let Some((view, generation)) = self.list.get(i).map(|(v, g)| (v.clone(), g)) else {
+                continue;
+            };
+            if !view.resources().contains(&resource) {
+                continue;
+            }
+            // One walk of the index to see the entry is still the view's and
+            // take it out (1.3 walked it twice).
+            let std::collections::btree_map::Entry::Occupied(at) = self.index.entry(view) else {
+                continue;
+            };
+            if *at.get() != i {
+                continue;
+            }
+            let (view, _) = at.remove_entry();
+            // The generation moves on (below the bits that say a record is
+            // no table entry) and the entry is free for reuse.
+            self.free_unindexed(i, &view, resource);
+            ended(i, generation);
+        }
+    }
+
+    /// Frees entry `i`, of `view` (out of the index already), which names
+    /// `resource` the title released (under the views' lock, [`forget`]).
+    /// With `LARP_VIEWS_TABLE_TRIM` the view's other resource (a counter)
+    /// forgets the entry too: before, it kept the entry's number until that
+    /// resource was released, if ever.
+    fn free_unindexed(&mut self, i: u32, view: &View, resource: usize) {
         self.list.remove(i);
         entries::count(entries::FREED_WITH_RESOURCE);
         if !entries::trim() {
@@ -1082,6 +1129,12 @@ pub(crate) fn table_page_bytes() -> u64 {
 /// Whether `LARP_VIEWS_TABLE_TRIM` is on.
 pub(crate) fn table_trim() -> bool {
     entries::trim()
+}
+
+/// Gives back the views' table's pages held empty as spares
+/// (`LARP_VIEWS_TABLE_SPARE`; the memory watch's trim): how many went.
+pub(crate) fn give_back_table_spares() -> usize {
+    crate::stall::lock(&VIEWS, crate::stall::Doing::ViewsLock).list.give_back_spares()
 }
 
 pub(crate) fn table_figures() -> TableFigures {
@@ -1541,24 +1594,11 @@ pub(crate) fn forget(resource: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
     let mut views = crate::stall::lock(&VIEWS, crate::stall::Doing::ViewsLock);
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
-    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    for i in entries {
-        // Entries freed through a view's other resource may be free, or hold
-        // another view by now.
-        let Some((view, generation)) = views.list.get(i).map(|(v, g)| (v.clone(), g)) else {
-            continue;
-        };
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
-        }
-        // The generation moves on (below the bits that say a record is no
-        // table entry) and the entry is free for reuse.
-        views.free_released(i, &view, resource);
+    let mut log = None;
+    views.forget_resource(resource, |i, generation| {
+        let ended = log.get_or_insert_with(|| ENDED.lock().unwrap_or_else(|e| e.into_inner()));
         if ended.len() == ENDED_LOG {
             ended.pop_front();
         }
@@ -1567,7 +1607,7 @@ pub(crate) fn forget(resource: usize) {
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);
-    }
+    });
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -1575,11 +1615,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let mut views = crate::stall::lock(&VIEWS, crate::stall::Doing::ViewsLock);
-            let (view, current) = views.list.get(i)?;
-            let view = (current == generation).then(|| view.clone())?;
-            views.list.touch(i, generation);
-            Some(view)
+            crate::stall::lock(&VIEWS, crate::stall::Doing::ViewsLock).list.read(i, generation)
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -2066,6 +2102,68 @@ mod placed_tests {
         View::Placed(false, resource, desc)
     }
 
+    /// Threads reading records while one makes views and releases their
+    /// resources (entries freed and taken again at once, lowest first): a
+    /// record of a released view never reads as a view, and one of a live
+    /// view reads as that view or, once released, as none.
+    #[test]
+    fn records_read_while_resources_go_never_name_another_view() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const BASE: usize = 0x7a_0000_0000;
+        const MADE: usize = 20_000;
+        const ALIVE: usize = 64;
+        let live: Mutex<std::collections::VecDeque<([u32; 2], View)>> = Mutex::new(std::collections::VecDeque::new());
+        let gone: Mutex<Vec<([u32; 2], View)>> = Mutex::new(Vec::new());
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for k in 0..MADE {
+                    let resource = BASE + k * 0x100;
+                    let view = View::Shader(resource, Some([k as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+                    let words = words_for(view.clone());
+                    assert_eq!(words[1] >> KIND_SHIFT, 0, "a table entry");
+                    live.lock().unwrap().push_back((words, view));
+                    if k >= ALIVE {
+                        let (words, view) = live.lock().unwrap().pop_front().unwrap();
+                        let View::Shader(resource, _) = view else { unreachable!() };
+                        forget(resource);
+                        gone.lock().unwrap().push((words, view));
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+            for t in 0..4u64 {
+                let (live, gone, done) = (&live, &gone, &done);
+                s.spawn(move || {
+                    let mut n = t.wrapping_mul(0x9e37_79b9) | 1;
+                    while !done.load(Ordering::Acquire) {
+                        n ^= n << 13;
+                        n ^= n >> 7;
+                        n ^= n << 17;
+                        let alive = live.lock().unwrap().get(n as usize % ALIVE).cloned();
+                        if let Some(([i, generation], view)) = alive
+                            && let Some(read) = view_at(i, generation)
+                        {
+                            assert_eq!(read, view, "a live record names its own view");
+                        }
+                        let stale = {
+                            let gone = gone.lock().unwrap();
+                            (!gone.is_empty()).then(|| gone[n as usize % gone.len()].0)
+                        };
+                        if let Some([i, generation]) = stale {
+                            assert_eq!(view_at(i, generation), None, "a released view's record names none");
+                        }
+                    }
+                });
+            }
+        });
+        // Every released view's record names none at the end too.
+        for ([i, generation], _) in gone.into_inner().unwrap() {
+            assert_eq!(view_at(i, generation), None);
+        }
+    }
+
     #[test]
     fn a_view_of_placed_memory_is_named_whole() {
         let view = placed(0x1234_5000, 4096);
@@ -2134,10 +2232,7 @@ mod placed_tests {
 
     /// The view entry `i` names at `generation`, in `views` (as [`view_at`]).
     fn named_in(views: &mut Views, [i, generation]: [u32; 2]) -> Option<View> {
-        let (view, current) = views.list.get(i)?;
-        let view = (current == generation).then(|| view.clone())?;
-        views.list.touch(i, generation);
-        Some(view)
+        views.list.read(i, generation)
     }
 
     /// Whether entry `words` names a view in `views`, without using it.

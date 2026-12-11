@@ -90,6 +90,17 @@ pub(crate) fn ada_or_blackwell(vendor: u32, device: u32) -> bool {
     vendor == NVIDIA && (0x2680..=0x2fff).contains(&device)
 }
 
+/// An NVIDIA RTX 40 card (Ada, AD102 to AD107: PCI device ids 0x2680 to 0x28FF; RTX 50's start past them).
+pub(crate) fn ada(vendor: u32, device: u32) -> bool {
+    vendor == NVIDIA && (0x2680..=0x28ff).contains(&device)
+}
+
+/// The host card is an RTX 40 one ([`ada`]), for the settings menu: the cards the layer's own DLSS 3x and
+/// 4x unlock (`crate::mfg_unlock`) is for (RTX 50 has them, RTX 20/30 make 2x at most).
+pub fn rtx_40_card() -> bool {
+    ada(vendor(), DEVICE.load(Relaxed))
+}
+
 /// An NVIDIA RTX 20 (Turing) or RTX 30 (Ampere) card: tensor cores ([`rtx`]) without the FP8 paths of
 /// RTX 40/50 ([`ada_or_blackwell`]), where DLSS's transformer models cost 3 to 5 times the CNN model
 /// (`crate::dlss`'s default preset). Later families (ids past RTX 50's) are not.
@@ -113,7 +124,7 @@ pub fn dlss_card() -> bool {
 }
 
 /// The host card runs DLSS frame generation (the layer's own or Skodar's): NGX said so where it
-/// answered yes, else its device id says it is an RTX 40/50 card ([`ada_or_blackwell`]); as
+/// answered yes (RTX 40/50, or RTX 20/30 with the MFG Unlocker loaded), or its device id says it is an RTX 40/50 card ([`ada_or_blackwell`]); as
 /// [`dlss_card`] for a card not known to be NVIDIA's.
 pub fn dlss_fg_card() -> bool {
     nvidia_only().is_ok()
@@ -121,6 +132,16 @@ pub fn dlss_fg_card() -> bool {
         && (crate::dlss::ngx().is_some_and(|ngx| ngx.fg.is_ok())
             || vendor() != NVIDIA
             || ada_or_blackwell(NVIDIA, DEVICE.load(Relaxed)))
+}
+
+/// The host card runs Skodar (DLSS frame generation through Streamline, which checks the card itself):
+/// Streamline took it in this run (Skodar chosen at the start), or its device id says it is an RTX 40/50
+/// card ([`ada_or_blackwell`]); as [`dlss_fg_card`] for a card not known to be NVIDIA's. Streamline has
+/// refused RTX 20/30 cards with the MFG Unlocker loaded too (#247).
+pub fn skodar_card() -> bool {
+    nvidia_only().is_ok()
+        && !crate::hostcaps::pretend_pascal()
+        && (crate::skodar::offered().is_ok() || vendor() != NVIDIA || ada_or_blackwell(NVIDIA, DEVICE.load(Relaxed)))
 }
 
 fn nvidia_only_for(vendor: u32, wine: bool) -> Result<(), String> {
@@ -298,6 +319,14 @@ mod tests {
             assert_eq!(turing_or_ampere(NVIDIA, id), sr && !fg, "{card} DLSS CNN preset");
         }
         assert!(!ada_or_blackwell(AMD, 0x2c02));
+        // RTX 40 alone: AD102 4090, AD104 4070, AD106 4060 Ti, AD107 4060 laptop; not RTX 30 or 50.
+        for id in [0x2684, 0x2786, 0x2803, 0x28e0] {
+            assert!(ada(NVIDIA, id), "{id:#x}");
+        }
+        for id in [0x2503, 0x2c02, 0x2f58, 0x2b85] {
+            assert!(!ada(NVIDIA, id), "{id:#x}");
+        }
+        assert!(!ada(AMD, 0x2684));
         assert!(!turing_or_ampere(AMD, 0x2503));
         assert!(!turing_or_ampere(NVIDIA, 0x3000));
     }

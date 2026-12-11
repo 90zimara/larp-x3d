@@ -39,6 +39,25 @@ namespace Larp
             return zip != null && dllSha != null;
         }
 
+        // Whether the MFG Unlocker is installed where larp.exe (`larpExe`; null: none) loads it from (apps/larp mods.rs:
+        // winmm.dll beside larp.exe, bin\mfg\winmm.dll, mfg\winmm.dll beside bin, bin\mfg\MFGUnlocker.dll).
+        public static bool Installed(string larpExe)
+        {
+            if (larpExe == null) return false;
+            string bin = Path.GetDirectoryName(larpExe), root = Path.GetDirectoryName(bin);
+            foreach (string p in new string[] { Path.Combine(bin, "winmm.dll"), Path.Combine(bin, @"mfg\winmm.dll"), Path.Combine(bin, @"mfg\" + Dll),
+                root == null ? null : Path.Combine(root, @"mfg\winmm.dll") })
+                if (p != null && File.Exists(p)) return true;
+            return false;
+        }
+
+        // The MFG Unlocker is loaded at the next start, as the launcher can tell: its row on and its DLL installed.
+        // larp.exe goes by what NVIDIA's driver then says (NGX); the launcher's notes go by this and the card's name.
+        public static bool On(Store s)
+        {
+            return s.Get("mfg_unlocker", "off") == "on" && Installed(Settings.LarpExe());
+        }
+
         // MFGUnlocker-v1.7.3.zip -> v1.7.3
         public static string Version(string zip) { return zip.Substring(ZipStart.Length, zip.Length - ZipStart.Length - 4); }
 

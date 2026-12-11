@@ -84,17 +84,48 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
 
 /// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, on by default
-/// since 1.3; `=0` or `off` turns it off).
+/// since 1.3; `=0` or `off` turns it off). 1.3.2: off by default on cards with 12.5 GiB of their own
+/// memory or less (8, 10 and 12 GB cards): the priorities take more video memory, and 8 GB players
+/// slowed down with them (larp frontier, 2026-12-10). `LARP_RESIDENCY_PRIORITY=1` turns them on there.
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = on_unless_off(std::env::var("LARP_RESIDENCY_PRIORITY").ok().as_deref());
+        let asked = std::env::var("LARP_RESIDENCY_PRIORITY").ok();
+        let own_mb = crate::vendor::own_mb();
+        let on = on_by_card(asked.as_deref(), own_mb);
         if on {
             tracing::info!("residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY, on unless =0)");
+        } else if asked.is_none() {
+            tracing::info!(
+                own_mb,
+                "residency: priorities off on a card of 12 GB or less (they take more video memory; LARP_RESIDENCY_PRIORITY=1 turns them on)"
+            );
         }
         on
     })
+}
+
+/// Largest card (its own memory, MB) that runs without the priorities unless asked: 12.5 GiB.
+const SMALL_CARD_MB: u32 = 12_800;
+
+/// [`enabled`] from the switch's value and the card's own memory (0: unknown, treated as large).
+fn on_by_card(asked: Option<&str>, own_mb: u32) -> bool {
+    match asked {
+        Some(v) => on_unless_off(Some(v)),
+        None => own_mb == 0 || own_mb > SMALL_CARD_MB,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn priorities_are_off_by_default_on_small_cards() {
+    assert!(!on_by_card(None, 8_188), "8 GB");
+    assert!(!on_by_card(None, 12_282), "12 GB");
+    assert!(on_by_card(None, 16_303), "16 GB");
+    assert!(on_by_card(None, 0), "unknown");
+    assert!(on_by_card(Some("1"), 8_188), "asked on");
+    assert!(!on_by_card(Some("0"), 16_303), "asked off");
 }
 
 /// [`enabled`] from the switch's value: on unless `0`, `off`, `false` or `no`.

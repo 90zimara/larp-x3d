@@ -1624,6 +1624,10 @@ struct Store {
     /// `LARP_MIDLAYER_BUDGET=atlas`: (tick, frame) once a frame, for the kept
     /// textures' age in frames, the last [`TICK_SAMPLES`].
     ticks: VecDeque<(u64, u64)>,
+    /// `LARP_KEPT_AGAIN=1` (`crate::keptagain`): the names dropped lately and
+    /// the protected ones, and the frame and count of drops passed over in it.
+    again: crate::keptagain::Guard,
+    passes: (u64, usize),
 }
 
 /// Frames of (tick, frame) samples kept ([`Store::ticks`]).
@@ -1640,6 +1644,10 @@ impl Store {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
             crate::texplaces::asked_again((name.path, name.index, name.first));
+            if crate::keptagain::on() {
+                let limit = crate::keptagain::limit(self.kept.len());
+                self.again.asked((name.path, name.index, name.first), crate::keptagain::now_ms(), limit);
+            }
             return None;
         };
         if s.key != *key {
@@ -1656,6 +1664,9 @@ impl Store {
         }
         s.users += 1;
         let (found, kept) = ((s.hosted.clone(), s.hashes.clone()), (s.users == 1).then_some((s.since, s.heap, s.bytes)));
+        if crate::keptagain::on() {
+            self.again.found((name.path, name.index, name.first), crate::keptagain::now_ms());
+        }
         match kept {
             Some((since, heap, bytes)) => {
                 self.unkeep(since, heap, bytes);
@@ -1749,6 +1760,9 @@ impl Store {
         if v2 {
             KEPT_BYTES_NOW.store(self.kept_bytes, Relaxed);
         }
+        if crate::keptagain::on() {
+            crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
+        }
         if let Some(cap) = cap {
             while self.kept_bytes > cap {
                 let Some(bytes) = self.drop_next(frame) else { break };
@@ -1757,7 +1771,9 @@ impl Store {
         }
         let Some(f) = figures else { return };
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
+        // (`LARP_HEAPS_BUDGET=1`: room a card heap made past the target asked
+        // for, `crate::cardmem::ask_room`; 0 otherwise.)
+        let asked = (f.used + f.reserve()).saturating_sub(f.target()) + crate::cardmem::take_room_asked();
         if asked == 0 {
             return;
         }
@@ -1893,6 +1909,11 @@ impl Store {
     /// its switches off).
     fn drop_at_as(&mut self, since: u64, frame: u64, class: u8, d: f32) -> Option<u64> {
         let name = *self.kept.get(&since)?;
+        // `LARP_KEPT_AGAIN=1`: a protected texture is kept as if new, and
+        // none of its bytes go (the trim's loop takes the next).
+        if crate::keptagain::on() && self.pass_over(name, since, frame) {
+            return Some(0);
+        }
         let s = self.by_name.remove(&name)?;
         crate::texplaces::dropped((name.path, name.index, name.first), class, s.bytes, d);
         self.unkeep(since, s.heap, s.bytes);
@@ -1901,7 +1922,43 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        if crate::keptagain::on() {
+            self.again.dropped((name.path, name.index, name.first), crate::keptagain::now_ms());
+        }
         Some(s.bytes)
+    }
+
+    /// `LARP_KEPT_AGAIN=1`: whether the texture `name` kept at `since`, up to
+    /// be dropped in `frame`, is protected (`crate::keptagain`) and so kept as
+    /// if just kept, at the newest end. At most one pass over per kept texture
+    /// a frame, so a store of protected textures still drops what the budget
+    /// asks.
+    fn pass_over(&mut self, name: Name, since: u64, frame: u64) -> bool {
+        if self.passes.0 != frame {
+            self.passes = (frame, 0);
+        }
+        if self.passes.1 >= self.kept.len() {
+            return false;
+        }
+        let Some(&Stored { bytes, heap, .. }) = self.by_name.get(&name) else { return false };
+        if !self.again.pass_over((name.path, name.index, name.first), bytes, crate::keptagain::now_ms()) {
+            return false;
+        }
+        self.passes.1 += 1;
+        self.unkeep(since, heap, bytes);
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(s) = self.by_name.get_mut(&name) {
+            s.since = tick;
+        }
+        self.kept.insert(tick, name);
+        self.kept_bytes += bytes;
+        if kept_by_heap() {
+            let (kept, ticks) = self.by_heap.entry(heap).or_default();
+            *kept += bytes;
+            ticks.insert(tick);
+        }
+        true
     }
 }
 

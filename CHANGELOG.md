@@ -1,5 +1,13 @@
 ﻿# larp-dilih changelog
 
+## 1.3.1 (unreleased)
+- The views' table bookkeeping from 1.3 costs less CPU: a view the game writes again is looked up once (a view
+  without a resource was looked up twice), a free entry is found by bits instead of an ordered set, and the pages of
+  the first 16,384 entries stay while the last 4 pages emptied past them are held as spares instead of being given
+  back and made again whenever the views alive cross a page's edge (the memory watch's trim gives the spares back).
+  `LARP_VIEWS_TABLE_SPARE` (default 4) and `LARP_VIEWS_TABLE_KEEP` (default 16384); both `=0` give pages back at once
+  as in 1.3.
+
 ## 1.3 (unreleased)
 - **Card memory near its budget (cards with 8-12 GB):** larp gives its empty geometry and ray-tracing memory blocks back when the card is near its budget (90%) and no longer makes new ones ahead there; new pieces go into the fullest blocks so that blocks empty out and can go. A block a draw needs is still made, and the log says so at most once a minute. `LARP_HEAPS_GIVE_BACK=0` turns it off.
 - **Long sessions: pipelines unused for a long time are released when the PC runs short of memory, so private memory

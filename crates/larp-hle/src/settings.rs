@@ -229,6 +229,20 @@ fn upscaler_auto_exposure_reads_off_and_on_from_the_file() {
     assert_eq!(parse(s, "maybe"), None);
 }
 
+#[cfg(test)]
+#[test]
+fn the_frame_generators_old_values_keep_their_generators() {
+    // Players see "Skodar" and "DLSS"; settings.ini keeps `skodar` (5) and `dlss` (1), as before.
+    let s = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
+    let value = |text: &str| parse(s, text).flatten().map(|i| s.choices[i].value);
+    assert_eq!(value("skodar"), Some(5.0));
+    assert_eq!(value("Skodar"), Some(5.0));
+    assert_eq!(value("dlss"), Some(1.0));
+    assert_eq!(value("fsr"), Some(2.0));
+    assert_eq!(value("5"), Some(5.0));
+    assert_eq!(parse(s, "default"), Some(None));
+}
+
 /// A World option's value from text (its variable; Skodar's spellings): a weather or season by
 /// its name, `0`, `off` or `game` for the game's own; an hour as `13`, `13:00` or `1300`;
 /// minutes (`5`, `5 min`) or a multiple (`0.5`, `0.5x`) as a choice's text, its first word or

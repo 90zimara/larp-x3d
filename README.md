@@ -6,7 +6,7 @@ FSR upscaling, frame generation, HDR, keyboard and mouse, PlayStation controller
 fork in the larp family: CNF's larp with the DropItLikeItsHot (DILIH) work and fixes from other larp forks ported
 in.
 
-**Current version: 1.3.1.** Changes: [CHANGELOG.md](CHANGELOG.md). Known problems: [ISSUES.md](ISSUES.md).
+**Current version: 1.3.2.** Changes: [CHANGELOG.md](CHANGELOG.md). Known problems: [ISSUES.md](ISSUES.md).
 
 **This repository and the release contain no game files, code or assets.** You need your own copy of the game
 (the Xbox Series files). larp-dilih is not affiliated with or endorsed by the game's developer or publisher.
@@ -239,18 +239,29 @@ the other. Launcher settings live in `%LOCALAPPDATA%\larp-launcher\launcher.ini`
 | Frame pacing | **Smooth** (the default; F10 > Display) | Even frame times. `Cap` is the cap alone. |
 | Upscaler | **DLSS** on RTX cards, **FSR** elsewhere | DLSS Quality on 16 GB cards; Balanced on 10 to 12 GB; Performance on 8 GB cards and laptops. |
 | Ray Reconstruction | On (the default on RTX) or Off | On: cleaner ray tracing. Off: about 2 ms a frame faster (our benches run with it off). |
-| Frame generation | **2x** with the Automatic generator | Automatic is Skodar (DLSS frame generation) on RTX 40/50 cards and FSR on other cards. |
+| Frame generation | **2x** with the Automatic generator | Automatic is Skodar on RTX 40/50 cards, DLSS on RTX 20/30 cards with the MFG Unlocker, and FSR on other cards. |
 | Texture detail | **Full**; **1 level down** on 8 to 12 GB cards if memory fills | Each level down takes about three quarters off the nearest textures' memory. |
 | Ray tracing | **Auto** (the default) | The console's own, with larp's Low structures, as the benches ran. |
 | HDR | HDR10 when Windows' HDR is on | Then pick a tone mapper (Launcher > Display, or F10 > Display): RenoDRT, ACES, DICE, Reinhard or the game's curve (off by default). |
 
-More frame generation:
+More frame generation. The frame generators are **Skodar** (DLSS frame generation through NVIDIA Streamline, which
+shows and paces the frames; the default where the card runs it), **DLSS** (DLSS frame generation shown and paced by
+larp, or through Streamline with the Frame gen. backend row), **FSR**, **MVFG** and **Ditto**. Only what the card
+can do limits them:
 
-- **RTX 50:** DLSS frame generation up to 4x.
-- **RTX 40, 3x and 4x:** `dlss_mfg_unlock = on` (F10 > Frame generation; off by default) offers 3x and 4x with
-  Skodar or the Streamline backend. RTX 40 has no hardware frame pacing past 2x.
-- **RTX 20 and 30:** DLSS upscales and FSR generates the frames. See [Troubleshooting](#troubleshooting) for the
-  MFG Unlocker.
+| Card | Without the MFG Unlocker | With the MFG Unlocker |
+|---|---|---|
+| RTX 50 | Skodar / DLSS up to 4x | the same (not needed) |
+| RTX 40 | Skodar / DLSS 2x | Skodar / DLSS up to 4x |
+| RTX 20 and 30 | FSR (DLSS upscales) | DLSS 2x (Streamline refuses Skodar on these cards, #247) |
+| GTX, AMD, Intel | FSR | FSR |
+
+- **FSR** makes 2x and **MVFG** up to 4x on any card.
+- **RTX 40, 3x and 4x without the mod:** `dlss_mfg_unlock = on` (F10 > Frame generation, shown on RTX 40 cards; off
+  by default) offers 3x and 4x with Skodar or the Streamline backend. RTX 40 has no hardware frame pacing past 2x.
+- **Cards under 10 GB** are held to 2x (3x and 4x filled 8 GB cards until the driver reset them);
+  `LARP_FG_SMALL_CARD_ANY=1` in Further switches lifts it.
+- On a base of about 30 fps the generated pictures come unevenly; keep Frame pacing at Smooth (the default).
 - Generated frames make motion smoother; they do not make the game respond faster.
 
 ### The F10 menu
@@ -305,6 +316,9 @@ MODE shows above Play, and the log and F10's header say so. Not for normal play.
 A controller is recommended. Xbox pads work as they are; a DualSense, DualSense Edge or DualShock 4 works over USB
 or Bluetooth, without Steam Input or DS4Windows.
 
+Pick how you play at the top of the launcher's Controls page, **Play with: Keyboard & Mouse** or **Controller**; the
+page then shows only that mode's options. With Keyboard & Mouse a controller still works when you pick it up.
+
 ### Keyboard and mouse
 
 Click into the game's window to capture the mouse; the mouse turns the camera 1:1, with raw input and no
@@ -345,8 +359,6 @@ Every key is in `controls.ini` beside the launcher. Change them in the game with
 
 - **Simple controller layout:** the same keys in every situation, like a controller, with I, J, K and L turning the
   camera so keys alone can play. Folders > Mouse and keys > Change... > Simple controller layout.
-- **Keys reach** (Controls page): **A stand-in pad** (the default, the tested way: the keys press a controller's
-  buttons) or **The game** (experimental: the game's own keyboard and mouse controls read the keys).
 - **Sensitivity:** the launcher's Look, Aiming and Vehicle sensitivity rows, and four rows in F10.
 
 ### Controllers
@@ -392,11 +404,13 @@ Every key is in `controls.ini` beside the launcher. Change them in the game with
 game's real frames are held there however fast your card is, and frame generation only adds pictures between them.
 Set it to **60**.
 
-**Frame generation on an RTX 30 card.** DLSS frame generation needs an RTX 40 or 50 card; on RTX 20 and 30 cards FSR
-generates the frames. The **MFG Unlocker** is a third-party mod (not part of larp) that unlocks DLSS frame
-generation on cards NVIDIA does not offer it on. The **MFG Unlocker** button on the Frame generation page downloads
-its latest release from its GitHub page, checks it against the release's checksums and turns the **MFG Unlocker**
-row on; then set Frame generator to NVIDIA DLSS. Skodar does not use it.
+**Frame generation on an RTX 20 or 30 card.** NVIDIA offers DLSS frame generation on RTX 40 and 50 cards; on RTX 20
+and 30 cards FSR generates the frames. The **MFG Unlocker** is a third-party mod (not part of larp) that unlocks DLSS
+frame generation on cards NVIDIA does not offer it on (2x on RTX 20/30; 3x and 4x on RTX 40). The **MFG Unlocker**
+button on the Frame generation page downloads its latest release from its GitHub page, checks it against the
+release's checksums and turns the **MFG Unlocker** row on. Then Automatic (or DLSS) uses DLSS frame generation, at
+most 2x on RTX 20/30. Skodar goes through Streamline, which refuses RTX 20/30 cards with the unlocker too: there the
+game uses DLSS in its place.
 
 **Black blocks in shadows, or hair without a shadow in the sun.** Put the ray-tracing and shadow settings back to
 their defaults (the launcher's Ray tracing row at Auto; right-click a row for its default). F10 marks the values

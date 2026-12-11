@@ -1,6 +1,6 @@
 # larp-dilih: known issues
 
-Current version: **1.3.1**. Changes: `CHANGELOG.md`.
+Current version: **1.3.2**. Changes: `CHANGELOG.md`.
 
 What players have reported with Larp-dilih, what we know about each, and what to do. Newest first.
 To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, or `logs\play.log`),
@@ -95,7 +95,8 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
 
 ## Notes
 
-- Frame generation 3x / 4x is an RTX 50 feature; other RTX cards get 2x (the log says so once).
+- DLSS frame generation 3x / 4x: RTX 50, or RTX 40 with the MFG Unlocker (or F10's RTX 40: DLSS 3x and 4x); RTX
+  20/30 cards make 2x with the MFG Unlocker; MVFG makes up to 4x on any card. Cards under 10 GB are held to 2x.
 - DLSS frame generation is larp's own through NGX (no Streamline folder needed); NVIDIA Streamline only with
   `LARP_FG_BACKEND=streamline`.
 - Ray tracing position fetch is a developer option (needs a preview runtime and Windows Developer Mode);

@@ -42,7 +42,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
@@ -154,6 +154,18 @@ struct File {
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
 
+/// Whether a usable file of the folder reads the copies of positions ([`reads_positions`], its
+/// wide variant too): set by [`open`]; true until then, so that nothing is left out of a
+/// process that never read the folder.
+static POSITIONS_READ: AtomicBool = AtomicBool::new(true);
+
+/// Whether a replacement in use may read the copies of positions (`crate::rt`'s pool, which
+/// only a replacement whose `.views` declares `positions` is bound): `LARP_RT_REHYDRATE_SLIM`
+/// leaves the copies out when none does. True before [`open`] has read the folder.
+pub(crate) fn positions_read() -> bool {
+    POSITIONS_READ.load(Relaxed)
+}
+
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -216,7 +228,10 @@ pub fn open() -> Result<(), String> {
             folder().and_then(|dir| read(&dir))
         })
         .as_ref()
-        .map(|_| ())
+        .map(|files| {
+            let reads = |f: &File| reads_positions(f) || f.wide.as_deref().is_some_and(reads_positions);
+            POSITIONS_READ.store(files.values().any(reads), Relaxed);
+        })
         .map_err(Clone::clone)?;
     if crate::posfetch::asked() {
         VARIANTS.get_or_init(variants);

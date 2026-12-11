@@ -26,8 +26,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("larp-dilih")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("1.3.1.0")]
-[assembly: AssemblyFileVersion("1.3.1.0")]
+[assembly: AssemblyVersion("1.3.2.0")]
+[assembly: AssemblyFileVersion("1.3.2.0")]
 
 namespace Larp
 {
@@ -630,8 +630,8 @@ namespace Larp
             list.Add(new Opt(Group.FrameGen, "framegen", "Frame generation", "off",
                 new string[] { "off", "2x", "3x", "4x" },
                 new string[] { "Off", "2x", "3x", "4x" },
-                "Pictures generated between the game's frames: smoother, not more responsive. Works with DLSS, FSR or Upscaler off (then from the game's own anti-aliasing, TAA). DLSS frame generation is larp's own through the driver (no Streamline needed): 2x on RTX 40 and 50 cards, 3x and 4x on RTX 50; a larger request than the card can do gives what it can. FSR makes 2x on any card. The generator and its backend are below." + f10)
-                { Ini = "frame_generation", Kind = Kind.Segments, Tags = new string[] { null, null, "RTX 50", "RTX 50" } });
+                Settings.FrameGenHint + f10)
+                { Ini = "frame_generation", Kind = Kind.Segments });
             list.Add(new Opt(Group.FrameGen, "fps", "Frame rate cap", "60",
                 new string[] { "30", "40", "60", "72", "90", "100", "120", "144", "165", "180", "240", "300" },
                 new string[] { "30 fps", "40 fps", "60 fps", "72 fps", "90 fps", "100 fps", "120 fps", "144 fps", "165 fps", "180 fps", "240 fps", "300 fps" },
@@ -749,6 +749,14 @@ namespace Larp
                 new string[] { "On, when installed", "Off" },
                 "Starts VISE, a script extender and mod loader (someone else's, MIT licence, not part of larp), when it is in bin\\vise\\ (the VISE button below gets it and turns this on): Luau scripts in bin\\vise\\scripts\\, C++ plugins in bin\\vise\\plugins\\, file overrides in bin\\vise\\mods\\, its menu on F4 or Insert. Off (the default): not started.")
                 { Env = "LARP_VISE", Sets = new string[] { "1", null } });
+            // 1.3.2 (owner: "in the launcher just have a simple keyboard and mouse or controller button to select mode
+            // then the options for each"): the mode, then only its rows (Settings.ShownIn). Keyboard & Mouse is 1.3.1's
+            // default (LARP_CONTROLS unset: auto, a pad still plays); Controller is LARP_CONTROLS=pad.
+            list.Add(new Opt(Group.Controls, "controls", "Play with", "kbm",
+                new string[] { "kbm", Settings.PadMode },
+                new string[] { "Keyboard & Mouse", "Controller" },
+                "Keyboard & Mouse: the keyboard and mouse play, and a controller still works when you pick it up (the button prompts follow the device you use). Controller: the controller plays; the mouse is not captured and its cursor hides over the game, and the prompts show the controller's buttons. Only the options of the mode picked are shown here. Taken at the next Play. A new install starts on Controller when a controller is connected at the launcher's first start.")
+                { Env = "LARP_CONTROLS", Sets = new string[] { null, "pad" } });
             list.Add(new Opt(Group.Controls, "prompts", "Button prompts", "auto",
                 new string[] { "auto", "xbox", "playstation", "keys" },
                 new string[] { "Automatic", "Xbox", "PlayStation", "Keyboard key caps" },
@@ -758,36 +766,38 @@ namespace Larp
             list.Add(new Opt(Group.Controls, "pad_rumble", "Rumble", "on",
                 new string[] { "on", "off" },
                 new string[] { "On", "Off" },
-                "The controller's vibration motors, a DualSense's and DualShock 4's too. They stop while the game is not the window in front." + f10) { Ini = "pad_rumble" });
+                "The controller's vibration motors, a DualSense's and DualShock 4's too. They stop while the game is not the window in front." + f10) { Mode = Settings.PadMode, Ini = "pad_rumble" });
             // Owner, 1.3: off by default. larp-hle gameinput/viewhold.rs; every pad larp reads, either Keys reach.
             list.Add(new Opt(Group.Controls, "pad_first_person_hold", "Hold for 1st person", "off",
                 new string[] { "off", "on" },
                 new string[] { "Off", "On" },
                 "Hold the camera button to switch first person on and off (the camera button's taps cycle the third-person views). The controller's way into first person: hold its camera button (View on Xbox, Create or the touchpad press on PlayStation) half a second and first person switches, as F7 does, with no extra camera step; a tap reaches the game when the button comes up. In menus, the map and pause the button works as before. Works with every controller and either Keys reach; the keyboard is not affected." + f10)
-                { Ini = "pad_first_person_hold" });
+                { Mode = Settings.PadMode, Ini = "pad_first_person_hold" });
             list.Add(new Opt(Group.Controls, "ds_triggers", "Adaptive triggers", "default",
                 new string[] { "default", "on", "off" },
                 new string[] { "Automatic", "On", "Off" },
                 "A DualSense's triggers push back as on the PlayStation: weapons, the R2 notch when driving, trigger rumble. Released when the game loses focus or ends." + f10)
-                { Ini = "ds_triggers", Notes = new string[] { "On when a DualSense is connected at the start.", null, null } });
+                { Mode = Settings.PadMode, Ini = "ds_triggers", Notes = new string[] { "On when a DualSense is connected at the start.", null, null } });
             list.Add(new Opt(Group.Controls, "ds_trigger_strength", "Trigger strength", "100%",
                 new string[] { "100%", "75%", "50%", "25%" },
                 new string[] { "Full", "75%", "50%", "25%" },
-                "How hard a DualSense's adaptive triggers push back: the game's own strength, or less. Every effect stays, only weaker." + f10) { Ini = "ds_trigger_strength", Kind = Kind.Segments });
+                "How hard a DualSense's adaptive triggers push back: the game's own strength, or less. Every effect stays, only weaker." + f10) { Mode = Settings.PadMode, Ini = "ds_trigger_strength", Kind = Kind.Segments });
             list.Add(new Opt(Group.Controls, "ds_haptics", "Haptics", "on",
                 new string[] { "on", "off" },
                 new string[] { "On", "Off" },
-                "A DualSense connected by USB plays the PlayStation version's haptic effects on its actuators (through the controller's audio device); on Bluetooth the F10 menu's Haptics over Bluetooth (test, on) sends them in the pad's own reports. On by default since 1.3; without a DualSense nothing happens. Off: the motors only, as before." + f10) { Ini = "ds_haptics" });
+                "A DualSense connected by USB plays the PlayStation version's haptic effects on its actuators (through the controller's audio device); on Bluetooth the F10 menu's Haptics over Bluetooth (test, on) sends them in the pad's own reports. On by default since 1.3; without a DualSense nothing happens. Off: the motors only, as before." + f10) { Mode = Settings.PadMode, Ini = "ds_haptics" });
             list.Add(new Opt(Group.Controls, "ds_lightbar", "Light bar", "default",
                 new string[] { "default", "red", "amber", "white", "off" },
                 new string[] { "Game colours", "Red", "Amber", "White", "Off" },
                 "The light bar of a DualSense or DualShock 4: the game's colours (the PlayStation version's magenta, police red and blue), a fixed colour, or off (left as the pad has it)." + f10)
-                { Ini = "ds_lightbar", Notes = new string[] { "Magenta, and the colours the game sets.", null, null, null, null } });
+                { Mode = Settings.PadMode, Ini = "ds_lightbar", Notes = new string[] { "Magenta, and the colours the game sets.", null, null, null, null } });
+            // 1.3.2: not a player's choice any more (owner: "they dont need to choose key reach"); a player's run takes the
+            // stand-in pad, its default, whatever launcher.ini says. Developer mode shows the row and honours The game.
             list.Add(new Opt(Group.Keyboard, "native_input", "Keys reach", "pad",
                 new string[] { "pad", "native" },
                 new string[] { "A stand-in pad", "The game (experimental)" },
                 "How keys and mouse buttons reach the game. A stand-in pad: they press a controller's buttons as controls.ini binds them (the default; the tested way) or a bindings.ini (Folders > Mouse and keys: the simple controller layout or your own); that pad is laid out for the game's default control scheme, so use the game's default control scheme (Settings > Controls > Control scheme): larp cannot read or set it. The game: the game's own controls read the keys, as on a PC (Night6767's native-truekeys; larp makes its bindings from controls.ini, and what it cannot bind natively stays on the stand-in pad). Experimental: not yet tried in this build; switch back if a key stops working.")
-                { Env = "LARP_NATIVE_INPUT", Sets = new string[] { null, "1" } });
+                { Env = "LARP_NATIVE_INPUT", Sets = new string[] { null, "1" }, PlayerValues = new string[] { "pad" } });
             list.Add(new Opt(Group.Keyboard, "mouse_mode", "Mouse look", "direct",
                 new string[] { "direct", "stick" },
                 new string[] { "1:1 camera", "Right stick" },
@@ -824,17 +834,17 @@ namespace Larp
                 "Keeps larp under a share of the card's own memory (its kept textures and pools), leaving room for OBS, a browser or a second program. Off: the budget Windows gives. The game's settings.ini keeps it, so the F10 menu shows and changes the same.") { Ini = "vram_limit" });
             list.Add(new Opt(Group.FrameGen, "framegen_by", "Frame generator", "default",
                 new string[] { "default", "dlss", "fsr", "mvfg", "ditto", "skodar" },
-                new string[] { "Automatic", "NVIDIA DLSS", "AMD FSR", "MVFG", "Ditto", "Skodar" },
-                "What generates the pictures of Frame generation. Either works with either upscaler; DLSS or Skodar on a card without DLSS frame generation (RTX 20/30, GTX, AMD, Intel) gives FSR's." + f10)
-                { Ini = "frame_generator", Notes = new string[] { "RTX 40/50: Skodar (DLSS frame generation through the Streamline files the package ships); other cards: FSR.", "RTX 40 and 50 cards; 3x and 4x on RTX 50.", "Any card; 2x only.", "larp's own, from the game's motion vectors: any card, up to 4x.", null, "DLSS frame generation through NVIDIA Streamline, which shows and paces the frames. RTX 40 and 50 cards; Streamline's files in the streamline folder. Taken at the next start." } });
+                new string[] { "Automatic", "DLSS", "AMD FSR", "MVFG", "Ditto", "Skodar" },
+                "What generates the pictures of Frame generation. Skodar: NVIDIA's DLSS frame generation through Streamline, which shows and paces the frames; the Automatic choice where it runs (RTX 40 and 50). DLSS: NVIDIA's DLSS frame generation shown and paced by larp (or through Streamline with the backend below); RTX 40 and 50 cards, and RTX 20/30 with the MFG Unlocker (the game asks NVIDIA's driver). Skodar or DLSS where it is not there gives Automatic's (FSR on cards without DLSS frame generation). Each works with either upscaler." + f10)
+                { Ini = "frame_generator", Notes = new string[] { Coherent.AutoNote, Coherent.DlssNote, "Any card; 2x.", "larp's own, from the game's motion vectors: any card, up to 4x.", null, Coherent.SkodarNote } });
             list.Add(new Opt(Group.FrameGen, "fg_backend", "Frame gen. backend", "native",
                 new string[] { "native", "streamline" },
                 new string[] { "Native", "NVIDIA Streamline" },
-                "How DLSS frame generation runs. Native: larp's own through the driver, shown and paced by larp. NVIDIA Streamline: through the Streamline SDK (the Streamline folder under Folders, or a streamline folder beside larp.exe).") { Env = "LARP_FG_BACKEND", Sets = new string[] { null, "streamline" } });
+                "How the DLSS frame generator runs (Skodar always goes through Streamline). Native: larp's own through the driver, shown and paced by larp. NVIDIA Streamline: through the Streamline SDK (the Streamline folder under Folders, or a streamline folder beside larp.exe).") { Env = "LARP_FG_BACKEND", Sets = new string[] { null, "streamline" } });
             list.Add(new Opt(Group.FrameGen, "mfg_unlocker", "MFG Unlocker", "off",
                 new string[] { "off", "on" },
                 new string[] { "Off", "On" },
-                "Loads the MFG Unlocker mod (the MFG Unlocker button below gets it, or put its winmm.dll in bin\\mfg\\ or beside larp.exe; not part of larp): it unlocks DLSS frame generation on cards NVIDIA doesn't enable it for. Off leaves a winmm.dll beside larp.exe unloaded.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
+                "Loads the MFG Unlocker mod (the MFG Unlocker button below gets it, or put its winmm.dll in bin\\mfg\\ or beside larp.exe; not part of larp): it unlocks DLSS frame generation where NVIDIA doesn't offer it: 2x on RTX 20/30 cards, 3x and 4x on RTX 40. RTX 50 cards need nothing. Off leaves a winmm.dll beside larp.exe unloaded.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
             list.Add(new Opt(Group.Upscaling, "sharpen_mode", "DLSS sharpener", "nis",
                 new string[] { "nis", "cas" },
                 new string[] { "NVIDIA Image Scaling", "AMD FidelityFX CAS" },
@@ -868,6 +878,24 @@ namespace Larp
         }
 
         public static Opt[] In(Opt[] opts, Group group) { return Array.FindAll(opts, o => o.Group == group); }
+
+        // The Controls page's mode (the "controls" row): Keyboard & Mouse ("kbm", the default) or Controller ("pad").
+        public const string PadMode = "pad";
+
+        // Whether the mode is Controller.
+        public static bool PadOnly(Store s) { return s.Get("controls", "") == PadMode; }
+
+        // Whether row `o` is shown in the mode picked: Group.Keyboard's rows with Keyboard & Mouse, a row of Mode "pad"
+        // with Controller, the others (Play with, Button prompts) in either.
+        public static bool ShownIn(Opt o, Store s)
+        {
+            bool pad = PadOnly(s);
+            if (o.Group == Group.Keyboard) return !pad;
+            return o.Mode == null || o.Mode == (pad ? PadMode : "kbm");
+        }
+
+        // A new install's mode from what its first start found (`pads` controllers connected): Controller with one.
+        public static string FirstMode(int pads) { return pads > 0 ? PadMode : "kbm"; }
 
         // Whether Further switches give the developer override (DEV=1 or LARP_DEV=1, a switch word that is on, as
         // larp-core switch.rs reads it), which unlocks every setting in larp.exe and the held rows here.
@@ -937,6 +965,9 @@ namespace Larp
         }
 
         // The value of the row `key` (null: this PC has no such row).
+        // Frame generation's help, before the line about this card (Coherent.Notes) and F10's.
+        public const string FrameGenHint = "Pictures generated between the game's frames: smoother, not more responsive. Works with DLSS, FSR or Upscaler off (then from the game's own anti-aliasing, TAA). As many as the generator makes on the card: DLSS 4x on RTX 50; 2x on RTX 40, 4x with the MFG Unlocker; 2x on RTX 20/30 with the MFG Unlocker; FSR 2x and MVFG 4x on any card. A larger request gives what it can. On a base of about 30 fps the pictures come unevenly: keep F10's Frame pacing at smooth (the default). The generator and its backend are below.";
+
         public static string Value(Store s, Opt[] opts, string key)
         {
             Opt o = Array.Find(opts, x => x.Key == key);
@@ -1148,11 +1179,14 @@ namespace Larp
             if (Directory.Exists(Path.Combine(bin, "fsr"))) env["LARP_FSR_PATH"] = Path.Combine(bin, "fsr");
             string streamline = Folder(s, "streamline_dir", "");
             if (streamline.Length > 0) env["LARP_STREAMLINE_DIR"] = streamline;
+            // Controller (the Controls page's mode): no bindings.ini and none of the keyboard and mouse rows' variables
+            // (LARP_CONTROLS=pad keeps controls.ini's keyboard and the mouse out of the game).
+            bool padOnly = PadOnly(s);
             string bindings = BindingsFile(s, opts, larp);
-            if (bindings != null) env["LARP_MNK_BINDINGS"] = bindings;
+            if (bindings != null && !padOnly) env["LARP_MNK_BINDINGS"] = bindings;
             foreach (Opt o in opts)
             {
-                if (o.Env == null || o.Disabled != null) continue;
+                if (o.Env == null || o.Disabled != null || (padOnly && o.Group == Group.Keyboard)) continue;
                 string v = o.Of(s);
                 if (o.Sets != null) v = o.Sets[Array.IndexOf(o.Values, v)];
                 if (v != null) env[o.Env] = v;
@@ -1240,32 +1274,105 @@ namespace Larp
             return card == null || card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        // ... and DLSS frame generation (DLSS, Skodar): an RTX 40/50 card, GeForce RTX 4050-5090 (laptops too) or a
-        // workstation "Ada" or "Blackwell" one; not Quadro RTX 4000-8000 (Turing) nor RTX A4000 (Ampere). larp.exe
-        // asks NVIDIA's NGX, else goes by the card's PCI id (larp-gpu vendor.rs); the launcher has the name only.
+        // ... and DLSS frame generation without the MFG Unlocker (DLSS, Skodar): an RTX 40/50 card, GeForce RTX 4050-5090
+        // (laptops too) or a workstation "Ada" or "Blackwell" one; not Quadro RTX 4000-8000 (Turing) nor RTX A4000
+        // (Ampere). larp.exe asks NVIDIA's NGX (and Streamline, for Skodar); the launcher has the name only.
         public static bool DlssFg(string card)
         {
             return card == null || Dlss(card) && System.Text.RegularExpressions.Regex.IsMatch(card, @"RTX\s*[45]0[5-9]0|\bAda\b|Blackwell");
         }
 
-        // The open lists' notes for this card: what it cannot run says so, Automatic says what it gives.
-        public static void Notes(Opt[] opts, string card)
+        // The card's family for frame generation, by its name: "50" (RTX 50, Blackwell), "40" (RTX 40, Ada), "20/30"
+        // (another RTX card: RTX 20/30, Quadro RTX, RTX A), "" (no RTX card: GTX, AMD, Intel); null: no card found.
+        public static string Family(string card)
+        {
+            if (card == null) return null;
+            if (!Dlss(card)) return "";
+            if (System.Text.RegularExpressions.Regex.IsMatch(card, @"RTX\s*50[5-9]0|Blackwell")) return "50";
+            return DlssFg(card) ? "40" : "20/30";
+        }
+
+        // The most DLSS frame generation makes on a card of `family` (Family), with the MFG Unlocker on and installed
+        // (`unlocker`) or not, as frames shown for each of the game's (4: 4x; 0: none); the owner's rule for 1.4: RTX 50
+        // 4x; RTX 40 2x, 4x with the unlocker; RTX 20/30 2x with the unlocker, none without; no RTX card none. larp.exe
+        // goes by what NGX and Streamline say; this is the launcher's guess for its notes.
+        public static int DlssMost(string family, bool unlocker)
+        {
+            if (family == "50") return 4;
+            if (family == "40") return unlocker ? 4 : 2;
+            if (family == "20/30") return unlocker ? 2 : 0;
+            return family == null ? 4 : 0;
+        }
+
+        // The Frame generator list's notes as the rows give them (no card found); Notes puts this card's in their place.
+        public const string AutoNote = "Skodar where the card runs it, else DLSS, else FSR.";
+        public const string DlssNote = "RTX 50: up to 4x; RTX 40: 2x, 4x with the MFG Unlocker; RTX 20/30: 2x with the MFG Unlocker.";
+        public const string SkodarNote = "NVIDIA's DLSS frame generation through Streamline, which shows and paces the frames. RTX 40 and 50 cards; Streamline's files in the streamline folder. Taken at the next start.";
+
+        // The open lists' notes and frame generation's help for this card (`card`, `vram` GB; null, 0: not known) with
+        // the MFG Unlocker on and installed (`unlocker`): what it cannot run says so, Automatic says what it gives, and
+        // a value that needs the unlocker says so in one line. Called again when the unlocker changes.
+        public static void Notes(Opt[] opts, string card, double vram, bool unlocker)
         {
             Opt up = Array.Find(opts, o => o.Key == "upscaler"), rr = Array.Find(opts, o => o.Key == "rr"), by = Array.Find(opts, o => o.Key == "framegen_by");
+            Opt fg = Array.Find(opts, o => o.Key == "framegen"), mfg = Array.Find(opts, o => o.Key == "mfg_unlocker");
             if (!Dlss(card))
             {
                 up.Notes[Array.IndexOf(up.Values, "dlss")] = "RTX cards only: this card gets AMD FSR.";
                 rr.Notes[Array.IndexOf(rr.Values, "on")] = "RTX cards only.";
             }
-            if (DlssFg(card)) return;
-            const string only = "RTX 40/50, or this card with the MFG Unlocker on (the game asks NVIDIA's driver); else FSR frame generation.";
-            by.Notes[Array.IndexOf(by.Values, "default")] = Dlss(card) ? "FSR frame generation with DLSS upscaling." : "FSR frame generation.";
-            by.Notes[Array.IndexOf(by.Values, "dlss")] = only;
-            // Skodar goes through Streamline, which checks the card itself: the MFG Unlocker does not reach it (#247).
-            by.Notes[Array.IndexOf(by.Values, "skodar")] = "RTX 40/50 only (the MFG Unlocker does not help Skodar): this card gets FSR frame generation.";
+            string family = Family(card);
+            int most = DlssMost(family, unlocker);
+            bool small = vram > 0 && vram < 9.5;
+            string auto = AutoNote, dlss = DlssNote, skodar = SkodarNote, here = null, needs = null;
+            if (family == "50")
+            {
+                dlss = "Up to 4x on this card.";
+                here = "DLSS up to 4x.";
+            }
+            else if (family == "40")
+            {
+                auto = unlocker ? "Skodar, up to 4x with the MFG Unlocker." : "Skodar, 2x; 3x and 4x with the MFG Unlocker.";
+                dlss = unlocker ? "Up to 4x with the MFG Unlocker." : "2x on this card; 3x and 4x need the MFG Unlocker (or F10's RTX 40: DLSS 3x and 4x).";
+                here = unlocker ? "DLSS up to 4x with the MFG Unlocker." : "DLSS 2x; 3x and 4x need the MFG Unlocker (or F10's RTX 40: DLSS 3x and 4x), else MVFG.";
+                needs = unlocker ? null : "Unlocks DLSS 3x and 4x on this card.";
+            }
+            else if (family == "20/30")
+            {
+                auto = unlocker ? "DLSS through the MFG Unlocker, 2x (Streamline refuses Skodar on RTX 20/30; FSR if NVIDIA's driver says no)." : "FSR frame generation with DLSS upscaling (DLSS frame generation needs the MFG Unlocker on this card).";
+                dlss = unlocker ? "2x at most on RTX 20/30, through the MFG Unlocker." : "Needs the MFG Unlocker on this card (then 2x at most); without it FSR generates.";
+                // Skodar goes through Streamline, which checks the card itself: the MFG Unlocker has not reached it (#247).
+                skodar = "Streamline checks the card itself and refuses RTX 20/30, with the MFG Unlocker too (#247): " + (unlocker ? "DLSS through the unlocker runs instead." : "FSR frame generation runs instead.");
+                here = unlocker ? "DLSS 2x through the MFG Unlocker; 3x and 4x from MVFG." : "DLSS frame generation needs the MFG Unlocker on this card (2x); FSR 2x and MVFG up to 4x without it.";
+                needs = "Unlocks DLSS frame generation (2x) on this card.";
+            }
+            else if (family == "")
+            {
+                auto = "FSR frame generation.";
+                dlss = "RTX cards only: this card gets FSR frame generation.";
+                skodar = "RTX 40 and 50 cards only: this card gets FSR frame generation.";
+                here = "FSR 2x, MVFG up to 4x.";
+                needs = "Does nothing on this card: DLSS frame generation needs an NVIDIA RTX card.";
+            }
+            if (family == "50") needs = "Not needed on this card: DLSS makes up to 4x already.";
+            by.Notes[Array.IndexOf(by.Values, "default")] = auto;
+            by.Notes[Array.IndexOf(by.Values, "dlss")] = dlss;
+            by.Notes[Array.IndexOf(by.Values, "skodar")] = skodar;
+            if (mfg.Notes == null) mfg.Notes = new string[mfg.Values.Length];
+            mfg.Notes[Array.IndexOf(mfg.Values, "on")] = needs;
+            // 3x and 4x: from MVFG alone where DLSS stops at 2x (or has none); 2x on a card under 10 GB, larp.exe's
+            // safety net (3x and 4x filled 8 GB cards until the driver reset them; LARP_FG_SMALL_CARD_ANY=1 lifts it).
+            string tag = small ? "2x here" : most >= 3 ? null : "MVFG";
+            fg.Tags = tag == null ? null : new string[] { null, null, tag, tag };
+            if (small) here = "under 10 GB, every generator is held to 2x (3x and 4x filled 8 GB cards until the driver reset them; LARP_FG_SMALL_CARD_ANY=1 in Further switches lifts it).";
+            int f10 = fg.Hint.IndexOf(" Also in the game's F10 menu", StringComparison.Ordinal);
+            string tail = f10 < 0 ? "" : fg.Hint.Substring(f10);
+            fg.Hint = Settings.FrameGenHint + (here == null ? "" : " This card: " + here) + tail;
         }
 
-        // The rows put right in `s`; what changed, one sentence each ("" when nothing did).
+        // The rows put right in `s`; what changed, one sentence each ("" when nothing did). Frame generation keeps
+        // what was chosen wherever the card might run it (larp.exe asks NGX and Streamline, and runs Automatic's
+        // generator where the one named is not there): only DLSS and Skodar on a card with no RTX are put right.
         public static string Fix(Store s, string card)
         {
             List<string> said = new List<string>();
@@ -1277,12 +1384,8 @@ namespace Larp
             };
             if (!Dlss(card) && s.Get("upscaler", "dlss") == "dlss") set("upscaler", "fsr", "DLSS needs an NVIDIA RTX card: AMD FSR upscales.");
             string by = s.Get("framegen_by", "");
-            // With the MFG Unlocker on, an RTX 20/30 card may run DLSS frame generation: larp.exe asks NVIDIA's driver
-            // (NGX) and falls back to FSR's itself when it says no, so the choice is left as it is.
-            if (!DlssFg(card) && by == "skodar")
-                set("framegen_by", "default", "Skodar needs an RTX 40/50 card (the MFG Unlocker does not help it): the frame generator is Automatic (FSR frame generation" + (s.Get("upscaler", "dlss") == "dlss" ? " with DLSS upscaling)." : ")."));
-            else if (!DlssFg(card) && s.Get("mfg_unlocker", "off") != "on" && by == "dlss")
-                set("framegen_by", "default", "DLSS frame generation needs an RTX 40/50 card: the frame generator is Automatic (FSR frame generation" + (s.Get("upscaler", "dlss") == "dlss" ? " with DLSS upscaling)." : ")."));
+            if (!Dlss(card) && (by == "dlss" || by == "skodar"))
+                set("framegen_by", "default", "DLSS frame generation needs an NVIDIA RTX card: the frame generator is Automatic (FSR frame generation).");
             if (s.Get("rr", "") == "on" && s.Get("upscaler", "dlss") != "dlss") set("rr", "off", "Ray Reconstruction works only with NVIDIA DLSS: off.");
             // Frame generation runs with Upscaler off too (1.3: from the game's own anti-aliasing): nothing to put right.
             return string.Join(" ", said.ToArray());
@@ -1315,6 +1418,13 @@ namespace Larp
         readonly List<Label> titleValues = new List<Label>(); // each page's value beside its title, muted
         readonly List<Label> abouts = new List<Label>();      // each page's line under its title
         string padSummary = "";   // the Controls entry's value: `larp pads`' answer, short ("" until it came)
+        // The Controls page's parts that follow its mode (ControlsCard, LayControls): its card, the part that scrolls,
+        // the mode's rows, and the Keyboard and mouse section's heading, Key bindings label and buttons.
+        Card controlsCard;
+        Panel controlsBody;
+        OptionsPanel controlsRows, keyboardRows;
+        readonly List<Control> keyboardParts = new List<Control>();
+        bool padShown;   // the mode the Controls page is laid out for: Controller
         bool padsAsked;           // `larp pads` runs
         bool fitted;   // the form has been scaled to the display: what moves now moves in its pixels
         bool askTier;  // the first start's settings tier picker is shown (Tiers.FirstRun)
@@ -1328,7 +1438,7 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp-dilih 1.3.1";
+            Text = "larp-dilih 1.3.2";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -1340,7 +1450,7 @@ namespace Larp
             Pull();
             string set = Recommended.ApplyIfNew(store);
             cardName = Machine.Card(out cardGb);
-            Coherent.Notes(opts, cardName);
+            Coherent.Notes(opts, cardName, cardGb, MfgUnlocker.On(store));
             Settings.Hold(opts, store);
 
             // ---- the sidebar: the mark and name, the pages, Play ----
@@ -1352,7 +1462,7 @@ namespace Larp
             logo.SetBounds(24, 24, 24, 24);
             Label name = Theme.Label("larp-dilih", Theme.Brand, Theme.Text);
             name.Location = new Point(56, 24 + (24 - Theme.Unscaled(name.PreferredHeight)) / 2);
-            Label version = Theme.Label("1.3.1", Theme.Figures, Theme.Faint);
+            Label version = Theme.Label("1.3.2", Theme.Figures, Theme.Faint);
             version.Location = new Point(56 + Theme.Unscaled(name.PreferredWidth) + 4, 24 + (24 - Theme.Unscaled(version.PreferredHeight)) / 2 + 1);
             Label section = Theme.Label("Settings", Theme.Figures, Theme.Faint);
             section.Location = new Point(24, 88);
@@ -1395,7 +1505,7 @@ namespace Larp
             card.Controls.Add(Do(ref tierX, tierY, 260, "Low end, Medium or High end...", delegate { PickTier(false); },
                 "Low end, Medium or High end for this PC's card: sets texture detail, the upscaler and its quality, the Ray tracing row and frame generation together, nothing else. Each can still be changed in the lists afterwards. The first start asks it once."));
             Fit(card, tierY + 32);
-            card = Page("Controls", "Mouse and keyboard, and the button pictures in the game's prompts");
+            card = Page("Controls", "Keyboard & Mouse or Controller, and the options of each");
             ControlsCard(card);
 
             card = Page("Folders", "Where larp keeps its caches, the game's saves and your key bindings");
@@ -1579,6 +1689,7 @@ namespace Larp
                 if (Settings.LarpExe() == null) status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it).";
                 else if (!File.Exists(store.Get("game_exe", ""))) PickGame();
                 if (askTier && store.Get(Tiers.Key, "").Length == 0) PickTier(true);
+                AskSmallCard();
                 string warning = Machine.Warning();
                 if (status.Text.Length == 0) status.Text = set != null && warning.Length > 0 ? set + " " + warning : set ?? warning;
                 FindPads();
@@ -1630,23 +1741,72 @@ namespace Larp
             body.AutoScroll = true;
             body.HandleCreated += delegate { Theme.DarkScroll(body); };
             card.Controls.Add(body);
-            int y = Rows(body, Group.Controls, 0).Bottom + 20;
+            controlsCard = card;
+            controlsBody = body;
+            controlsRows = Rows(body, Group.Controls, 0);
+            int y = controlsRows.Bottom + 12;
             Label heading = Theme.Label("Keyboard and mouse", Theme.Strong, Theme.Text);
             heading.Location = new Point(Inset, y);
             body.Controls.Add(heading);
-            y = Rows(body, Group.Keyboard, y + 30).Bottom + OptionsPanel.RowPitch - OptionsPanel.RowHeight;
-            body.Controls.Add(Theme.RowLabel("Key bindings", Inset, y, 32));
-            int x = Inset + OptionsPanel.LabelWidth;
+            OptionsPanel keyboard = keyboardRows = Rows(body, Group.Keyboard, y + 28);
+            y = keyboard.Bottom + OptionsPanel.RowPitch - OptionsPanel.RowHeight;
+            Label keys = Theme.RowLabel("Key bindings", Inset, y, 32);
+            body.Controls.Add(keys);
+            int x = Inset + OptionsPanel.LabelWidth, before = body.Controls.Count;
             body.Controls.Add(Do(ref x, y, 120, "Show bindings", ShowBindings,
                 "The keys and mouse buttons larp is given, read-only: the keys of every situation (on foot, aiming, driving, flying, menus...), larp's built-in keymap with your controls.ini over it (the default), or the bindings.ini in use as it is (Folders > Mouse and keys: the simple controller layout or your own). They are for the game's default control scheme: use the game's default control scheme (Settings > Controls > Control scheme)."));
             body.Controls.Add(Do(ref x, y, 140, "Open controls.ini", OpenControls,
                 "Opens the controls.ini larp reads in your text editor (made from the built-in keymap first if there is none). One line an action: action = keys | how, under its [situation]. Read at the game's start; not used while Folders > Mouse and keys gives a bindings.ini (the simple controller layout or your own)."));
             body.Controls.Add(Do(ref x, y, 118, "Reset controls", ResetControls,
                 "Puts keyboard and mouse back to the defaults, after asking: controls.ini becomes the built-in keymap (the file it replaces is kept as controls.ini.bak), Folders > Mouse and keys goes back to it, every setting in this section to its default, and a changed simple controller layout (bin\\bindings.ini) is put back (kept as bindings.ini.bak)."));
-            int natural = y + 32;
-            card.Height = Math.Min(natural + 2 * Inset, Room);
+            // The Keyboard and mouse section shows with Keyboard & Mouse only (its rows: Settings.ShownIn): its heading
+            // first, the key bindings' label and its buttons after it.
+            keyboardParts.Add(heading);
+            keyboardParts.Add(keys);
+            for (int n = before; n < body.Controls.Count; n++) keyboardParts.Add(body.Controls[n]);
             // As wide as the card inside its border, so the rows and the scroll bar fit (no sideways scrolling).
-            body.SetBounds(1, Inset, RowsW - 2, card.Height - 2 * Inset);
+            body.SetBounds(1, Inset, RowsW - 2, Room - 2 * Inset);
+            padShown = Settings.PadOnly(store);
+            LayControls();
+            // A row shown or hidden (the mode, Developer mode): Rows moved what is under it; the card fits again.
+            controlsRows.HeightChanged += delegate { LayControls(); };
+            keyboard.HeightChanged += delegate { LayControls(); };
+        }
+
+        // The Controls page for its mode: the Keyboard and mouse section shown with Keyboard & Mouse only and placed
+        // under the mode's rows (as ControlsCard first placed it), the card as high as what it shows (at most the room
+        // over the help card; the rest scrolls), the help card under it.
+        void LayControls()
+        {
+            const int Room = StatusTop - 8 - CardTop - 12 - HelpH;
+            Func<int, int> px = v => fitted ? Theme.S(v) : v;
+            bool kbm = !Settings.PadOnly(store);
+            Control heading = keyboardParts[0];
+            // (12 and 28: Keyboard & Mouse's page fits the room over the help card, the key bindings' row too.)
+            heading.Top = controlsRows.Bottom + px(12);
+            keyboardRows.Top = heading.Top + px(28);
+            // The key bindings' row (its label centred on its buttons) moved as one, by its first button.
+            int by = keyboardRows.Bottom + px(OptionsPanel.RowPitch - OptionsPanel.RowHeight) - keyboardParts[2].Top;
+            for (int n = 1; n < keyboardParts.Count; n++) keyboardParts[n].Top += by;
+            foreach (Control c in keyboardParts) c.Visible = kbm;
+            keyboardRows.Visible = kbm;   // its rows hidden too, else its place still made the part scroll
+            Control last = kbm ? keyboardParts[2] : (Control)controlsRows;
+            int inset = px(Inset), room = px(Room);
+            int natural = last.Bottom - controlsBody.AutoScrollPosition.Y;
+            controlsCard.Height = Math.Min(natural + 2 * inset, room);
+            controlsBody.Height = controlsCard.Height - 2 * inset;
+            int at = cards.IndexOf(controlsCard);
+            if (at >= 0 && pages[at].Visible) help.Top = controlsCard.Bottom + px(12);
+        }
+
+        // After a row's new value: the control mode changed, every page's rows for it again (Settings.ShownIn).
+        void ModeShown()
+        {
+            bool pad = Settings.PadOnly(store);
+            if (pad == padShown || controlsRows == null) return;
+            padShown = pad;
+            foreach (OptionsPanel p in panels) p.Grey();
+            LayControls();
         }
 
         string ControlsIni()
@@ -1731,7 +1891,7 @@ namespace Larp
         OptionsPanel Rows(Control card, Group group, int y)
         {
             // The render sizes on Upscaling follow the resolution on Display: every page is filled again.
-            OptionsPanel rows = new OptionsPanel(store, help, InnerW, Settings.In(opts, group), delegate { Push(); Fill(); });
+            OptionsPanel rows = new OptionsPanel(store, help, InnerW, Settings.In(opts, group), delegate { Push(); ModeShown(); Fill(); });
             rows.Location = new Point(Inset, y);
             card.Controls.Add(rows);
             panels.Add(rows);
@@ -1777,7 +1937,16 @@ namespace Larp
                     {
                         padsAsked = false;
                         List<Pads.Pad> pads = Pads.Parse(said);
-                        abouts[at].Text = said == null ? "Mouse and keyboard, and the button pictures in the game's prompts" : Pads.Status(pads, sdl);
+                        // A new install's first start (the tier question asked): the mode for what is connected, once.
+                        if (said != null && askTier && !store.Has("controls") && game == null)
+                        {
+                            store.Set("controls", Settings.FirstMode(pads.Count));
+                            store.Save();
+                            ModeShown();
+                            Fill();
+                            if (Settings.PadOnly(store)) status.Text = "A controller is connected: Controls > Play with is Controller (Keyboard & Mouse is there too).";
+                        }
+                        abouts[at].Text = said == null ? "Keyboard & Mouse or Controller, and the options of each" : Pads.Status(pads, sdl);
                         // A DualShock 4 alone: the DualSense's rows greyed out (rumble, prompts and the light bar stay).
                         string only = Pads.DualSenseOnly(pads);
                         foreach (Opt o in opts)
@@ -1823,7 +1992,7 @@ namespace Larp
                     return tier == null ? "" : Tiers.Name(tier);
                 }
                 case "Controls":
-                    return padSummary;
+                    return Settings.PadOnly(store) ? (padSummary.Length > 0 ? padSummary : "Controller") : "KB & Mouse";
                 default:
                     return "";
             }
@@ -1858,6 +2027,8 @@ namespace Larp
         {
             double vram;
             string fixes = Coherent.Fix(store, Machine.Card(out vram));
+            // The MFG Unlocker row or button may have changed what this card's frame generation notes say.
+            Coherent.Notes(opts, cardName, cardGb, MfgUnlocker.On(store));
             if (fixes.Length > 0) { store.Save(); status.Text = fixes; Fill(); }
             string larp = Settings.LarpExe();
             if (larp != null) Settings.Push(store, opts, Settings.IniFile(store, larp));
@@ -2068,6 +2239,31 @@ namespace Larp
                 return;
             }
             status.Text = Tiers.Apply(store, picked, cardName);
+            store.Save();
+            Push();
+            Fill();
+        }
+
+        // The small-card question (SmallCard; off unless LARP_SMALL_CARD_PROMPT=1): once, on a card of 8 GB or less
+        // whose texture detail or frame generation is above the suggestion. Only Apply changes the two rows (written to
+        // settings.ini as a pick is); Keep my settings or the window closed changes nothing. Either is remembered.
+        void AskSmallCard()
+        {
+            string textures = Settings.Value(store, opts, "textures"), framegen = Settings.Value(store, opts, "framegen");
+            if (!SmallCard.Ask(cardName, cardGb, textures, framegen, store.Get(SmallCard.Key, "").Length > 0, SmallCard.On(store))) return;
+            bool apply;
+            using (SmallCardForm f = new SmallCardForm(SmallCard.Text(cardGb, textures, framegen)))
+            {
+                f.ShowDialog(this);
+                apply = f.Apply;
+            }
+            if (!apply)
+            {
+                SmallCard.Keep(store);
+                store.Save();
+                return;
+            }
+            status.Text = SmallCard.Apply(store);
             store.Save();
             Push();
             Fill();

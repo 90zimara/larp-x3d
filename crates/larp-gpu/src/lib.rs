@@ -62,6 +62,8 @@ mod periodic_reset;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+/// Kept mip textures asked for again soon after their drop keep their place (`LARP_KEPT_AGAIN`, 1.4).
+mod keptagain;
 /// The Atlas mid-layer: `LARP_TEX_LINKS=1` (streamed textures handed out),
 /// `LARP_MIDLAYER_BUDGET=1` (kept textures leave by place), and the shared
 /// place service they read the player's position from.
