@@ -2050,6 +2050,103 @@ dpad_right = Right
         assert_eq!(at(&binds(""), &mut State::new(), Ctx::Foot, &["Mouse4", "Mouse5"], t).drag, [false, false]);
     }
 
+    /// larpcity's Classic PC keys, translated (`binds/larpcity_classic.txt`).
+    const LARPCITY: &str = include_str!("binds/larpcity_classic.txt");
+
+    /// The first key of each pad control that a key cap can name (as `larp_game::prompts` picks it: the
+    /// keypad, the punctuation and the wheel have no cap), in situation `ctx`.
+    fn caps(b: &Binds, ctx: Ctx) -> Vec<(Out, Option<u8>)> {
+        let named = |vk: &u8| !matches!(*vk, WHEEL_UP | WHEEL_DOWN | 0x60..=0x6F | 0xBA..=0xDF);
+        let buttons = [MENU, VIEW, A, B, X, Y, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK];
+        let mut outs: Vec<Out> = buttons.iter().map(|&bit| Out::Buttons(bit)).collect();
+        outs.extend([LT, RT, ls(Up), ls(Dn), ls(Lf), ls(Rt)]);
+        outs.into_iter().map(|out| (out, b.keys_in(ctx, out).iter().copied().find(named))).collect()
+    }
+
+    /// larpcity's Classic PC layout reads whole, and its keys press what they pressed there.
+    #[test]
+    fn larpcitys_classic_keys_read_whole_and_press_its_pad() {
+        let (b, problems) = Binds::parse(LARPCITY);
+        assert!(problems.is_empty(), "{problems:#?}");
+        let t = Instant::now();
+        let press = |ctx: Ctx, key: &str| at(&b, &mut State::new(), ctx, &[key], t);
+        for (key, out) in [
+            ("Space", A),
+            ("Shift", LEFT_STICK),
+            ("Ctrl", B),
+            ("B", X),
+            ("F", Y),
+            ("E", Y),
+            ("Tab", LEFT_SHOULDER),
+            ("Q", RIGHT_SHOULDER),
+            ("Mouse3", RIGHT_SHOULDER),
+            ("C", RIGHT_STICK),
+            ("CapsLock", LEFT_STICK | RIGHT_STICK),
+            ("V", VIEW),
+            ("M", VIEW),
+            ("Esc", MENU),
+            ("P", MENU),
+            ("T", UP),
+            ("Enter", A),
+            ("Backspace", B),
+        ] {
+            assert_eq!(press(Ctx::Foot, key).buttons, out, "on foot: {key}");
+        }
+        assert_eq!((press(Ctx::Foot, "Mouse2").left_trigger, press(Ctx::Foot, "Z").left_trigger), (1.0, 1.0));
+        assert_eq!((press(Ctx::Foot, "Mouse1").right_trigger, press(Ctx::Foot, "X").right_trigger), (1.0, 1.0));
+        assert_eq!((press(Ctx::Foot, "I").right, press(Ctx::Foot, "J").right), ([0.0, 1.0], [-1.0, 0.0]));
+        // The wheel: the D-pad left (up) and right (down), a notch at a time.
+        let notch = |ctx: Ctx, vk: u8| State::new().step(&b, ctx, |_| false, |n| n == vk, t).buttons;
+        assert_eq!((notch(Ctx::Foot, WHEEL_UP), notch(Ctx::Foot, WHEEL_DOWN), notch(Ctx::Menu, WHEEL_UP)), (LEFT, RIGHT, LEFT));
+        // At the wheel: W / X gas, S / Z / the right button the brake (LT), Space the handbrake, G the horn, Q the radio
+        // (D-pad left), the left and middle buttons fire (RB), Shift / Ctrl lean (no L3, no B).
+        let v = |key: &str| press(Ctx::Vehicle, key);
+        assert_eq!((v("W").right_trigger, v("X").right_trigger), (1.0, 1.0));
+        assert_eq!((v("S").left_trigger, v("Z").left_trigger, v("Mouse2").left_trigger), (1.0, 1.0, 1.0));
+        assert_eq!((v("Space").buttons, v("G").buttons, v("Q").buttons, v("B").buttons), (A, LEFT_STICK, LEFT, X));
+        assert_eq!((v("Mouse1").buttons, v("Mouse1").right_trigger, v("Mouse3").buttons), (RIGHT_SHOULDER, 0.0, RIGHT_SHOULDER));
+        assert_eq!((v("Shift").left, v("Shift").buttons, v("Ctrl").left, v("Ctrl").buttons), ([0.0, 1.0], 0, [0.0, -1.0], 0));
+        // Walking (G on foot) and the puzzle drag.
+        assert!(press(Ctx::Foot, "G").walk && !press(Ctx::Vehicle, "G").walk);
+        assert_eq!((press(Ctx::Foot, "Mouse4").drag, press(Ctx::Foot, "R").drag, press(Ctx::Menu, "Mouse5").drag), ([true, false], [false, true], [false, true]));
+        assert_eq!(press(Ctx::Foot, "R").buttons, 0, "R is the drag's alone");
+        // The pilot's seat: the numpad and W / S, the buttons the throttle, Space and Q fire, A / D the rudder (X / B).
+        let f = |key: &str| press(Ctx::Aircraft, key);
+        assert_eq!((f("Mouse1").right_trigger, f("NumAdd").right_trigger, f("Mouse2").left_trigger, f("NumSubtract").left_trigger), (1.0, 1.0, 1.0, 1.0));
+        assert_eq!((f("Space").buttons, f("Q").buttons, f("A").buttons, f("Num9").buttons, f("G").buttons), (RIGHT_SHOULDER, RIGHT_SHOULDER, X, B, LEFT_STICK));
+        assert_eq!((f("Num8").left, f("K").left, f("Num4").left), ([0.0, 1.0], [0.0, -1.0], [-1.0, 0.0]));
+        // In menus the buttons are the triggers too (larpcity's), Ctrl goes back.
+        assert_eq!((press(Ctx::Menu, "Mouse2").left_trigger, press(Ctx::Menu, "Mouse1").right_trigger, press(Ctx::Menu, "Ctrl").buttons), (1.0, 1.0, B));
+    }
+
+    /// The key caps: the icon movie is drawn as the situation is when the title loads it (the start's menus, a
+    /// loading screen) and stays so, in the world too. With larpcity's keys the caps are larpcity's own list
+    /// in the menus, on foot and with the situation unread alike, and the left trigger is the right button in a
+    /// vehicle too (the taxi's "talk to the driver": a cap of Z, [menu]'s key in the keymap, before).
+    #[test]
+    fn larpcitys_key_caps_are_the_same_in_menus_and_on_foot() {
+        let b = binds(LARPCITY);
+        let k = |name: &str| Some(parse_vk(name).unwrap());
+        let want: Vec<Option<u8>> = [
+            "Esc", "V", "Space", "Ctrl", "B", "F", "Up", "Down", "Left", "Right", "Tab", "Q", "Shift", "C", "Mouse2", "Mouse1", "W", "S", "A",
+            "D",
+        ]
+        .iter()
+        .map(|n| k(n))
+        .collect();
+        for ctx in [Ctx::Menu, Ctx::Foot, Ctx::Unknown, Ctx::Aim] {
+            let got: Vec<Option<u8>> = caps(&b, ctx).into_iter().map(|(_, vk)| vk).collect();
+            assert_eq!(got, want, "{ctx:?}");
+        }
+        for ctx in [Ctx::Vehicle, Ctx::Bicycle, Ctx::TabMenu, Ctx::Swim, Ctx::Parachute, Ctx::Minigame] {
+            assert_eq!(caps(&b, ctx).into_iter().find(|(o, _)| *o == LT).unwrap().1, k("Mouse2"), "{ctx:?}");
+        }
+        // The keymap's caps differ: LT is Z in [menu], the right button on foot.
+        let keymap = binds("");
+        let lt = |ctx| caps(&keymap, ctx).into_iter().find(|(o, _)| *o == LT).unwrap().1;
+        assert_eq!((lt(Ctx::Menu), lt(Ctx::Foot), lt(Ctx::Vehicle)), (k("Z"), k("Mouse2"), k("S")));
+    }
+
     /// A player's controls.ini on disk (`LARP_CHECK_CONTROLS_INI`, its path) reads whole: none of its
     /// lines would be said in the log as `controls.ini: ...` (an action unknown to its section, a key
     /// or a how this reader does not know, a [mouse] mode). Without the variable there is nothing to check.
