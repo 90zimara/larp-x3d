@@ -937,4 +937,5 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
   at the menu (`LARP_DRIVER_CACHE_OPEN`; `pipeline/blobs.rs` `open_driver_cache`, ours only before the world is in);
   the lists' indirect budget placed in a standing heap (`LARP_SMALL_BUFFERS_PLACED`; `host.rs` `make_card_budget`,
   GIMZZY's `Host::uav_piece` after Nerr 5.2 / koolaid); DLSS-G's out-of-memory warning taken as done
-  (`LARP_DLSSG_VRAM_WARN_TAKEN`; `streamline.rs` `options_taken`, GIMZZY's `done`).
+  (`LARP_DLSSG_VRAM_WARN_TAKEN`; `streamline.rs` `options_taken`, GIMZZY's `done`); the geometry pool's chunk size
+  (`LARP_GEOMETRY_CHUNK_MB`, off here; `pieces.rs` `chunk`, GIMZZY's after Nerr's measure).
