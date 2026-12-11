@@ -113,6 +113,8 @@ pub mod host;
 mod f16native;
 pub use f16native::{f16_form_name, f16_host_form, set_host_driver};
 mod interphigh;
+#[cfg(test)]
+mod lds_survey;
 mod lower;
 mod made;
 mod own_bits;
@@ -120,6 +122,9 @@ mod postfx;
 mod rect;
 mod sampler;
 mod shader;
+/// Console wave64 programs with LDS in two host waves of 32, checked and run on the card.
+#[cfg(all(test, windows))]
+mod split_lds_tests;
 mod threading;
 pub mod validator;
 mod wave;

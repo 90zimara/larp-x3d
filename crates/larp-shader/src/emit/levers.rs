@@ -16,6 +16,14 @@
 //! - `LARP_BARRIER_UAV`: a group barrier fences UAVs only where a device memory access (a
 //!   write, or a read another thread may overwrite after the barrier) reaches it.
 //!
+//! This fork's own, on by default (`=0` turns it off):
+//!
+//! - `LARP_SPLIT_LDS_FAST`: a console wave64 compute program run as two host waves of 32
+//!   (NVIDIA) gets a group barrier before an LDS access only where an access since the two
+//!   last met can conflict with it (`lanes::lds_left_fast`): not before a write nothing came
+//!   before, nor between accesses whose threads keep to bytes of their own or atomics that
+//!   commute. Exact.
+//!
 //! From Darner (cafe's commits; GPL-3.0; CREDITS.md):
 //!
 //! - `LARP_LEGACY_NEUTRAL`: a legacy multiply (`v_mul_legacy_f32` and kin) by a finite
@@ -121,10 +129,11 @@ fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
 pub(crate) fn fork_line() -> String {
     let say = |on: bool| if on { "on" } else { "off (=0)" };
     format!(
-        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}",
+        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}",
         say(minmax_nonzero_on()),
         say(bfe_native_on()),
-        say(legacy_neutral_on())
+        say(legacy_neutral_on()),
+        say(split_lds_fast_on())
     )
 }
 
@@ -146,6 +155,18 @@ pub(super) fn bfe_native_on() -> bool {
 /// `LARP_LEGACY_NEUTRAL`: on by default in this fork (`=0` turns it off).
 pub(super) fn legacy_neutral_on() -> bool {
     once_on!("LARP_LEGACY_NEUTRAL")
+}
+
+/// `LARP_SPLIT_LDS_FAST`: on by default in this fork (`=0` turns it off). A console wave64
+/// program run as two host waves of 32 gets a group barrier before an LDS access only where
+/// an access since the two last met can conflict with it (`lanes::lds_left_fast`) instead of
+/// before every write and every read behind a write (`lanes::lds_left_out`). Exact.
+pub(super) fn split_lds_fast_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = super::TEST_SPLIT_LDS_FAST.get() {
+        return on;
+    }
+    once_on!("LARP_SPLIT_LDS_FAST")
 }
 
 fn colour_guard_on() -> bool {

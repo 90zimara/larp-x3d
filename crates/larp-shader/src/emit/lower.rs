@@ -103,6 +103,10 @@ pub(crate) struct Lowered {
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
+    /// For tests: where the LDS meetings of a split program were made, as (IR block,
+    /// instruction) for an access's, `START` and `EXIT` for those of `lds_meetings`.
+    #[cfg(test)]
+    pub(super) lds_made: Vec<(usize, usize)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -444,6 +448,9 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// For tests: [`Lowered::lds_made`].
+    #[cfg(test)]
+    lds_made: Vec<(usize, usize)>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -1180,6 +1187,21 @@ fn lane_uniform_with(p: &Program, st: &Structured, all: &[bool], exact: bool) ->
     same
 }
 
+/// [`Lowered::lds_made`]: a meeting at the start of a block, and one before its exit.
+#[cfg(test)]
+pub(super) const LDS_START: usize = usize::MAX;
+#[cfg(test)]
+pub(super) const LDS_EXIT: usize = usize::MAX - 1;
+
+/// Whether every LDS meeting of a split program is left out (`TEST_LDS_DROP`, tests only).
+fn lds_drop() -> bool {
+    #[cfg(test)]
+    if TEST_LDS_DROP.get() {
+        return true;
+    }
+    false
+}
+
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1189,6 +1211,12 @@ thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: `LARP_SPLIT_LDS_FAST` on (`Some(true)`) or off, whatever the
+    /// environment says ([`levers::split_lds_fast_on`]).
+    pub(super) static TEST_SPLIT_LDS_FAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: every LDS meeting of a split program left out, to show that a
+    /// test sees the ones that are needed.
+    pub(super) static TEST_LDS_DROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
@@ -1929,7 +1957,19 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet);
+                                lds_left = if levers::split_lds_fast_on() {
+                                    // the thread ids (`v0`..`v2`)
+                                    let id = |c: u8| p.inputs.iter().find(|i| i.0 == Reg::V(c)).map(|i| i.1);
+                                    let threads = ThreadIds {
+                                        ids: [0, 1, 2].map(|c| {
+                                            id(c).filter(|_| c < cs.thread_id_vgprs() && cs.threads[usize::from(c)] > 1)
+                                        }),
+                                        size: cs.threads,
+                                    };
+                                    lds_left_fast(p, x.st, blocks, meet, threads)
+                                } else {
+                                    lds_left_out(p, x.st, blocks, meet)
+                                };
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -2111,6 +2151,8 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            #[cfg(test)]
+            lds_made: Vec::new(),
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -2919,9 +2961,11 @@ impl<'a> Lower<'a> {
                 }
             }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].start) {
-                let left = self.lds_left.start.get(b).copied().unwrap_or(false);
+                let left = self.lds_left.start.get(b).copied().unwrap_or(false) || lds_drop();
                 self.lds_counts[usize::from(left)] += 1;
                 if !left {
+                    #[cfg(test)]
+                    self.lds_made.push((b, LDS_START));
                     self.lds_meeting();
                 }
             }
@@ -2944,9 +2988,11 @@ impl<'a> Lower<'a> {
             self.close_span();
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
-                let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
+                let left = self.lds_left.exit.get(b).copied().unwrap_or(false) || lds_drop();
                 self.lds_counts[usize::from(left)] += 1;
                 if !left {
+                    #[cfg(test)]
+                    self.lds_made.push((b, LDS_EXIT));
                     self.lds_meeting();
                 }
             }
@@ -2997,6 +3043,8 @@ impl<'a> Lower<'a> {
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
+            #[cfg(test)]
+            lds_made: std::mem::take(&mut self.lds_made),
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
@@ -6557,10 +6605,15 @@ impl<'a> Lower<'a> {
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
-            // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            // (not where no access since they met can conflict with this one: `lds_left_out`,
+            // `lds_left_fast`)
+            let left = self.lds_left.accesses.contains(&(b, i)) || lds_drop();
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
+            #[cfg(test)]
+            if lds_barrier {
+                self.lds_made.push((b, i));
+            }
         }
         if live.is_none() || lds_barrier {
             self.close_span();

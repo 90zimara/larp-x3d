@@ -722,8 +722,9 @@ pub(super) struct Meetings {
 /// ([`lds_left_out`]).
 #[derive(Default)]
 pub(super) struct LdsLeft {
-    /// LDS reads in blocks every lane runs, by (IR block, instruction).
-    pub(super) reads: HashSet<(usize, usize)>,
+    /// LDS accesses in blocks every lane runs, by (IR block, instruction): reads, and with
+    /// `LARP_SPLIT_LDS_FAST` ([`lds_left_fast`]) writes too.
+    pub(super) accesses: HashSet<(usize, usize)>,
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
     pub(super) start: Vec<bool>,
     pub(super) exit: Vec<bool>,
@@ -800,7 +801,7 @@ pub(super) fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Opt
                 LdsUse::Write => dirty = true,
                 LdsUse::Read if lowered && own(b) => {
                     if !dirty && let Some(l) = left.as_deref_mut() {
-                        l.reads.insert((b, i));
+                        l.accesses.insert((b, i));
                     }
                     dirty = false;
                 }
@@ -835,11 +836,684 @@ pub(super) fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Opt
             break;
         }
     }
-    let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
+    let mut left = LdsLeft { accesses: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
     for b in 0..n {
         walk(b, dirty_in[b], Some(&mut left));
     }
     left
+}
+
+/// What an LDS access of a split program is to the others ([`lds_left_fast`]).
+#[derive(Clone, Copy)]
+struct LdsAccess {
+    /// It writes (a store or an atomic).
+    writes: bool,
+    /// An atomic without a returned value whose operation commutes with the others of its
+    /// family (integer add and subtract; and; or; xor; each min and max): two of one family
+    /// leave the same dword in either order, and neither gives anything back.
+    commutes: Option<u8>,
+    /// The bytes each thread touches, where they are known ([`lds_footprint`]).
+    bytes: Option<Footprint>,
+    /// The one thread that makes it, where EXEC there holds only the lane whose thread ids
+    /// are these ([`one_thread`]).
+    one: Option<[u32; 3]>,
+}
+
+/// The compares of a thread id (`ids`) with a constant that hold in one thread's lane only,
+/// per id: their atoms and the id they hold for (`v_cmp_eq` of the id and the constant, or
+/// `id < 1`).
+fn pinning_atoms(p: &Program, ids: [Option<Value>; 3]) -> [Vec<(Atom, u32)>; 3] {
+    let mut out: [Vec<(Atom, u32)>; 3] = Default::default();
+    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+        let Fields::Valu(v) = &inst.fields else { continue };
+        let name = inst.name();
+        let Some(rest) = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_")) else { continue };
+        let Some(test) = rest.strip_suffix("_u32").or_else(|| rest.strip_suffix("_i32")) else { continue };
+        if v.dpp.is_some() || v.sdwa.is_some() || v.neg != 0 || v.abs != 0 || v.opsel != 0 {
+            continue;
+        }
+        let k = |o: &Operand| match *o {
+            Operand::Const(c) => crate::resource::inline(c).filter(|&k| k <= 64),
+            Operand::Literal(x) if x < 1 << 16 => Some(x),
+            _ => None,
+        };
+        let id = |o: &Operand| match *o {
+            Operand::Vector { reg, dwords: 1 } => ids.iter().position(|&i| i.is_some() && inst.read(Reg::V(reg)) == i),
+            _ => None,
+        };
+        // `id test k`, the id on the left (`k > id` is `id < k`)
+        let (c, test, k) = match &v.src[..] {
+            [a, b] => match (id(a), k(a), id(b), k(b)) {
+                (Some(c), _, _, Some(k)) => (c, test, k),
+                (_, Some(k), Some(c), _) => (c, if test == "gt" { "lt" } else if test == "lt" { "gt" } else { test }, k),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let pinned = match (test, k) {
+            ("eq", k) => k,
+            ("lt", 1) => 0,
+            _ => continue,
+        };
+        for w in inst.writes.iter().filter(|w| matches!(w.0, Reg::S(_))) {
+            out[c].push((Atom::Lane(w.1), pinned));
+        }
+    }
+    out
+}
+
+/// The thread ids of the one lane EXEC holds at instruction `i` of block `b`, where its guard
+/// (or what holds in every lane entering the block) holds only where a compare of
+/// [`pinning_atoms`] does, for every id of the group that is not always 0.
+fn one_thread(
+    st: &Structured,
+    b: usize,
+    i: usize,
+    threads: ThreadIds,
+    pins: &[Vec<(Atom, u32)>; 3],
+    memo: &mut HashMap<(Bool, Atom), bool>,
+) -> Option<[u32; 3]> {
+    let guard = st.guards.get(b)?.get(i).copied().flatten();
+    let reach = *st.reach.get(b)?;
+    let mut out = [0u32; 3];
+    for c in 0..3 {
+        if threads.size[c] <= 1 {
+            continue;
+        }
+        threads.ids[c]?;
+        out[c] = pins[c].iter().find_map(|&(a, k)| {
+            let holds = guard.is_some_and(|g| holds_only_with(st, g, a, memo)) || holds_only_with(st, reach, a, memo);
+            holds.then_some(k)
+        })?;
+    }
+    Some(out)
+}
+
+/// The bytes an LDS access touches in the thread `t` = (x, y, z) of the group (the thread
+/// ids `v0`..`v2`): `[scale . t + base + lo, scale . t + base + hi)`, `base` a value every
+/// thread of the group holds alike at every point of the program (a scalar input, or what
+/// scalar operations make of inputs and constants) or nothing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Footprint {
+    scale: [i64; 3],
+    base: Option<Value>,
+    lo: i64,
+    hi: i64,
+}
+
+/// The thread ids of a compute program (`v0`..`v2` on entry, where the group has more than
+/// one thread that way) and the group's size.
+#[derive(Clone, Copy)]
+pub(super) struct ThreadIds {
+    pub(super) ids: [Option<Value>; 3],
+    pub(super) size: [u32; 3],
+}
+
+/// Whether no two different threads of a group of `size` touch a byte in common, one by `f`,
+/// the other by `g`: both step by the same `scale` per thread id from the same base, and two
+/// different threads' starts lie at least as far apart as what one thread touches by either
+/// spans. (The addresses are taken in bounds, as the lowering takes them, and `lds_footprint`
+/// keeps the terms small: the console's 32-bit sums are then these integers' own.)
+fn threads_apart(f: Footprint, g: Footprint, size: [u32; 3]) -> bool {
+    if f.scale != g.scale || f.base != g.base || f.scale == [0; 3] {
+        return false;
+    }
+    let span = f.hi.max(g.hi) - f.lo.min(g.lo);
+    let range = |c: usize| -(i64::from(size[c]) - 1)..=i64::from(size[c]) - 1;
+    range(0).all(|dx| {
+        range(1).all(|dy| {
+            range(2).all(|dz| {
+                (dx, dy, dz) == (0, 0, 0) || (f.scale[0] * dx + f.scale[1] * dy + f.scale[2] * dz).abs() >= span
+            })
+        })
+    })
+}
+
+/// The family of an LDS atomic without a return whose operation commutes ([`LdsAccess`]).
+fn commuting_family(name: &str) -> Option<u8> {
+    Some(match name {
+        "ds_add_u32" | "ds_sub_u32" => 1,
+        "ds_and_b32" => 2,
+        "ds_or_b32" => 3,
+        "ds_xor_b32" => 4,
+        "ds_min_i32" => 5,
+        "ds_max_i32" => 6,
+        "ds_min_u32" => 7,
+        "ds_max_u32" => 8,
+        _ => return None,
+    })
+}
+
+/// [`Footprint`] of the LDS access `inst`, where its address is the thread ids times
+/// constants plus a base ([`affine`]); its bytes as `Lower::ds` lowers them (a byte or a half
+/// by its whole dword).
+fn lds_footprint(p: &Program, def: &HashMap<Value, (usize, usize)>, t: ThreadIds, inst: &Inst) -> Option<Footprint> {
+    let Fields::Ds { addr: Some(Operand::Vector { reg, .. }), offset0, offset1, gds: false, .. } = &inst.fields else {
+        return None;
+    };
+    let name = inst.name();
+    let (offset0, offset1) = (i64::from(*offset0), i64::from(*offset1));
+    let suffix = name.rsplit('_').next().unwrap_or("");
+    let bytes = match suffix {
+        "b32" | "u32" | "i32" | "f32" => 4,
+        "b64" | "u64" | "i64" | "f64" => 8,
+        "b96" => 12,
+        "b128" => 16,
+        _ => 0,
+    };
+    let small = ["_u8", "_i8", "_u16", "_i16", "_b8", "_b16", "_d16"].iter().any(|t| name.contains(t));
+    let (lo, hi) = if small {
+        // the dword holding the byte or half
+        let at = offset0 | offset1 << 8;
+        (at - 3, at + 4)
+    } else if name.contains("read2") || name.contains("write2") || name.contains("wrxchg2") {
+        if bytes == 0 {
+            return None;
+        }
+        let step = bytes * if name.contains("st64") { 64 } else { 1 };
+        let (a, b) = (offset0 * step, offset1 * step);
+        (a.min(b), a.max(b) + bytes)
+    } else if bytes > 0
+        && (name.starts_with("ds_read_")
+            || name.starts_with("ds_write_")
+            || name.starts_with("ds_wrxchg_")
+            || commuting_family(&name.replace("_rtn", "")).is_some()
+            || name.starts_with("ds_cmpst_")
+            || name.starts_with("ds_min_")
+            || name.starts_with("ds_max_"))
+    {
+        let at = offset0 | offset1 << 8;
+        (at, at + bytes)
+    } else {
+        return None;
+    };
+    let a = inst.read(Reg::V(*reg))?;
+    let x = affine(p, def, t, a, 0)?;
+    Some(Footprint { scale: x.s, base: x.base, lo: lo + x.k, hi: hi + x.k })
+}
+
+/// A value as `s . t + base + k` over the thread ids `t` ([`Footprint`]).
+#[derive(Clone, Copy)]
+struct Aff {
+    s: [i64; 3],
+    base: Option<Value>,
+    k: i64,
+}
+
+/// The value `v` as an [`Aff`], by the instructions that make it (shifts, products and sums by
+/// constants, `or` of bits the rest leaves clear), within small bounds; `None` past them or
+/// for anything else.
+fn affine(p: &Program, def: &HashMap<Value, (usize, usize)>, t: ThreadIds, v: Value, depth: u32) -> Option<Aff> {
+    const LIMIT: i64 = 1 << 20;
+    if depth > 16 {
+        return None;
+    }
+    if let Some(c) = t.ids.iter().position(|&id| id == Some(v)) {
+        let mut s = [0; 3];
+        s[c] = 1;
+        return Some(Aff { s, base: None, k: 0 });
+    }
+    let konst = |k: i64| Aff { s: [0; 3], base: None, k };
+    let fits = |x: Aff| (x.s.iter().all(|s| s.abs() <= LIMIT / 16) && x.k.abs() <= LIMIT).then_some(x);
+    let (b, i) = *def.get(&v)?;
+    let inst = &p.blocks[b].insts[i];
+    let Fields::Valu(valu) = &inst.fields else { return None };
+    if valu.neg != 0
+        || valu.abs != 0
+        || valu.clamp
+        || valu.omod != 0
+        || valu.opsel != 0
+        || valu.sdwa.is_some()
+        || valu.dpp.is_some()
+        || inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).count() != 1
+    {
+        return None;
+    }
+    let src = |n: usize| -> Option<Aff> {
+        match *valu.src.get(n)? {
+            Operand::Const(c) => {
+                Some(konst(i64::from(crate::resource::inline(c).filter(|&k| k <= 64 || k >= 0xFFFF_FFF0)? as i32)))
+            }
+            Operand::Literal(x) => Some(konst(i64::from(x as i32))),
+            Operand::Vector { reg, dwords: 1 } => affine(p, def, t, inst.read(Reg::V(reg))?, depth + 1),
+            Operand::Scalar { code, dwords: 1 } => {
+                let s = inst.read(Reg::S(code))?;
+                match constant_of(p, def, s, 0) {
+                    Some(k) => Some(konst(i64::from(k as i32))),
+                    None => fixed(p, def, s, 0).then_some(Aff { s: [0; 3], base: Some(s), k: 0 }),
+                }
+            }
+            _ => None,
+        }
+    };
+    let constant = |x: Aff| (x.s == [0; 3] && x.base.is_none()).then_some(x.k);
+    let add = |x: Aff, y: Aff| -> Option<Aff> {
+        let base = match (x.base, y.base) {
+            (Some(_), Some(_)) => return None,
+            (a, b) => a.or(b),
+        };
+        fits(Aff { s: std::array::from_fn(|c| x.s[c] + y.s[c]), base, k: x.k + y.k })
+    };
+    let mul = |x: Aff, k: i64| -> Option<Aff> {
+        if x.base.is_some() || !(0..=LIMIT).contains(&k) {
+            return None;
+        }
+        fits(Aff { s: x.s.map(|s| s * k), base: None, k: x.k * k })
+    };
+    // the least and the most `x` is over the group's threads
+    let bounds = |x: Aff| -> (i64, i64) {
+        (0..3).fold((x.k, x.k), |(lo, hi), c| {
+            let end = x.s[c] * (i64::from(t.size[c]) - 1);
+            (lo + end.min(0), hi + end.max(0))
+        })
+    };
+    // `x | k` as a sum: the bits of `k` are below every bit `x` can have set
+    let or = |x: Aff, k: i64| -> Option<Aff> {
+        if x.base.is_some() || k < 0 || bounds(x).0 < 0 {
+            return None;
+        }
+        let low = x.s.iter().fold(x.k, |a, &s| a | s).trailing_zeros().min(31);
+        (k < 1 << low).then_some(Aff { k: x.k + k, ..x })
+    };
+    let shift = |k: i64| (0..=20).contains(&k).then(|| 1i64 << k);
+    // a 24-bit operand: the low 24 bits of the value (unsigned, or signed for `_i24`) are
+    // the value itself for every thread of the group
+    let signed = inst.name().contains("i24");
+    let narrow = |x: Aff| -> Option<Aff> {
+        let (lo, hi) = bounds(x);
+        let ok = x.base.is_none() && if signed { lo >= -(1 << 23) && hi < 1 << 23 } else { lo >= 0 && hi < 1 << 24 };
+        ok.then_some(x)
+    };
+    let product = |x: Aff, y: Aff| -> Option<Aff> {
+        match (constant(x), constant(y)) {
+            (Some(k), _) => mul(y, k),
+            (_, Some(k)) => mul(x, k),
+            _ => None,
+        }
+    };
+    match inst.name() {
+        "v_mov_b32" => src(0),
+        "v_add_nc_u32" | "v_add_co_u32" | "v_add_u32" => add(src(0)?, src(1)?),
+        "v_add3_u32" => add(add(src(0)?, src(1)?)?, src(2)?),
+        "v_sub_nc_u32" | "v_sub_co_u32" | "v_subrev_nc_u32" | "v_subrev_co_u32" => {
+            let (x, y) = if inst.name().contains("subrev") { (src(1)?, src(0)?) } else { (src(0)?, src(1)?) };
+            if y.base.is_some() {
+                return None;
+            }
+            add(x, Aff { s: y.s.map(|s| -s), base: None, k: -y.k })
+        }
+        "v_lshlrev_b32" => mul(src(1)?, shift(constant(src(0)?)?)?),
+        "v_mul_lo_u32" => product(src(0)?, src(1)?),
+        "v_mul_u32_u24" | "v_mul_i32_i24" => product(narrow(src(0)?)?, narrow(src(1)?)?),
+        "v_lshl_add_u32" => add(mul(src(0)?, shift(constant(src(1)?)?)?)?, src(2)?),
+        "v_add_lshl_u32" => mul(add(src(0)?, src(1)?)?, shift(constant(src(2)?)?)?),
+        "v_mad_u32_u24" | "v_mad_i32_i24" => add(product(narrow(src(0)?)?, narrow(src(1)?)?)?, src(2)?),
+        "v_or_b32" => {
+            let (x, y) = (src(0)?, src(1)?);
+            match (constant(x), constant(y)) {
+                (Some(k), _) => or(y, k),
+                (_, Some(k)) => or(x, k),
+                _ => None,
+            }
+        }
+        "v_lshl_or_b32" => or(mul(src(0)?, shift(constant(src(1)?)?)?)?, constant(src(2)?)?),
+        _ => None,
+    }
+}
+
+/// The constant a scalar value is (`s_mov_b32` / `s_movk_i32` of one), if it is.
+fn constant_of(p: &Program, def: &HashMap<Value, (usize, usize)>, v: Value, depth: u32) -> Option<u32> {
+    if depth > 8 {
+        return None;
+    }
+    let &(b, i) = def.get(&v)?;
+    let inst = &p.blocks[b].insts[i];
+    let Fields::Sop { src, imm, .. } = &inst.fields else { return None };
+    match (inst.name(), &src[..]) {
+        ("s_mov_b32", [Operand::Const(c)]) => crate::resource::inline(*c).filter(|&k| k <= 64 || k >= 0xFFFF_FFF0),
+        ("s_mov_b32", [Operand::Literal(x)]) => Some(*x),
+        ("s_mov_b32", [Operand::Scalar { code, dwords: 1 }]) => constant_of(p, def, inst.read(Reg::S(*code))?, depth + 1),
+        ("s_movk_i32", _) => imm.map(|k| k as i16 as i32 as u32),
+        _ => None,
+    }
+}
+
+/// Whether `v` is a scalar every thread of the group holds alike wherever it is read: a scalar
+/// input of the program (user data, the group's id), or what scalar operations that read no
+/// memory, EXEC, VCC nor SCC make of such values and constants. A join of values is not.
+fn fixed(p: &Program, def: &HashMap<Value, (usize, usize)>, v: Value, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if p.inputs.iter().any(|&(r, x)| x == v && matches!(r, Reg::S(c) if c < 106)) {
+        return true;
+    }
+    let Some(&(b, i)) = def.get(&v) else { return false };
+    let inst = &p.blocks[b].insts[i];
+    if !matches!(inst.fields, Fields::Sop { .. }) {
+        return false;
+    }
+    let name = inst.name();
+    let plain = [
+        "s_mov_b32", "s_movk_i32", "s_add_u32", "s_add_i32", "s_sub_u32", "s_sub_i32", "s_lshl_b32", "s_lshr_b32",
+        "s_mul_i32", "s_and_b32", "s_or_b32", "s_xor_b32", "s_lshl1_add_u32", "s_lshl2_add_u32", "s_lshl3_add_u32",
+        "s_lshl4_add_u32", "s_bfe_u32", "s_min_u32", "s_max_u32", "s_mul_hi_u32",
+    ];
+    plain.contains(&name)
+        && inst.reads.iter().all(|&(r, x)| matches!(r, Reg::S(c) if c < 106) && fixed(p, def, x, depth + 1))
+}
+
+/// The LDS meetings of a split program left out with `LARP_SPLIT_LDS_FAST` (on by default),
+/// by what each access can conflict with, where [`lds_left_out`] keeps every write's meeting
+/// and every read's behind a write.
+///
+/// The two host waves of a console wave keep the console's order of its LDS accesses if, for
+/// any two accesses of which one writes, a meeting lies between them or the two cannot touch a
+/// dword in common from the two halves in an order that matters (not so: two reads;
+/// two atomics of a commuting family without a return; two that only one thread makes, the same
+/// ([`one_thread`]); or each thread touching bytes no other thread touches with the other, by
+/// addresses that step with the thread ids, [`threads_apart`]). Each point of
+/// the program gets the set of accesses that may have run since the halves last met (over
+/// every way that reaches it, to the fixpoint). A meeting is left out where none of them
+/// conflicts with what follows it: before an access, with it; before a region (blocks not every
+/// lane runs, [`lds_meetings`]), with each access in it; behind a region, where none of them
+/// writes. The access, or the region's accesses, then join the set; a meeting made, or the
+/// program's `s_barrier` in a block every lane runs, empties it. Leaving out only meetings
+/// nothing conflicts with keeps the order.
+///
+/// With every pair of accesses but two reads taken to conflict, a meeting this keeps is one
+/// [`lds_left_out`] keeps too (by induction: a write in the set means a write since the
+/// meeting that rule last made). Past that a meeting left out can bring one later that the old
+/// rule did not make (a write not ordered then meets a read further on, maybe in a loop): the
+/// meetings of each rule are weighed by the loops around them ([`loop_weights`]) and the old
+/// rule's are taken where they weigh less.
+///
+/// `all` and `meet` as for [`lds_left_out`]; `threads`: the thread ids, whose multiples tell
+/// the threads' bytes apart.
+pub(super) fn lds_left_fast(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    meet: Option<&[Meetings]>,
+    threads: ThreadIds,
+) -> LdsLeft {
+    let n = p.blocks.len().min(st.exits.len()).min(all.len());
+    let none = Meetings::default();
+    let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
+    let own = |b: usize| meet.is_none() || all[b];
+    let inside: Vec<HashSet<usize>> = (0..n)
+        .map(|b| {
+            crate::emit::wave::sections(p, b).iter().flat_map(|(&start, sec)| start + 1..sec.end).collect()
+        })
+        .collect();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            def.extend(inst.writes.iter().map(|w| (w.1, (b, i))));
+        }
+    }
+    // the accesses, numbered
+    let pins = pinning_atoms(p, threads.ids);
+    let mut memo = HashMap::new();
+    let mut id: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut acc: Vec<LdsAccess> = Vec::new();
+    for b in 0..n {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let writes = match lds_use(inst) {
+                LdsUse::Read => false,
+                LdsUse::Write => true,
+                _ => continue,
+            };
+            id.insert((b, i), acc.len());
+            acc.push(LdsAccess {
+                writes,
+                commutes: commuting_family(inst.name()),
+                bytes: lds_footprint(p, &def, threads, inst),
+                one: one_thread(st, b, i, threads, &pins, &mut memo),
+            });
+        }
+    }
+    let words = acc.len().div_ceil(64).max(1);
+    let set = |s: &mut [u64], k: usize| s[k / 64] |= 1 << (k % 64);
+    let mut writing = vec![0u64; words];
+    for (k, a) in acc.iter().enumerate() {
+        if a.writes {
+            set(&mut writing, k);
+        }
+    }
+    let holds_write = |s: &[u64]| s.iter().zip(&writing).any(|(a, w)| a & w != 0);
+    // per access, the accesses it conflicts with (threads kept apart by a step and a span
+    // found once)
+    let mut apart: HashMap<([i64; 3], i64), bool> = HashMap::new();
+    let mut against = vec![vec![0u64; words]; acc.len()];
+    for k in 0..acc.len() {
+        for j in 0..=k {
+            let (a, b) = (&acc[j], &acc[k]);
+            let hit = if !a.writes && !b.writes
+                || a.commutes.is_some() && a.commutes == b.commutes
+                || a.one.is_some() && a.one == b.one
+            {
+                false
+            } else {
+                match (a.bytes, b.bytes) {
+                    (Some(f), Some(g)) if f.scale == g.scale && f.base == g.base && f.scale != [0; 3] => {
+                        let span = f.hi.max(g.hi) - f.lo.min(g.lo);
+                        !*apart.entry((f.scale, span)).or_insert_with(|| threads_apart(f, g, threads.size))
+                    }
+                    _ => true,
+                }
+            };
+            if hit {
+                set(&mut against[k], j);
+                set(&mut against[j], k);
+            }
+        }
+    }
+    // whether access `k` conflicts with one of the set `s`
+    let conflicts = |s: &[u64], k: usize| s.iter().zip(&against[k]).any(|(a, c)| a & c != 0);
+    // the regions as `lds_meetings` joins them, and the accesses each holds
+    let mut region: Vec<usize> = (0..n).collect();
+    fn find(region: &mut [usize], mut b: usize) -> usize {
+        while region[b] != b {
+            region[b] = region[region[b]];
+            b = region[b];
+        }
+        b
+    }
+    let mut held: Vec<Vec<usize>> = vec![Vec::new(); n];
+    if meet.is_some() {
+        for b in 0..n {
+            for t in succ(b) {
+                if t < n && !all[b] && !all[t] {
+                    let (x, y) = (find(&mut region, b), find(&mut region, t));
+                    region[x] = y;
+                }
+            }
+        }
+        for (&(b, _), &k) in &id {
+            if !all[b] {
+                let r = find(&mut region, b);
+                held[r].push(k);
+            }
+        }
+    }
+    // per block: the accesses of the regions its exit enters
+    let entered: Vec<Vec<usize>> = (0..n)
+        .map(|b| {
+            let mut out = Vec::new();
+            if meet_at(b).exit {
+                let mut seen = Vec::new();
+                for t in succ(b) {
+                    if t < n && !all[t] {
+                        let r = find(&mut region, t);
+                        if !seen.contains(&r) {
+                            seen.push(r);
+                            out.extend(&held[r]);
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+    // Through block `b` entered with the set `s`: the set at its exit; with `left`, the
+    // meetings left out on the way are noted.
+    let walk = |b: usize, s: &mut Vec<u64>, mut left: Option<&mut LdsLeft>| {
+        let m = meet_at(b);
+        if m.start {
+            if holds_write(s) {
+                s.fill(0);
+            } else if let Some(l) = left.as_deref_mut() {
+                l.start[b] = true;
+            }
+        }
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let lowered = !inside[b].contains(&i);
+            match lds_use(inst) {
+                LdsUse::Read | LdsUse::Write => {
+                    let k = id[&(b, i)];
+                    // (a load into LDS gets no meeting: the lowering refuses it)
+                    if lowered && own(b) && matches!(inst.fields, Fields::Ds { .. }) {
+                        if conflicts(s, k) {
+                            s.fill(0);
+                        } else if let Some(l) = left.as_deref_mut() {
+                            l.accesses.insert((b, i));
+                        }
+                    }
+                    set(s, k);
+                }
+                LdsUse::Barrier if lowered && all[b] => s.fill(0),
+                _ => {}
+            }
+        }
+        if m.exit {
+            if entered[b].iter().any(|&k| conflicts(s, k)) {
+                s.fill(0);
+            } else if let Some(l) = left.as_deref_mut() {
+                l.exit[b] = true;
+            }
+        }
+    };
+    // to the fixpoint: a block's entry set holds every set a block before it leaves with
+    let mut entry = vec![vec![0u64; words]; n];
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            let mut s = entry[b].clone();
+            walk(b, &mut s, None);
+            for t in succ(b) {
+                if t < n {
+                    for (a, x) in entry[t].iter_mut().zip(&s) {
+                        if *a | x != *a {
+                            *a |= x;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut left = LdsLeft { accesses: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
+    for b in 0..n {
+        let mut s = entry[b].clone();
+        walk(b, &mut s, Some(&mut left));
+    }
+    // the old rule's where it weighs less
+    let old = lds_left_out(p, st, all, meet);
+    let weights = loop_weights(st, n);
+    let cost = |l: &LdsLeft| -> u64 {
+        let mut c = 0u64;
+        for b in 0..n {
+            let m = meet_at(b);
+            let made = u64::from(m.start && !l.start[b])
+                + u64::from(m.exit && !l.exit[b])
+                + p.blocks[b]
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, inst)| {
+                        own(b)
+                            && !inside[b].contains(&i)
+                            && matches!(inst.fields, Fields::Ds { .. })
+                            && matches!(lds_use(inst), LdsUse::Read | LdsUse::Write)
+                            && !l.accesses.contains(&(b, i))
+                    })
+                    .count() as u64;
+            c = c.saturating_add(made.saturating_mul(weights[b]));
+        }
+        c
+    };
+    if cost(&old) < cost(&left) { old } else { left }
+}
+
+/// Per block: 8 to the power of the number of loops around it (at most 6), the weight of what
+/// runs there against what runs once. A loop: the blocks from which the source of an edge
+/// back to a block on the way (a depth-first walk from the entry) is reached without passing
+/// that block, and the block.
+fn loop_weights(st: &Structured, n: usize) -> Vec<u64> {
+    let succ = |b: usize| -> Vec<usize> {
+        let out = match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        };
+        out.into_iter().filter(|&t| t < n).collect()
+    };
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b in 0..n {
+        for t in succ(b) {
+            preds[t].push(b);
+        }
+    }
+    // back edges by a depth-first walk
+    let mut state = vec![0u8; n]; // 0 new, 1 on the way, 2 done
+    let mut back = Vec::new();
+    if n > 0 {
+        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+        state[0] = 1;
+        while let Some(&mut (b, ref mut k)) = stack.last_mut() {
+            let s = succ(b);
+            if let Some(&t) = s.get(*k) {
+                *k += 1;
+                match state[t] {
+                    0 => {
+                        state[t] = 1;
+                        stack.push((t, 0));
+                    }
+                    1 => back.push((b, t)),
+                    _ => {}
+                }
+            } else {
+                state[b] = 2;
+                stack.pop();
+            }
+        }
+    }
+    let mut depth = vec![0u32; n];
+    for (from, head) in back {
+        let mut body = vec![false; n];
+        body[head] = true;
+        let mut stack = vec![from];
+        while let Some(x) = stack.pop() {
+            if !std::mem::replace(&mut body[x], true) {
+                stack.extend(&preds[x]);
+            }
+        }
+        for (d, &inside) in depth.iter_mut().zip(&body) {
+            *d += u32::from(inside);
+        }
+    }
+    depth.iter().map(|&d| 8u64.pow(d.min(6))).collect()
 }
 
 /// The value of the lanes' numbers (0..63) in a console wave64 compute program whose thread
