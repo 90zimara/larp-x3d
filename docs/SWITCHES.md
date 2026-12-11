@@ -1187,6 +1187,7 @@ None changes the picture. Each is read once; `=0` gives the behaviour from befor
 | `LARP_MAKE_PANIC_GUARD` (on; `=0` off) | A panic while a pipeline worker makes a pipeline is caught: that pipeline is left out (as one the host refuses), whoever waits for it is woken and the worker goes on. Before, the worker's thread ended and a draw or the menu's hold waiting for that pipeline waited for good (GIMZZY V4.7, after Legend 9439cdb). |
 | `LARP_DRIVER_CACHE_OPEN` (on; `=0` off) | Once, at the first graphics pipeline created from its blob before the world is in (the menu), the same pipeline is also compiled without its blob and dropped, so that NVIDIA's driver opens its own disk cache (`DXCache\*.nvph`) there and not at the first creation without a blob in play (GIMZZY measured a 2.2 s hold in play; 1.9 s at the menu instead). Never done in the world. Logged with its time. |
 | `LARP_SMALL_BUFFERS_PLACED` (on; `=0` off) | Each command list's indirect-work budget on the card (256 bytes) is a piece of a heap that stays (`crate::heaps`) instead of a committed buffer of its own, whose creation now and then held the thread for tens of ms (GIMZZY V4.7, after Nerr 5.2 / koolaid). The words it reads are zeroed in the list before use, as before. |
+| `LARP_DLSSG_VRAM_WARN_TAKEN` (on; `=0` off) | `slDLSSGSetOptions` returning `eWarnOutOfVRAM` (the card over its budget) is taken as done, as it is (a warning: the options were applied). Before, a full card had the options given again at every present (GIMZZY V4.6). |
 
 ## Safe settings
 

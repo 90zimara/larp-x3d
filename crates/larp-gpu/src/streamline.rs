@@ -818,11 +818,23 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
     let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
     said("slDLSSGSetOptions", result);
     SET_RESULT.store(result, Relaxed);
-    if result == 0 {
+    if options_taken(result) {
         GIVEN.store(key, Relaxed);
         tracing::debug!(on, count, "Streamline: DLSS-G options given");
     }
+    options_taken(result)
+}
+
+/// Whether `slDLSSGSetOptions` took the options: it succeeded, or (unless
+/// `LARP_DLSSG_VRAM_WARN_TAKEN=0`) it warned that the card's memory is over
+/// its budget (`eWarnOutOfVRAM`), a warning, not a failure: the call was
+/// carried out. Taken for a failure, a full card had the options given again
+/// at every present (and DLSS-G's state read as refused). From GIMZZY's larp
+/// V4.6 (`streamline.rs` `done`, GPL-3.0-or-later).
+fn options_taken(result: i32) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
     result == 0
+        || (result == crate::fgresume::OUT_OF_VRAM && *ON.get_or_init(|| crate::switch_on("LARP_DLSSG_VRAM_WARN_TAKEN")))
 }
 
 /// The results of the last `slDLSSGSetOptions` and `slDLSSGGetState` (0:
@@ -873,4 +885,15 @@ fn streamline_only_when_named() {
     for other in [None, Some(""), Some("ngx"), Some("native"), Some("dlss"), Some("streamlined")] {
         assert!(!is_streamline(other), "{other:?}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dlssg_options_taken_with_the_memory_warning() {
+    assert!(options_taken(0));
+    if std::env::var_os("LARP_DLSSG_VRAM_WARN_TAKEN").is_none() {
+        assert!(options_taken(crate::fgresume::OUT_OF_VRAM));
+    }
+    assert!(!options_taken(1));
+    assert!(!options_taken(38));
 }
