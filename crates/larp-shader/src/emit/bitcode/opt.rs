@@ -37,6 +37,10 @@
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
 //!
+//! - [`TABLES_UP`]: reads of the host's own tables at the same place (by
+//!   how it is made) in blocks none of which is above the others are made
+//!   once, at the end of the lowest block above them all.
+//!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -92,12 +96,29 @@ pub const DXIL_OPT: u32 = LICM | FOLD_MORE;
 /// clamp (`UMin`) whose operand's bound is within it: that is `LARP_CLAMP_RANGE`
 /// (held back: device removed at load). Off by default (`LARP_DXIL_EXACT=1`).
 pub const EXACT: u32 = 1024;
+/// Reads of the host's own tables ([`FIXED`]'s: the lists of view slots, the
+/// views' shifts and strides) at one place, made the same way in sibling
+/// blocks (the sides of a branch, the arms of a chain of them), are made once
+/// at the end of the lowest block above all of them, with the arithmetic that
+/// makes their place; [`REUSE`] and [`FIXED`] then give that one to the
+/// others. Exact: the host does not change those tables while the program
+/// runs, and the place is the same value on every path (made of the same
+/// values the same way). A read so moved may run where it did not: the list
+/// view bounds its reads (one past it reads 0), the shifts and strides are
+/// read at a slot clamped below their length, and nothing else moves but
+/// arithmetic without division. `LARP_TABLE_HOIST=0` turns it off (this
+/// fork's own, 11-dec-2026).
+pub const TABLES_UP: u32 = 2048;
+/// With [`TABLES_UP`]: only where every path on from the block above them
+/// meets one of the reads before the program ends, so that no path runs a
+/// read it did not (`LARP_TABLE_HOIST=2`; fewer reads made one).
+pub const TABLES_MET: u32 = 4096;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DXIL_OPT | EXACT;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DXIL_OPT | EXACT | TABLES_UP | TABLES_MET;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 /// The passes when `LARP_SHADER_OPT` is unset: all but [`DXIL_OPT`]'s and [`EXACT`].
-pub const DEFAULT: u32 = ALL & !DXIL_OPT & !EXACT;
+pub const DEFAULT: u32 = ALL & !DXIL_OPT & !EXACT & !TABLES_MET;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -498,6 +519,9 @@ impl Module {
             }
         };
         rounds(self);
+        if passes & TABLES_UP != 0 && self.hoist_table_reads(passes & TABLES_MET != 0) {
+            rounds(self);
+        }
         // What left its loops merged with what was already above them.
         if passes & LICM != 0 && self.hoist_loop_invariants() {
             rounds(self);
@@ -1719,6 +1743,200 @@ impl Module {
                     self.blocks[b].body = kept;
                 }
             }
+        }
+        moved
+    }
+
+    /// [`TABLES_UP`]: the host-table reads made the same way in blocks of
+    /// which none is above the others, made once at the end of the lowest
+    /// block above them all (with the arithmetic that makes their place).
+    /// `met`: only where every path on meets one of them ([`TABLES_MET`]).
+    /// Returns whether any moved.
+    fn hoist_table_reads(&mut self, met: bool) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let ff = self.fixed_funcs();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let mut idom = vec![usize::MAX; n];
+        let mut depth = vec![0usize; n];
+        idom[0] = 0;
+        for &b in &tree.order {
+            for &c in &tree.children[b] {
+                idom[c] = b;
+                depth[c] = depth[b] + 1;
+            }
+        }
+        let dominates = |a: usize, mut b: usize| {
+            if idom[a] == usize::MAX || idom[b] == usize::MAX {
+                return false;
+            }
+            loop {
+                if b == a {
+                    return true;
+                }
+                if b == 0 {
+                    return false;
+                }
+                b = idom[b];
+            }
+        };
+        let above_both = |mut a: usize, mut b: usize| {
+            while a != b {
+                if depth[a] >= depth[b] {
+                    a = idom[a];
+                } else {
+                    b = idom[b];
+                }
+            }
+            a
+        };
+        let mut block_of = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                block_of[i as usize] = b;
+            }
+        }
+        let table_read = |m: &Self, i: u32| m.class(&effects, i) == Effect::Reads && m.fixed_read(i, false, &ff);
+        // What may move: arithmetic without division (as [`LICM`]'s) and the host-table reads.
+        let movable = |m: &Self, i: u32| match &m.insts[i as usize].op {
+            Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) | Op::Load(_) | Op::Phi(_) => false,
+            Op::Call(f, _) => m.funcs[*f as usize].attr == Some(Attr::ReadNone) || table_read(m, i),
+            _ => m.class(&effects, i) == Effect::Pure,
+        };
+        // How a value is made, by number: an instruction that may move by its
+        // operation and how its operands are made; anything else by itself.
+        let mut made: Vec<u32> = vec![u32::MAX; self.insts.len()];
+        let mut names: FxHashMap<String, u32> = FxHashMap::default();
+        let mut how = |m: &Self, made: &mut Vec<u32>, root: u32| -> u32 {
+            let mut stack = vec![root];
+            while let Some(&i) = stack.last() {
+                if made[i as usize] != u32::MAX {
+                    stack.pop();
+                    continue;
+                }
+                let inst = &m.insts[i as usize];
+                if !movable(m, i) {
+                    let k = names.len() as u32;
+                    made[i as usize] = *names.entry(format!("i{i}")).or_insert(k);
+                    stack.pop();
+                    continue;
+                }
+                let mut ready = true;
+                for_each_operand(&inst.op, |v| {
+                    if let V::Inst(d) = v
+                        && made[d as usize] == u32::MAX
+                    {
+                        ready = false;
+                        stack.push(d);
+                    }
+                });
+                if !ready {
+                    continue;
+                }
+                let mut op = inst.op.clone();
+                map_operands(&mut op, |v| match v {
+                    V::Inst(d) => V::Global(u32::MAX - made[d as usize]),
+                    other => other,
+                });
+                let k = names.len() as u32;
+                made[i as usize] = *names.entry(format!("{:?}|{:?}", inst.ty, op)).or_insert(k);
+                stack.pop();
+            }
+            made[root as usize]
+        };
+        // Whether a path from `from` ends the program without meeting `stops`.
+        let anywhere_but = |m: &Self, from: usize, stops: &[usize]| {
+            let mut seen = vec![false; m.blocks.len()];
+            let mut stack = vec![from];
+            seen[from] = true;
+            while let Some(b) = stack.pop() {
+                let next = successors(m.blocks[b].term);
+                if next.is_empty() {
+                    return true;
+                }
+                for &s in next.iter() {
+                    if !seen[s] && !stops.contains(&s) {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            false
+        };
+        let mut groups: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut keys: Vec<u32> = Vec::new();
+        for &b in &tree.order {
+            if b == 0 {
+                continue;
+            }
+            for &i in &self.blocks[b].body {
+                if table_read(self, i) {
+                    let k = how(self, &mut made, i);
+                    groups.entry(k).or_insert_with(|| {
+                        keys.push(k);
+                        Vec::new()
+                    });
+                    groups.get_mut(&k).expect("group").push(i);
+                }
+            }
+        }
+        let mut moved = false;
+        for k in keys {
+            let reads = &groups[&k];
+            if reads.len() < 2 {
+                continue;
+            }
+            let blocks: Vec<usize> = reads.iter().map(|&r| block_of[r as usize]).collect();
+            let to = blocks[1..].iter().fold(blocks[0], |a, &b| above_both(a, b));
+            if blocks.contains(&to) {
+                continue;
+            }
+            // Only where every path on from `to` meets one of the reads
+            // before the program ends: no path runs a read it did not.
+            if met && anywhere_but(self, to, &blocks) {
+                continue;
+            }
+            // The first read and what makes its place, down from the block `to`.
+            let mut chain = Vec::new();
+            let mut feasible = true;
+            let mut stack = vec![(reads[0], false)];
+            let mut visited: FxHashMap<u32, ()> = FxHashMap::default();
+            while let Some((i, done)) = stack.pop() {
+                if done {
+                    chain.push(i);
+                    continue;
+                }
+                if visited.insert(i, ()).is_some() {
+                    continue;
+                }
+                let bi = block_of[i as usize];
+                if bi == usize::MAX || dominates(bi, to) {
+                    continue;
+                }
+                if !movable(self, i) {
+                    feasible = false;
+                    break;
+                }
+                stack.push((i, true));
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(d) = v {
+                        stack.push((d, false));
+                    }
+                });
+            }
+            if !feasible {
+                continue;
+            }
+            for i in chain {
+                let bi = block_of[i as usize];
+                self.blocks[bi].body.retain(|&x| x != i);
+                self.blocks[to].body.push(i);
+                block_of[i as usize] = to;
+            }
+            moved = true;
         }
         moved
     }
@@ -2957,6 +3175,93 @@ mod exact_tests {
         let umin = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[kneg, k4]);
         assert_eq!(fold(&mut s.m, imin, &mut ch).and_then(|v| s.m.int_k(v)), Some((32, 0xFFFF_FFFF)));
         assert_eq!(fold(&mut s.m, umin, &mut ch).and_then(|v| s.m.int_k(v)), Some((32, 4)));
+    }
+
+    /// Entry reads `x`, then branches to `then` (a read of the list at
+    /// `((x + 32) >> 5) << 2`) or `other`, which branches to `deep` (the same
+    /// read made again) or the end; and the read's function.
+    fn table_reads_in_sibling_blocks() -> (Module, [usize; 4], u32) {
+        let mut m = Module::default();
+        let void = m.void();
+        let (i1t, i8t, i32t) = (m.int(1), m.int(8), m.int(32));
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let f_bind_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(f_bind_ty);
+        let f_bind = m.function("dx.op.createHandleFromBinding", f_bind_ty, Some(Attr::ReadNone), false);
+        let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(f_ann_ty);
+        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+        let f_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_ty);
+        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
+        let (src, sink) = {
+            let src_ty = m.func_ty(i32t, vec![]);
+            let sink_ty = m.func_ty(void, vec![i32t]);
+            (
+                m.function("dx.op.src", src_ty, Some(Attr::ReadNone), false),
+                m.function("dx.op.sink", sink_ty, None, false),
+            )
+        };
+        let (V::Func(src), V::Func(sink), V::Func(load)) = (src, sink, f_load) else { unreachable!() };
+        let (entry, then, other, deep, end) = (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let slot = m.i32(u32::from(SLOT_TABLES));
+        let space = m.i32(ROOT_CBV_SPACE);
+        let (c0, c2, c4, c5, c11, c32) = (m.i32(0), m.i32(2), m.i32(4), m.i32(5), m.i32(11), m.i32(32));
+        let srv = m.i8(0);
+        let bind = m.aggregate(bind_ty, &[slot, slot, space, srv]);
+        let props = m.aggregate(props_ty, &[c11, c0]);
+        let (op_bind, op_ann, op_load) = (m.i32(217), m.i32(216), m.i32(139));
+        let no = m.bool(false);
+        let raw = m.call(entry, f_bind, vec![op_bind, bind, slot, no]);
+        let h = m.call(entry, f_ann, vec![op_ann, raw, props]);
+        let x = m.push(entry, i32t, Op::Call(src, vec![]));
+        let (undef, mask) = (m.undef(i32t), m.i8(1));
+        let cond = m.cmp(entry, pred::IULT, x, c32);
+        m.terminate(entry, Term::CondBr(cond, then, other));
+        for b in [then, deep] {
+            let sum = m.bin(b, Bin::Add, x, c32);
+            let shr = m.bin(b, Bin::LShr, sum, c5);
+            let at = m.bin(b, Bin::Shl, shr, c2);
+            let r = m.call(b, f_load, vec![op_load, h, at, undef, mask, c4]);
+            let v = m.extract(b, r, 0);
+            m.push(b, void, Op::Call(sink, vec![v]));
+            m.terminate(b, Term::Br(end));
+        }
+        let cond2 = m.cmp(other, pred::NE, x, c0);
+        m.terminate(other, Term::CondBr(cond2, deep, end));
+        m.terminate(end, Term::Ret);
+        (m, [entry, then, other, deep], load)
+    }
+
+    fn table_reads_at(m: &Module, b: usize, load: u32) -> usize {
+        m.blocks[b].body.iter().filter(|&&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if *f == load)).count()
+    }
+
+    #[test]
+    fn tables_up_makes_one_read_of_a_place_read_in_sibling_blocks() {
+        let (mut off, [entry, then, _, deep], load) = table_reads_in_sibling_blocks();
+        off.optimise(DEFAULT & !TABLES_UP);
+        assert_eq!([entry, then, deep].map(|b| table_reads_at(&off, b, load)), [0, 1, 1]);
+        let (mut on, [entry, then, other, deep], load) = table_reads_in_sibling_blocks();
+        on.optimise(DEFAULT);
+        assert_eq!([entry, then, other, deep].map(|b| table_reads_at(&on, b, load)), [1, 0, 0, 0]);
+        // A path from the entry meets neither read: `TABLES_MET` leaves them.
+        let (mut met, [entry, then, _, deep], load) = table_reads_in_sibling_blocks();
+        met.optimise(DEFAULT | TABLES_MET);
+        assert_eq!([entry, then, deep].map(|b| table_reads_at(&met, b, load)), [0, 1, 1]);
+    }
+
+    #[test]
+    fn tables_up_is_in_the_default_passes_and_met_is_not() {
+        assert_ne!(DEFAULT & TABLES_UP, 0);
+        assert_eq!(DEFAULT & TABLES_MET, 0);
     }
 
     #[test]

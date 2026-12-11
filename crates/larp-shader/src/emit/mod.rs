@@ -358,12 +358,33 @@ pub fn shader_opt() -> u32 {
         let asked = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
         // The loop pass moves code where it did not run: an A/B of its own, not in an "every pass" number.
         let asked = if more { asked | bitcode::opt::DXIL_OPT } else { asked & !bitcode::opt::LICM };
+        let asked = match table_hoist() {
+            0 => asked & !(bitcode::opt::TABLES_UP | bitcode::opt::TABLES_MET),
+            2 => asked | bitcode::opt::TABLES_MET,
+            _ => asked,
+        };
         if dxil_exact_on() { asked | bitcode::opt::EXACT } else { asked }
     });
     // A program [`by_hash`]'s `OPT_PASSES` names: held to its entry's passes too.
     match by_hash::opt_passes_of(by_hash::current_hash()) {
         Some(passes) => all & passes,
         None => all,
+    }
+}
+
+/// `LARP_TABLE_HOIST` (this fork's own; on by default, `=0` turns it off): the clean-up pass
+/// [`bitcode::opt::TABLES_UP`]; `=2`: with [`bitcode::opt::TABLES_MET`]. Part of the
+/// translation: in [`crate::SWITCHES`].
+fn table_hoist() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_table_hoist(std::env::var("LARP_TABLE_HOIST").ok().as_deref()))
+}
+
+fn parse_table_hoist(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("0") => 0,
+        Some("2") => 2,
+        _ => 1,
     }
 }
 
