@@ -362,7 +362,7 @@ fn make(heap: This) -> Option<Detached> {
     // (Alive: the caller holds a reference, [`hold`].)
     let heap = crate::descriptor::heap(heap);
     let host = heap.host()?;
-    let list = crate::list::spare_list()?;
+    let list = crate::list::spare_list(crate::allocators::DIRECT)?;
     list.reset();
     list.first_use(ASKED);
     if let Some(buffer) = host.strides_buffer() {

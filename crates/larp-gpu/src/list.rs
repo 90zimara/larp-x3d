@@ -336,38 +336,42 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+/// A host list of allocator kind `kind` (`crate::allocators`) that has run
+/// and was given back ([`IDLE`]), if one is kept. (All are direct unless
+/// `LARP_ASYNC_COMPUTE=1`: then the newest of the kind.)
+fn idle_list(kind: usize) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let at = idle.0.iter().rposition(|Idle(list, _)| list.kind() == kind)?;
+    let Idle(list, bytes) = idle.0.remove(at);
     idle.1 -= bytes;
     Some(list)
 }
 
-/// A host list open for recording on one of this thread's allocators (for
-/// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+/// A host list of allocator kind `kind` open for recording on one of this
+/// thread's allocators (for the part after a cut): one that has run, or a
+/// new one.
+fn fresh_list(kind: usize) -> Option<crate::host::HostList> {
+    match idle_list(kind) {
         Some(list) => {
             list.open();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.new_list_of(kind).ok()?;
             list.mark_title();
             Some(list)
         }),
     }
 }
 
-/// A closed host list on no allocator, for a title list whose host side a
-/// submission takes: the title's next call on its list is a reset, which
-/// opens it on the thread that records ([`reset`]). One that has run, or a
-/// new one.
-pub(crate) fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+/// A closed host list of allocator kind `kind` on no allocator, for a title
+/// list whose host side a submission takes: the title's next call on its
+/// list is a reset, which opens it on the thread that records ([`reset`]).
+/// One that has run, or a new one.
+pub(crate) fn spare_list(kind: usize) -> Option<crate::host::HostList> {
+    idle_list(kind).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
+            let mut list = h.new_closed_list_of(kind).ok()?;
             list.mark_title();
             Some(list)
         })
@@ -503,7 +507,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.kind()) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -598,7 +602,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.kind()) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -662,9 +666,11 @@ pub(crate) fn record_aside<R>(this: This, f: impl FnOnce(&crate::host::HostList)
     // the list's calls): nothing else records into it or submits it meanwhile.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let untouched = list.host.as_ref()?.untouched();
-    let aside = fresh_list()?;
+    let own = list.host.as_ref()?.kind();
+    // (it runs on the other host queue: of that queue's type)
+    let aside = fresh_list(crate::asynccompute::aside_kind(list.kind))?;
     // (taken before `f`: without it the builds stay in place)
-    let after = if untouched { None } else { Some(fresh_list()?) };
+    let after = if untouched { None } else { Some(fresh_list(own)?) };
     let made = f(&aside);
     aside.close();
     // With nothing recorded since the last part, the waits before the current host list go
@@ -740,12 +746,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list(crate::asynccompute::title_list_kind(list.kind)) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -839,12 +845,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list(crate::asynccompute::title_list_kind(list.kind)) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -954,7 +960,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_of(crate::asynccompute::title_list_kind(kind)) {
             Ok(mut list) => {
                 list.mark_title();
                 Some(list)

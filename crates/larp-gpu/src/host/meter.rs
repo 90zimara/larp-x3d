@@ -424,6 +424,7 @@ impl Meter {
                 indirect_5s = DROPS_5S[1].swap(0, std::sync::atomic::Ordering::Relaxed),
             );
             crate::cardzones::report();
+            crate::asynccompute::report(frames5); // `LARP_ASYNC_COMPUTE`
             crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
             crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::posfetch::report(frames5);
