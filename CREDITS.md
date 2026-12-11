@@ -912,8 +912,10 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
   store a fault, not on every title memory access, and its test (`LARP_FAULT_COLD`; `crates/larp-shader/src/emit/lower.rs`
   `memory`; the test's record reader after larpcity's `dxil_records`).
 - NoneNameDev, SomeRandomGame 4f515f8 (GPL-3.0-or-later): a class compare with a constant mask alike for both signs as
-  one compare of the magnitude with infinity (`LARP_CLASS_SHORT`; `levers.rs` `class_by_magnitude`, `lower/valu.rs`).
-  Ours: the mask taken from any constant operand, the model test over every f16 and a stride of the f32 bits.
+  one compare of the magnitude with infinity (`LARP_CLASS_SHORT`; `levers.rs` `class_by_magnitude`, `lower/valu.rs`),
+  and the wave-alike analysis for every console wave64 compute program of one wave a group with four first-lane reads,
+  from VIKit (`LARP_AUTO_ALIKE`; `lower.rs` `use_alike`). Ours: the mask taken from any constant operand, the model
+  test over every f16 and a stride of the f32 bits.
 - xinsys, larpcity #5478 (merged as 36a6c68): a raw view's shift packed into bits 28..29 of its word in a table's list
   and read from there (`LARP_SHIFT_PACKED`; `crates/larp-gpu/src/draw.rs` `pack_table_word` and its uses,
   `descriptor/host.rs` `shift_of`, `shader_replace.rs` t253 for replacements, `crates/larp-shader/src/emit/shader.rs`

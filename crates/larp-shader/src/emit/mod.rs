@@ -1425,7 +1425,7 @@ fn widen(
             WIDENED.set(wide.len());
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
+        let more: Vec<usize> = lower::branches_around_of(p, &st, res, native, &needs)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))

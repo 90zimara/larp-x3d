@@ -1044,18 +1044,53 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
     Some(out)
 }
 
-/// [`branches_around`] for the program being emitted: with `by_hash::ALIKE`, the branches
-/// at which lanes may part are those [`super::alike`] finds.
+/// [`branches_around`] for the program being emitted: with [`use_alike`], the branches at
+/// which lanes may part are those [`super::alike`] finds.
 pub(super) fn branches_around_of(
     p: &Program,
     st: &Structured,
     res: &crate::resource::Resources,
+    native: &NativeProgram,
     needs: &[usize],
 ) -> Option<Vec<usize>> {
-    if super::by_hash::current_lowering().alike {
+    if use_alike(p, native) {
         return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);
     }
     branches_around(st, needs)
+}
+
+/// Whether the lowering asks [`super::alike`] what the console wave holds alike: for the
+/// programs `by_hash::ALIKE` names, and with `LARP_AUTO_ALIKE` ([`levers::auto_alike_on`])
+/// for every program of their shape: a console wave64 compute program of one wave per group
+/// (64 threads) on a host of 32-lane waves, with at least four `v_readfirstlane_b32`
+/// (wave-uniform data kept in VGPRs). The analysis is the same either way; only which programs
+/// get it differs (SomeRandomGame 4f515f8, from VIKit).
+fn use_alike(p: &Program, native: &NativeProgram) -> bool {
+    if super::by_hash::current_lowering().alike {
+        return true;
+    }
+    let group = match native.io {
+        StageIo::Cs(cs) => Some(cs.threads.iter().product::<u32>()),
+        _ => None,
+    };
+    let reads = || p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == "v_readfirstlane_b32").take(4).count();
+    auto_alike_candidate(levers::auto_alike_on(), native.wave64, host_uses_wave32(), group, reads)
+}
+
+/// [`use_alike`]'s automatic trigger.
+fn auto_alike_candidate(enabled: bool, wave64: bool, wave32: bool, group: Option<u32>, reads: impl FnOnce() -> usize) -> bool {
+    enabled && wave64 && wave32 && group == Some(64) && reads() >= 4
+}
+
+#[test]
+fn auto_alike_needs_the_whole_shape() {
+    assert!(auto_alike_candidate(true, true, true, Some(64), || 4));
+    assert!(!auto_alike_candidate(false, true, true, Some(64), || 4));
+    assert!(!auto_alike_candidate(true, false, true, Some(64), || 4));
+    assert!(!auto_alike_candidate(true, true, false, Some(64), || 4));
+    assert!(!auto_alike_candidate(true, true, true, Some(128), || 4));
+    assert!(!auto_alike_candidate(true, true, true, None, || 4));
+    assert!(!auto_alike_candidate(true, true, true, Some(64), || 3));
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
@@ -1888,7 +1923,7 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
-                    if super::by_hash::current_lowering().alike {
+                    if use_alike(p, x.native) {
                         alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
                     }
                     let every = match &alike {

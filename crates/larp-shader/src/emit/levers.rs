@@ -131,7 +131,7 @@ fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
 pub(crate) fn fork_line() -> String {
     let say = |on: bool| if on { "on" } else { "off (=0)" };
     format!(
-        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}, LARP_TABLE_UNCLAMPED {}, LARP_FAULT_COLD {}, LARP_CLASS_SHORT {}, LARP_SHIFT_PACKED {}, LARP_MESH_FOLD {}",
+        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}, LARP_TABLE_UNCLAMPED {}, LARP_FAULT_COLD {}, LARP_CLASS_SHORT {}, LARP_SHIFT_PACKED {}, LARP_MESH_FOLD {}, LARP_AUTO_ALIKE {}",
         say(minmax_nonzero_on()),
         say(bfe_native_on()),
         say(legacy_neutral_on()),
@@ -141,7 +141,8 @@ pub(crate) fn fork_line() -> String {
         say(fault_cold_on()),
         say(class_short_on()),
         say(crate::emit::shift_packed_on()),
-        say(mesh_fold_on())
+        say(mesh_fold_on()),
+        say(auto_alike_on())
     )
 }
 
@@ -217,6 +218,17 @@ pub(super) fn class_by_magnitude(mask: u32) -> Option<u8> {
 /// mask in a mesh shader is the console lane itself. The same values for every lane.
 pub(crate) fn mesh_fold_on() -> bool {
     once_on!("LARP_MESH_FOLD")
+}
+
+/// `LARP_AUTO_ALIKE` (on by default, `=0` turns it off; SomeRandomGame 4f515f8 by NoneNameDev,
+/// from VIKit, GPL-3.0-or-later, CREDITS.md): the wave-alike analysis (`alike.rs`, otherwise
+/// only for the programs `by_hash::ALIKE` names) for every console wave64 compute program of
+/// one wave per group on a host of 32-lane waves with at least four `v_readfirstlane_b32`
+/// (`lower::use_alike`). A first-lane read of a value the analysis proves alike in every lane
+/// of the console wave is then the lane's own (no exchange between the host waves, no group
+/// barrier for it). Exact where the analysis is (its rules: `alike.rs`).
+pub(crate) fn auto_alike_on() -> bool {
+    once_on!("LARP_AUTO_ALIKE")
 }
 
 /// `LARP_DXIL_EXACT=1`: see the module comment (one switch with `bitcode::opt::EXACT`).
