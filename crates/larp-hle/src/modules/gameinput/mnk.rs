@@ -679,6 +679,10 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // `LARP_MOUSE_DIAG`'s probe (its own message), and the packets' times.
+    if crate::mousediag::window_message(hwnd, message, lparam) {
+        return Some(0);
+    }
     // Focus lines, raw input registered again on a focus gain or when it went quiet (`kbmwatch`).
     super::kbmwatch::window_message(hwnd, message, wparam, lparam);
     if message == wm::WM_SETCURSOR && (lparam & 0xFFFF) as u32 == wm::HTCLIENT && HIDE_CURSOR.load(Relaxed) {

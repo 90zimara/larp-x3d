@@ -367,7 +367,10 @@ into the title's look (`crates/larp-hle/src/mouselook.rs`, Darner's look hook,
 retail b99f876b only), on foot, aiming (a scope's zoom slows it as the title
 does) and in vehicles. Raw input (`WM_INPUT`): no Windows pointer acceleration, no dead zone,
 no smoothing; every count between two of the title's look updates is added up and given at
-once, so a high-DPI mouse or an 8 kHz polling rate does not stutter. On the
+once, so a high-DPI mouse or an 8 kHz polling rate does not stutter.
+The mouse is read on a thread of its own as its packets come (`LARP_MOUSE_THREAD`, on): on the game's window they
+waited for the title's message loop, which runs once a frame at another moment than the look, so at a steady hand
+one frame turned by none and the next by two frames' worth (the camera in pieces, worse in a scope). On the
 title's menus, the weapon wheel, while Alt is held (lock picking and
 other mini-games that read the stick) and wherever the title is not running
 its look, the mouse is the right stick as before.
@@ -395,6 +398,8 @@ camera still meanwhile; let go, the stick centres. `walk` ([foot]) held shortens
 | `vehicle_sensitivity` | `LARP_MOUSE_SENS_VEHICLE` | times this in a car, on a motorbike, a boat or a bicycle; settings.ini / F10 / launcher: `vehicle_sensitivity` |
 | `aircraft_sensitivity` | `LARP_MOUSE_SENS_AIRCRAFT` | times this in a plane, a helicopter or a blimp; settings.ini / F10: `aircraft_sensitivity` |
 | `invert_y` | `LARP_MOUSE_INVERT_Y` | `1`: mouse up looks down |
+| | `LARP_MOUSE_THREAD` | on (default): the raw mouse input on a thread of its own at high priority, each frame's look turning by that frame's motion; `0` / `off`: on the game's window, as before (the camera turns in pieces at 30-40 fps) |
+| | `LARP_MOUSE_DIAG` | `1`: a "mouse diag" line every 5 s while the look runs: a 1000 Hz probe through the game window's message loop and the raw input thread (the share of the motion that would reach another frame's look than its own, looks with none, how long the messages waited), the look's thread and zoom, and with the mouse moving where its counts went (the look, or the stick and why). Off by default |
 | `map_mouse` | `LARP_MAP_MOUSE` | on (default): the world map's cursor, drag to pan, wheel to zoom (above); `0` / `off`: the map takes the stick as before. The variable wins over the line |
 | `stick_drag_range` | `LARP_STICK_DRAG_RANGE` | the puzzle drag's mouse counts from the centre to a full stick, 400 default (50 to 5000). The line wins over the variable |
 | `walk_scale` | | the left stick's length while a `walk` key is held, 0.4 default (0.1 to 0.95) |
