@@ -394,7 +394,8 @@ fn fallback(keys: &[KeyState]) -> PadState {
     // `LARP_KBM_STAYS`: controls.ini's keys whether the mouse is captured or not (a focus loss or a
     // pad let it go, and the keys fell back to the table below: WASD moved, nothing else did).
     let auto_keys = mouse::controls_mode() == mouse::ControlsMode::Auto && kbmwatch::stays();
-    if mouse::controls_mode() == mouse::ControlsMode::Mnk || mouse::mouse_captured() || auto_keys {
+    // The mouse let go for the world map (`map_mouse`): the keys still press [menu]'s.
+    if mouse::controls_mode() == mouse::ControlsMode::Mnk || mouse::mouse_captured() || auto_keys || mouse::map_released() {
         return mouse::mnk_pad(keys);
     }
     let on = |vk: u8| {

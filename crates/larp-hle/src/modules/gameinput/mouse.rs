@@ -5,7 +5,8 @@
 //!
 //! - Raw Input (`WM_INPUT`) mouse look: 1:1 through the title's look camera
 //!   (`crate::mouselook`, `mouse_mode = direct`, the default) where the title runs it, else
-//!   (menus, the map, the weapon wheel, Alt held, `mouse_mode = stick`) the right analog stick
+//!   (menus, the weapon wheel, Alt held, `mouse_mode = stick`) the right analog stick; on the
+//!   world map the mouse is let go and is the map's (`map_mouse`, `LARP_MAP_MOUSE`: `menumouse`)
 //! - Keys, mouse buttons and wheel notches press the pad as `controls.ini` binds them
 //!   (`binds.rs`: two keys an action, tap / long / held / toggle); the defaults are
 //!   the owner's keymap: LMB = RT (shoot), RMB = LT (aim), MMB = R3 (look behind),
@@ -259,12 +260,95 @@ pub(crate) fn direct_aim() -> Option<super::mnk::AimSettings> {
         tracing::info!("mouse aiming: through the right stick (mouse_mode = stick)");
         return None;
     }
+    let map = map_mouse_on();
+    if map {
+        // The map's middle click as [menu]'s Mouse3 (the keymap's rs_click: the 2D view), not X.
+        super::menumouse::set_middle_click(RIGHT_STICK);
+    } else {
+        tracing::info!("map mouse: off (map_mouse = 0 / LARP_MAP_MOUSE=0): the map takes the keys and the stick");
+    }
     Some(super::mnk::AimSettings {
         native: true,
         sensitivity: Some(crate::mouselook::DEFAULT_SENS * sens(0)),
         invert_y: INVERT_Y.load(Ordering::Relaxed),
         menus: false,
+        map,
     })
+}
+
+/// `map_mouse` (`LARP_MAP_MOUSE` over controls.ini's line): the world map takes the mouse, as
+/// larpcity's (`crate::mouselook`'s map hooks, `menumouse`'s map share): the cursor shows, a left
+/// or middle drag pans the map, the wheel zooms about the cursor, a click presses A (left), R3
+/// (middle: [menu]'s Mouse3) or B (right). On unless `0` / `off`; the other menus keep the
+/// pad's way either way.
+fn map_mouse_on() -> bool {
+    let env = std::env::var("LARP_MAP_MOUSE").ok();
+    let ini = || INI.get().and_then(|ini| ini.get("map_mouse").cloned());
+    map_mouse_wanted(env.or_else(ini).as_deref())
+}
+
+/// [`map_mouse_on`]'s rule: on unless `0`, `off`, `false` or `no`.
+fn map_mouse_wanted(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// The mouse was let go for the world map (`map_mouse`) and not taken back yet.
+static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// The world map has the mouse now: its hooks are in (`map_mouse`) and it is open.
+fn map_has_mouse() -> bool {
+    crate::mouselook::ui_mode() == super::menumouse::UiMode::Map
+}
+
+/// Whether the keys still make the pad while the mouse is let go for the map
+/// (`LARP_KBM_STAYS=0` reads the keys only while captured).
+pub(super) fn map_released() -> bool {
+    MAP_RELEASED.load(Ordering::Relaxed)
+}
+
+/// What the open world map does with a window message (larpcity's `map_route`): `Some(taken)`
+/// for the map's (the cursor over the client area, the mouse's moves, buttons and wheel, given to
+/// `menumouse`; the title still gets them), `None` for the play handling (keys, focus, raw input).
+fn map_message(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+            // SAFETY: plain Win32 calls on the window's thread; a system cursor.
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+            Some(true)
+        }
+        wm::WM_MOUSEMOVE
+        | wm::WM_LBUTTONDOWN
+        | wm::WM_LBUTTONUP
+        | wm::WM_RBUTTONDOWN
+        | wm::WM_RBUTTONUP
+        | wm::WM_MBUTTONDOWN
+        | wm::WM_MBUTTONUP
+        | wm::WM_XBUTTONDOWN
+        | wm::WM_XBUTTONUP
+        | wm::WM_MOUSEWHEEL => {
+            super::menumouse::window_message(super::menumouse::UiMode::Map, hwnd, message, wparam, lparam);
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// The map's share of a poll (`menumouse::pad`), nothing where the map's mouse is off.
+fn map_pad() -> PadState {
+    // Here (controls.ini) the menus' mouse is never on: only the map's (`direct_aim`'s `map`).
+    if !crate::mouselook::menus_on() {
+        return PadState::default();
+    }
+    let ui = if map_has_mouse() { super::menumouse::UiMode::Map } else { super::menumouse::UiMode::None };
+    super::menumouse::pad(ui, if ui == super::menumouse::UiMode::None { 0 } else { physical_buttons() })
+}
+
+/// The physical mouse buttons held now, a bit per virtual key (1, 2, 4, 5, 6), as `menumouse` takes them.
+fn physical_buttons() -> u32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: plain queries.
+    [1u8, 2, 4, 5, 6].into_iter().filter(|vk| unsafe { GetAsyncKeyState((*vk).into()) } < 0).fold(0u32, |v, vk| v | 1 << vk)
 }
 
 /// controls.ini's bindings as the stand-in pad runs them (`run`: with the native keyboard and
@@ -833,9 +917,23 @@ pub(super) fn handle_window_message(
         set_capture(hwnd, false, "a pad is in use");
         RESUME.store(true, Ordering::Relaxed);
     }
+    // The world map (`map_mouse`): the mouse is let go there and is the map's; once the map closes
+    // the mouse moving in the window takes it back (a click on the map is the map's, never a shot).
+    let on_map = map_has_mouse();
+    if on_map {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false, "the map");
+            MAP_RELEASED.store(true, Ordering::Relaxed);
+        }
+        if let Some(taken) = map_message(hwnd, message, wparam, lparam) {
+            return taken;
+        }
+    } else if MAP_RELEASED.swap(false, Ordering::Relaxed) {
+        RESUME.store(true, Ordering::Relaxed);
+    }
     // Back from a focus loss or a pad: the mouse moving in the window takes it again (a click is
     // left to the window: it would shoot).
-    if stays && !CAPTURED.load(Ordering::Relaxed) && matches!(message, wm::WM_INPUT | wm::WM_MOUSEMOVE) {
+    if stays && !on_map && !CAPTURED.load(Ordering::Relaxed) && matches!(message, wm::WM_INPUT | wm::WM_MOUSEMOVE) {
         // SAFETY: a plain query.
         let front = unsafe { wm::GetForegroundWindow() } == hwnd;
         if resume_due(RESUME.load(Ordering::Relaxed), front && cursor_in_client(hwnd), front, pad_used, super::f10_open()) {
@@ -1077,10 +1175,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         ry = pressed.right[1];
     }
 
+    // The world map's clicks and, without its zoom call, its wheel (`map_mouse`, `menumouse`): the
+    // mouse is let go there, so its buttons and wheel press nothing else.
+    let map = map_pad();
+    // The keys moving the map's cursor (the left stick): it stops following the mouse until the mouse moves.
+    if (pressed.left[0] != 0.0 || pressed.left[1] != 0.0) && crate::mouselook::menus_on() && map_has_mouse() {
+        super::menumouse::set_map_cursor_active(false);
+    }
     let pad = PadState {
-        buttons: pressed.buttons,
-        left_trigger: pressed.left_trigger,
-        right_trigger: pressed.right_trigger,
+        buttons: pressed.buttons | map.buttons,
+        left_trigger: pressed.left_trigger.max(map.left_trigger),
+        right_trigger: pressed.right_trigger.max(map.right_trigger),
         left_x: pressed.left[0],
         left_y: pressed.left[1],
         right_x: rx,
@@ -1110,6 +1215,17 @@ fn without_native(mut pad: PadState, native: u32) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `map_mouse` / `LARP_MAP_MOUSE`: on unless said off.
+    #[test]
+    fn map_mouse_is_on_unless_said_off() {
+        for v in [None, Some(""), Some("1"), Some("on"), Some("default"), Some(" yes ")] {
+            assert!(map_mouse_wanted(v), "{v:?}");
+        }
+        for v in ["0", "off", "OFF", " false ", "no"] {
+            assert!(!map_mouse_wanted(Some(v)), "{v}");
+        }
+    }
 
     #[test]
     fn prompts_show_the_bound_keys() {

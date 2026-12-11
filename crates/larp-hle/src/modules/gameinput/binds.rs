@@ -787,6 +787,7 @@ const SETTINGS: &[&str] = &[
     "invert_y",
     "wheel_invert",
     "mouse_mode",
+    "map_mouse",
     "long_press_ms",
     "stick_speed",
     "vehicle_auto_center",

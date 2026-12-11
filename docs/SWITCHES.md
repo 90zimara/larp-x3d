@@ -368,9 +368,18 @@ retail b99f876b only), on foot, aiming (a scope's zoom slows it as the title
 does) and in vehicles. Raw input (`WM_INPUT`): no Windows pointer acceleration, no dead zone,
 no smoothing; every count between two of the title's look updates is added up and given at
 once, so a high-DPI mouse or an 8 kHz polling rate does not stutter. On the
-title's menus, the map, the weapon wheel, while Alt is held (lock picking and
+title's menus, the weapon wheel, while Alt is held (lock picking and
 other mini-games that read the stick) and wherever the title is not running
 its look, the mouse is the right stick as before.
+
+**The world map takes the mouse** (`map_mouse`, on): while the map is open the mouse is let go and the
+cursor shows; dragging with the left (or middle) button pans the map under the cursor, the wheel zooms
+about it, a left click (no drag) is A (set the destination, a blip), a right click B, a middle click R3
+([menu]'s `rs_click = Mouse3`: the 2D view), the side buttons LB and RB. The keys keep [menu]'s
+bindings there. When the map closes the mouse moving in the window takes it back. The same hooks as
+`bindings.ini`'s `MenuMouse` (Darner's map hooks), as larpcity's `LARP_MAP_MOUSE`; the other menus are
+unchanged. `map_mouse = 0` (or `LARP_MAP_MOUSE=0`, which wins) gives the map the stick as before; with
+`mouse_mode = stick` there is no map mouse.
 
 | Setting (`controls.ini`) | Variable | Values |
 |---|---|---|
@@ -380,6 +389,7 @@ its look, the mouse is the right stick as before.
 | `vehicle_sensitivity` | `LARP_MOUSE_SENS_VEHICLE` | times this in a car, on a motorbike, a boat or a bicycle; settings.ini / F10 / launcher: `vehicle_sensitivity` |
 | `aircraft_sensitivity` | `LARP_MOUSE_SENS_AIRCRAFT` | times this in a plane, a helicopter or a blimp; settings.ini / F10: `aircraft_sensitivity` |
 | `invert_y` | `LARP_MOUSE_INVERT_Y` | `1`: mouse up looks down |
+| `map_mouse` | `LARP_MAP_MOUSE` | on (default): the world map's cursor, drag to pan, wheel to zoom (above); `0` / `off`: the map takes the stick as before. The variable wins over the line |
 | | `LARP_CAMERA_DIRECTOR` | on by default (build 1.0.2.1; read only): which camera is in charge, the game's normal one, the cinematic camera in a vehicle or another (cut-scenes, scripted cameras); `0` turns the read off. `LARP_CAMERA_DIRECTOR_LOG=1` logs each change (after DelusionalWizard/Delusion, DelusionFix v1.7.2) |
 | `vehicle_auto_center` | `LARP_VEHICLE_AUTO_CENTER` | `auto` (default): the vehicle camera stays where the mouse turned it until the mouse is still 1.5 s, then centres behind the vehicle; `off`: it stays; `on`: the title's own (as with a pad) |
 

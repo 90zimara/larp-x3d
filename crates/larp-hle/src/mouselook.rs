@@ -145,16 +145,16 @@ pub fn install_for(blake3_hex: &str, base: usize) {
         return;
     }
     // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus, aim.map) };
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
 /// `sensitivity` radians per count (`None`: the default), `invert_y` up and
-/// down swapped.
+/// down swapped; `menus` the menus' and the map's mouse, `map` the map's alone.
 ///
 /// # Safety
 /// `base` is the mapped title image of [`BUILD`], and no title thread runs.
-pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool) {
+pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool, map: bool) {
     let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(invert_y, Ordering::Relaxed);
@@ -177,8 +177,8 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
                 "mouse aiming: 1:1 through the title's look (released on its menus, F10 and the weapon wheel)"
             );
             // SAFETY: as this function.
-            if menus {
-                unsafe { install_menus(base) };
+            if menus || map {
+                unsafe { install_menus(base, menus) };
             }
             // SAFETY: as this function.
             unsafe { crate::vehicle::install(base) };
@@ -816,8 +816,11 @@ static MAP_ZOOM_HOOKED: AtomicBool = AtomicBool::new(false);
 static MAP_HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static MAP_RAYCAST_OK: AtomicBool = AtomicBool::new(false);
 static LOGGED_MAP: AtomicBool = AtomicBool::new(false);
-/// The menus' and the map's mouse is on (`MenuMouse`, its hooks tried).
+/// The menus' and the map's mouse is on (`MenuMouse`, its hooks tried), or
+/// the map's alone (controls.ini's `map_mouse`).
 static MENUS_ON: AtomicBool = AtomicBool::new(false);
+/// The menus' share is on too (`MenuMouse`: the item under the cursor selected).
+static HOVER_ON: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Active `get_map_cam` calls from the map's update on this thread: the real return.
@@ -836,7 +839,17 @@ pub fn ui_mode() -> UiMode {
         return UiMode::Map;
     }
     // As the poll last read it (this runs at every window message, raw mouse packets included).
-    if menu_now() { UiMode::Menu } else { UiMode::None }
+    ui_mode_off_map(HOVER_ON.load(Ordering::Relaxed), menu_now())
+}
+
+/// [`ui_mode`] off the map: a menu is the mouse's only with the menus' share on (`hover`).
+fn ui_mode_off_map(hover: bool, menu: bool) -> UiMode {
+    if hover && menu { UiMode::Menu } else { UiMode::None }
+}
+
+/// The map's mouse (and, with `MenuMouse`, the menus') had its hooks tried.
+pub fn menus_on() -> bool {
+    MENUS_ON.load(Ordering::Relaxed)
 }
 
 /// The wheel zooms the map about the cursor (else the triggers zoom it).
@@ -1434,12 +1447,13 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
     });
 }
 
-/// The map's and the menus' hooks, after the look's.
+/// The map's hooks and, with `hover` (`MenuMouse`), the menus', after the look's.
 ///
 /// # Safety
 /// As [`install`].
-unsafe fn install_menus(base: usize) {
+unsafe fn install_menus(base: usize, hover: bool) {
     MENUS_ON.store(true, Ordering::Release);
+    HOVER_ON.store(hover, Ordering::Release);
     let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
     // SAFETY (each hook below): the image of [`BUILD`] before the title
     // runs; each entry's prologue (or call site's target) is compared first.
@@ -1505,6 +1519,10 @@ unsafe fn install_menus(base: usize) {
             Err(e) => tracing::warn!("menu mouse: no map drag (no return stub: {e})"),
         }
     }
+    if !hover {
+        tracing::info!("menu mouse: the world map's only (controls.ini's map_mouse); the menus keep the keys and the stick");
+        return;
+    }
     let fwui = same(FWUI_GET_BOUNDS, &FWUI_GET_BOUNDS_PROLOGUE)
         && same(FWUI_IS_FOCUSABLE_1, &FWUI_IS_FOCUSABLE_1_PROLOGUE)
         && same(FWUI_IS_FOCUSABLE_2, &FWUI_IS_FOCUSABLE_2_PROLOGUE)
@@ -1527,6 +1545,16 @@ unsafe fn install_menus(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Off the map a menu is the mouse's only with `MenuMouse`'s share: controls.ini's map mouse
+    /// leaves the menus to the keys and the stick.
+    #[test]
+    fn menus_are_the_mouses_only_with_hover() {
+        assert_eq!(ui_mode_off_map(true, true), UiMode::Menu);
+        assert_eq!(ui_mode_off_map(false, true), UiMode::None);
+        assert_eq!(ui_mode_off_map(true, false), UiMode::None);
+        assert_eq!(ui_mode_off_map(false, false), UiMode::None);
+    }
 
     #[test]
     fn clip_once_is_on_unless_turned_off() {

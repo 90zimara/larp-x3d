@@ -6,7 +6,8 @@
 //! down, the side buttons the shoulders. On the map the cursor is the map's
 //! own: dragging with the left (or middle) button pans it 1:1, the wheel
 //! zooms about the cursor, a left click (no drag) is A (a waypoint), right
-//! click B, a middle click X.
+//! click B, a middle click X (with controls.ini's map mouse, R3: its [menu]
+//! `rs_click = Mouse3`, the map's 2D view).
 //!
 //! The window's thread feeds it (`window_message`), the poll takes the pad
 //! it makes (`pad`), the title's map and menu threads take the cursor, drag
@@ -55,6 +56,8 @@ static HOVER_SEQ: AtomicU64 = AtomicU64::new(0);
 static HOVER_TAKEN: AtomicU64 = AtomicU64::new(0);
 static MAP_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ZOOM_WHEEL: AtomicI32 = AtomicI32::new(0);
+/// The pad button a middle click (no drag) presses on the map.
+static MIDDLE_CLICK: AtomicU32 = AtomicU32::new(X);
 static DRAG: Mutex<Option<DragStep>> = Mutex::new(None);
 
 fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
@@ -79,6 +82,12 @@ pub fn map_cursor_active() -> bool {
 
 pub fn set_map_cursor_active(on: bool) {
     MAP_CURSOR_ACTIVE.store(on, Ordering::Relaxed);
+}
+
+/// What a middle click (no drag) presses on the map: X (`bindings.ini`'s), or what
+/// controls.ini's [menu] gives the middle button.
+pub(super) fn set_middle_click(button: u32) {
+    MIDDLE_CLICK.store(button, Ordering::Relaxed);
 }
 
 /// The wheel's delta on the map since it was last taken (positive: in).
@@ -257,7 +266,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
         wm::WM_MBUTTONUP if map => {
             let was = std::mem::take(&mut ui.mmb);
             if was.down && !was.dragged {
-                ui.pulse(X);
+                ui.pulse(MIDDLE_CLICK.load(Ordering::Relaxed));
             }
         }
         wm::WM_MBUTTONDOWN | wm::WM_MBUTTONUP => {}
@@ -362,4 +371,55 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
         }
     }
     pad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::gameinput::RIGHT_STICK;
+
+    fn at(x: i32, y: i32) -> isize {
+        ((y as isize) << 16) | (x as isize & 0xffff)
+    }
+
+    /// On the map: a left drag pans and presses nothing, a left click is A, a middle click what
+    /// `set_middle_click` says (X, or R3 for controls.ini), the wheel zooms or presses a trigger.
+    /// One test: the state is the process's.
+    #[test]
+    fn map_drag_pans_and_clicks_press() {
+        let null = std::ptr::null_mut();
+        let send = |m: u32, wp: usize, lp: isize| window_message(UiMode::Map, null, m, wp, lp);
+        let _ = pad(UiMode::None, 0);
+        let _ = take_drag();
+        // A drag: past the threshold the map pans by the pixels moved; no A on its release.
+        assert!(send(wm::WM_LBUTTONDOWN, 1, at(100, 100)));
+        assert!(send(wm::WM_MOUSEMOVE, 1, at(102, 100)));
+        assert_eq!(take_drag(), None, "within the threshold");
+        assert!(send(wm::WM_MOUSEMOVE, 1, at(130, 90)));
+        let step = take_drag().expect("a drag step");
+        assert_eq!((step.dx_px, step.dy_px), (30, -10));
+        assert!(send(wm::WM_LBUTTONUP, 0, at(130, 90)));
+        assert_eq!(pad(UiMode::Map, 0).buttons & A, 0, "a drag is no click");
+        // A click: A, briefly.
+        assert!(send(wm::WM_LBUTTONDOWN, 1, at(50, 50)));
+        assert!(send(wm::WM_LBUTTONUP, 0, at(50, 50)));
+        assert_ne!(pad(UiMode::Map, 0).buttons & A, 0);
+        // The middle click: X by default, R3 once set.
+        let _ = pad(UiMode::None, 0);
+        assert!(send(wm::WM_MBUTTONDOWN, 0x10, at(60, 60)));
+        assert!(send(wm::WM_MBUTTONUP, 0, at(60, 60)));
+        assert_ne!(pad(UiMode::Map, 0).buttons & X, 0);
+        set_middle_click(RIGHT_STICK);
+        let _ = pad(UiMode::None, 0);
+        assert!(send(wm::WM_MBUTTONDOWN, 0x10, at(60, 60)));
+        assert!(send(wm::WM_MBUTTONUP, 0, at(60, 60)));
+        let p = pad(UiMode::Map, 0);
+        assert_ne!(p.buttons & RIGHT_STICK, 0);
+        assert_eq!(p.buttons & X, 0);
+        set_middle_click(X);
+        // Off the map (the world): nothing is taken.
+        let _ = pad(UiMode::None, 0);
+        assert!(!window_message(UiMode::None, null, wm::WM_LBUTTONDOWN, 1, at(1, 1)));
+        assert_eq!(pad(UiMode::None, 0).buttons, 0);
+    }
 }

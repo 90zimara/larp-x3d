@@ -172,18 +172,20 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
 /// The native look's settings (`crate::mouselook`): `NativeAim` (1, or 0
 /// for the right stick only), `AimSensitivity` (radians per mouse count,
 /// unset: 0.0015), `InvertY` (0 or 1) and `MenuMouse` (1, or 0 for the
-/// pad's way on menus and the map).
+/// pad's way on menus and the map). `map`: the world map's mouse alone, the
+/// menus left to the pad's way (controls.ini's `map_mouse`, `LARP_MAP_MOUSE`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AimSettings {
     pub native: bool,
     pub sensitivity: Option<f32>,
     pub invert_y: bool,
     pub menus: bool,
+    pub map: bool,
 }
 
 impl Default for AimSettings {
     fn default() -> Self {
-        Self { native: true, sensitivity: None, invert_y: false, menus: true }
+        Self { native: true, sensitivity: None, invert_y: false, menus: true, map: false }
     }
 }
 

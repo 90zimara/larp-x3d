@@ -173,7 +173,10 @@ prompts, b8c34eb5a). Hand-ported parts, credited in their commits:
   own port of Darner's `mousehook.rs` (TrustNo1, GPL-3.0; `crates/larp-hle/src/mouselook.rs`), the same hook as
   gamingwithhomie's `LARP_MOUSE_CAMERA=direct` (41d8c5f1d by IndianStalker, PR #46); after it, the mouse on the right
   stick while the title has not run the look in 100 ms, and Alt held for the stick (449414335's `right_stick_mouse`,
-  greedtv92). The vehicle camera's auto-centre hold (`LARP_VEHICLE_AUTO_CENTER`, `crates/larp-hle/src/vehicle.rs`):
+  greedtv92). The world map's mouse with `controls.ini` (`map_mouse`, `LARP_MAP_MOUSE`; the mouse let go on the map
+  and given to it, the switch and its default on) after larpcity/larp's `mapmouse.rs` (release/v1.3.0, f2d29fea,
+  GPL-3.0-or-later), which ports the same Darner map hooks (`mousehook.rs` / `gameinput.rs` v2026.12.04.01,
+  TrustNo1, GPL-3.0) as `mouselook.rs` and `menumouse.rs` already carry for `bindings.ini`. The vehicle camera's auto-centre hold (`LARP_VEHICLE_AUTO_CENTER`, `crates/larp-hle/src/vehicle.rs`):
   reduced from gamingwithhomie's `vehicle.rs` (cb4b72167 by r32601366, the 1.5 s `auto` mode 449414335 by greedtv92),
   itself from Darner.
 
