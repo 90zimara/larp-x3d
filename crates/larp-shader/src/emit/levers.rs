@@ -4,8 +4,9 @@
 //!
 //! This fork (`opt/7800x3d`, for one machine) turns three of them on by default, each off
 //! with `=0`: `LARP_MINMAX_NONZERO`, `LARP_BFE_NATIVE` and `LARP_LEGACY_NEUTRAL` (with a
-//! normal constant only, [`zero_test`]), and one of its own, `LARP_SHIFT_FOLD`
-//! ([`shift_fold_on`]); [`fork_line`] says what is on.
+//! normal constant only, [`zero_test`]), and two of its own, `LARP_SHIFT_FOLD`
+//! ([`shift_fold_on`]) and `LARP_TABLE_UNCLAMPED` ([`table_unclamped_on`]); [`fork_line`]
+//! says what is on.
 //!
 //! - `LARP_MINMAX_NONZERO`: `max`/`min` of floats without the two-zeros test where one
 //!   operand is a constant that is no zero. Exact.
@@ -130,12 +131,13 @@ fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
 pub(crate) fn fork_line() -> String {
     let say = |on: bool| if on { "on" } else { "off (=0)" };
     format!(
-        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}",
+        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}, LARP_TABLE_UNCLAMPED {}",
         say(minmax_nonzero_on()),
         say(bfe_native_on()),
         say(legacy_neutral_on()),
         say(split_lds_fast_on()),
-        say(shift_fold_on())
+        say(shift_fold_on()),
+        say(table_unclamped_on())
     )
 }
 
@@ -151,6 +153,17 @@ pub(crate) fn fork_line() -> String {
 /// `sense.rs`): no clamp is dropped that a value can pass.
 pub(crate) fn shift_fold_on() -> bool {
     once_on!("LARP_SHIFT_FOLD")
+}
+
+/// `LARP_TABLE_UNCLAMPED` (this fork's own; on by default, `=0` turns it off): the reads of
+/// the host's own tables (a view table's list of slots, `SLOT_TABLES`; the views' shifts and
+/// strides by slot, `SLOT_SHIFTS`, `SLOT_STRIDES`) at a byte their lowering keeps far below
+/// `shader::RAW_LAST` for every input (`(addr >> 5) << 2`, `umin(slot, 2^21 - 1) << 2`) leave
+/// out the access's clamp to `RAW_LAST` (`Shader::op`), which gives that byte itself: one
+/// operation less a read, the same offset. Only those three bytes, by how they are made; not
+/// a clamp dropped by a bound worked out from the code (`LARP_CLAMP_RANGE`, held back).
+pub(crate) fn table_unclamped_on() -> bool {
+    once_on!("LARP_TABLE_UNCLAMPED")
 }
 
 /// `LARP_DXIL_EXACT=1`: see the module comment (one switch with `bitcode::opt::EXACT`).

@@ -33,7 +33,7 @@ mod halves;
 /// Translation levers behind `LARP_*` switches, a child module likewise.
 #[path = "levers.rs"]
 mod levers;
-pub(super) use levers::{fork_line, shift_fold_on};
+pub(super) use levers::{fork_line, shift_fold_on, table_unclamped_on};
 /// Analyses of lanes and waves made before lowering, a child module likewise.
 #[path = "lanes.rs"]
 mod lanes;
@@ -9011,6 +9011,7 @@ impl<'a> Lower<'a> {
         let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let byte = self.s.within_raw(byte, (super::shader::SLOT_STRIDES_COUNT - 1) << 2);
         let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
@@ -9081,6 +9082,7 @@ impl<'a> Lower<'a> {
         let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let byte = self.s.within_raw(byte, (super::shader::SLOT_STRIDES_COUNT - 1) << 2);
         let h = self.s.root_srv_handle(super::shader::SLOT_SHIFTS);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
@@ -9270,6 +9272,8 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
+                // (at most (2^32 - 1) >> 5 << 2)
+                let byte = self.s.within_raw(byte, u32::MAX >> 5 << 2);
                 let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
                 let iu = self.s.m.undef(i32t);
                 let mask = self.s.m.i8(1);

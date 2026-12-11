@@ -366,6 +366,10 @@ pub(crate) struct Shader {
     /// where the sum wraps), with their `off` and `shift`: a raw access at one of them
     /// takes [`shift_fold`]'s offset instead (`LARP_SHIFT_FOLD`).
     shifted: std::collections::HashMap<V, (V, V)>,
+    /// Byte offsets the lowering made at or below a bound for every input, with the bound
+    /// ([`Shader::within_raw`]): a raw access at one within its clamp takes it as it is
+    /// (`LARP_TABLE_UNCLAMPED`).
+    within: std::collections::HashMap<V, u32>,
 }
 
 impl Shader {
@@ -453,7 +457,19 @@ impl Shader {
             main,
             entry,
             shifted: std::collections::HashMap::new(),
+            within: std::collections::HashMap::new(),
         }
+    }
+
+    /// `byte`, which its maker built to be at most `bound` whatever its inputs are (a
+    /// host table's byte: a shifted or clamped index times four): a raw access at it whose
+    /// clamp is no lower than `bound` leaves the clamp out (`LARP_TABLE_UNCLAMPED`), which
+    /// would give `byte` itself.
+    pub fn within_raw(&mut self, byte: V, bound: u32) -> V {
+        if super::lower::table_unclamped_on() {
+            self.within.insert(byte, bound);
+        }
+        byte
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes early, in `block`:
@@ -563,8 +579,11 @@ impl Shader {
                         Some(&(off, shift)) if most == RAW_LAST => Some((off, shift)),
                         _ => None,
                     };
+                    // (`LARP_TABLE_UNCLAMPED`: a byte made at or below the clamp)
+                    let within = self.within.get(&args[at]).is_some_and(|&bound| bound <= most);
                     let v = match folded {
                         Some((off, shift)) => self.shift_fold(block, off, shift),
+                        None if within => args[at],
                         None => {
                             let last = self.m.i32(most);
                             self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
@@ -1687,3 +1706,50 @@ mod shift_fold {
     }
 }
 
+/// `LARP_TABLE_UNCLAMPED` ([`Shader::within_raw`]): the host tables' bytes are within the clamp
+/// for every input, so the clamp gives them unchanged and is left out.
+#[cfg(test)]
+mod table_unclamped {
+    use super::{RAW_LAST, SLOT_STRIDES_COUNT};
+
+    /// The bytes as the lowering makes them, at their largest, are within their bounds and the
+    /// bounds within the clamp; the clamp of any of them is the byte itself.
+    #[test]
+    fn the_table_bytes_lie_within_the_clamp() {
+        let list = |addr: u32| (addr >> 5) << 2;
+        let by_slot = |index: u32| index.min(SLOT_STRIDES_COUNT - 1) << 2;
+        const LIST: u32 = u32::MAX >> 5 << 2;
+        const SLOT: u32 = (SLOT_STRIDES_COUNT - 1) << 2;
+        const { assert!(LIST <= RAW_LAST && SLOT <= RAW_LAST) };
+        let (list_bound, slot_bound) = (LIST, SLOT);
+        let edges = (0..1u64 << 16).map(|k| (k * 65_537) as u32).chain([u32::MAX, u32::MAX - 31, 0x8000_0000, 0x7FFF_FFFF]);
+        for x in edges {
+            assert!(list(x) <= list_bound && by_slot(x) <= slot_bound, "{x:#x}");
+            assert_eq!(list(x).min(RAW_LAST), list(x));
+            assert_eq!(by_slot(x).min(RAW_LAST), by_slot(x));
+        }
+    }
+
+    /// A read at such a byte takes no clamp; one at any other byte keeps it.
+    #[test]
+    fn a_table_read_takes_no_clamp() {
+        if !crate::emit::lower::table_unclamped_on() {
+            return;
+        }
+        let mut s = super::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h = s.root_srv_handle(0);
+        let i32t = s.t.i32;
+        let (x, two, five) = (s.m.undef(i32t), s.m.i32(2), s.m.i32(5));
+        let index = s.m.bin(b, super::Bin::LShr, x, five);
+        let byte = s.m.bin(b, super::Bin::Shl, index, two);
+        let byte = s.within_raw(byte, u32::MAX >> 5 << 2);
+        let (iu, mask, four) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+        let ((), names) = super::recording(|| {
+            s.op(b, "rawBufferLoad.f32", super::Attr::ReadOnly, s.t.res_ret, 139, &[h, byte, iu, mask, four]);
+            s.op(b, "rawBufferLoad.f32", super::Attr::ReadOnly, s.t.res_ret, 139, &[h, index, iu, mask, four]);
+        });
+        assert_eq!(names, ["rawBufferLoad.f32", "rawBufferLoad.f32", "binary.i32"]);
+    }
+}
