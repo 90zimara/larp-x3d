@@ -580,6 +580,8 @@ pub(crate) struct HostPipeline {
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
+    /// The same, shared: what a host list notes it by (`crate::listnames`).
+    pub(crate) listed: Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1079,6 +1081,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                listed: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1160,6 +1163,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                listed: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1307,6 +1311,7 @@ impl HostPipeline {
             root,
             stages: bound,
             name: format!("{shaders:?}"),
+            listed: format!("{shaders:?}").into(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),

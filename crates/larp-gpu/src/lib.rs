@@ -108,6 +108,7 @@ mod cpusample;
 pub mod descriptor;
 pub mod device;
 mod bindfast;
+mod listnames;
 mod draw;
 mod perf_flags;
 pub mod dxgi;

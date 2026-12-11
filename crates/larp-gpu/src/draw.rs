@@ -3372,7 +3372,7 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             // (Once per list each: `crate::bindfast`.)
             if !crate::bindfast::on() || self.noted.first(list.id(), self.host_pipeline, root, &p.name) {
-                list.used_pipeline(&p.name);
+                list.used_host_pipeline(&p.name, &p.listed);
                 // The title may release the pipeline before it submits the list.
                 list.keep(&p.pso);
                 list.keep(&p.root);
