@@ -11,21 +11,32 @@
 //! (`LARP_SHORT_SPIN=0`: sleep to 1.5 ms short, then spin, as up to 1.2.4).
 //!
 //! `frame_pacing` (`LARP_FRAME_PACING`): `smooth` (the default since 1.3) or `cap` (the cap
-//! alone, the default up to the 1.3 playtest). `smooth`: the game's frames are held to the time 90 of 100 of its last
-//! 120 frames took (and 3 % more), so they come at one even rate it can hold
-//! rather than alternately quick and slow, which frame generation spreads
-//! over its pictures as judder. It costs average frame rate where the game's
-//! frames are uneven. It works with a cap or without one. Smooth pacing
-//! follows the frames the layer presents itself (no frame generation, or
-//! Streamline's and Skodar's); with the layer's own frame generation (NGX,
-//! FSR, MVFG) only the cap holds.
+//! alone, the default up to the 1.3 playtest). `smooth`: the game's quicker
+//! frames are held to about the time it lately takes, so they come at a more
+//! even rate rather than alternately quick and slow. Bounded ([`Bounded`]):
+//! every 30 frames the limit becomes the time 60 of 100 of the last 120 took,
+//! never more than [`MARGIN`] over their median, and at every frame never more
+//! than [`MARGIN`] over the median of the last 16: a hitch or a burst of slow
+//! frames does not raise it, and it falls with the frames at once. Up to 1.3
+//! (`LARP_PACING_FIX=0`, only to compare) it followed the 90th percentile, up
+//! to a fifth over the median, rose at once and fell a fifth every 120
+//! frames: on a 1.3 playtest drive it held 42 % of the 5 s windows above the
+//! game's own time and sat at its 20 fps floor for 10 s after a change of the
+//! upscaler's mode (109 of 160 "hitches" were its 50 ms waits). It works with
+//! a cap or without one. Smooth pacing follows the frames the layer presents
+//! itself (no frame generation, or Streamline's and Skodar's); with the
+//! layer's own frame generation (NGX, FSR, MVFG) only the cap holds.
 //!
 //! From cuddlyblanket/larp-frontier (70710131f, 9eda4bcbe, 3e28436d7,
 //! b5214a66d). Theirs gives the cap to Reflex's own limit where Reflex is
 //! on; here the presents are always paced.
 //! shortcut: no Reflex frame limit (it waits before the game's tick, no
-//! latency added); give `frame_interval_us` to NVAPI/Streamline if the cap
-//! leaves A/B tests with a latency cost.
+//! latency added). Not for smooth pacing: the driver's sleep cannot be told
+//! from the time the game takes (Reflex sleeps there for the card anyway), so
+//! a limit learnt from frames it holds would ratchet up on itself, the fault
+//! the waits taken off below fixed; and NVAPI, Streamline and Skodar would
+//! each need the mode given again at every change. The bounded limit keeps
+//! the wait on a present to a few ms.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -214,6 +225,78 @@ fn held_p90(p90: u32, median: u32) -> u32 {
     p90.min(most.max(median))
 }
 
+/// How far over the game's recent median frame time the bounded limit may
+/// hold it: 3 %.
+const MARGIN: f64 = 0.03;
+/// The frame times the bounded limit looks at, how many it bounds it by at
+/// every frame, and how often it looks.
+const WINDOW: usize = 120;
+const SHORT: usize = 16;
+const LOOK: u32 = 30;
+/// Frame times over this (loads, hitches) are not counted.
+const COUNTED_US: u32 = 250_000;
+/// Never a limit slower than 20 frames a second.
+const SLOWEST_US: u32 = 50_000;
+
+fn over(us: u32) -> u32 {
+    (f64::from(us) * (1.0 + MARGIN)) as u32
+}
+
+fn median(times: impl Iterator<Item = u32>) -> u32 {
+    let mut sorted: Vec<u32> = times.collect();
+    sorted.sort_unstable();
+    sorted.get(sorted.len() / 2).copied().unwrap_or(0)
+}
+
+/// Smooth pacing's limit, bounded by what the game takes now
+/// (`LARP_PACING_FIX`, on).
+struct Bounded {
+    /// The game's own last frame times (but those over [`COUNTED_US`]).
+    recent: VecDeque<u32>,
+    since_look: u32,
+    /// The limit at the last look (0: none yet).
+    target: u32,
+}
+
+impl Bounded {
+    const fn new() -> Self {
+        Self { recent: VecDeque::new(), since_look: 0, target: 0 }
+    }
+
+    /// A game frame took `us` of its own: the limit now, microseconds (0: none).
+    fn took(&mut self, us: u32) -> u32 {
+        if us > COUNTED_US {
+            return self.limit();
+        }
+        if self.recent.len() == WINDOW {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(us);
+        self.since_look += 1;
+        if self.since_look >= LOOK {
+            self.since_look = 0;
+            let mut sorted: Vec<u32> = self.recent.iter().copied().collect();
+            sorted.sort_unstable();
+            let middle = sorted[sorted.len() / 2];
+            // The time 60 of 100 took: slower frames (a hitch, a burst) move neither.
+            self.target = sorted[sorted.len() * 6 / 10].min(over(middle));
+        }
+        self.limit()
+    }
+
+    /// The last look's limit, never more than [`MARGIN`] over the median of
+    /// the last [`SHORT`] frames.
+    fn limit(&self) -> u32 {
+        if self.target == 0 {
+            return 0;
+        }
+        let lately = median(self.recent.iter().rev().take(SHORT).copied());
+        self.target.min(over(lately)).min(SLOWEST_US)
+    }
+}
+
+static BOUNDED: Mutex<Bounded> = Mutex::new(Bounded::new());
+
 /// The time [`pace`] waited since the game's last frame, microseconds: taken off
 /// that frame's time, so smooth pacing follows the game's own frame time and not
 /// its own limit (measuring the limit ratcheted it up to the 20 fps floor, with or
@@ -229,12 +312,19 @@ static RECENT: Mutex<(VecDeque<u32>, u32, u32)> = Mutex::new((VecDeque::new(), 0
 fn restart() {
     let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     *recent = (VecDeque::new(), 0, 0);
+    drop(recent);
+    *BOUNDED.lock().unwrap_or_else(|e| e.into_inner()) = Bounded::new();
     SMOOTH_US.store(0, Relaxed);
     WAITED_US.store(0, Relaxed);
 }
 
 fn frame_took(gap: Duration) {
     let us = gap.as_micros().min(u128::from(u32::MAX)) as u32;
+    if fix_on() {
+        let next = BOUNDED.lock().unwrap_or_else(|e| e.into_inner()).took(us);
+        SMOOTH_US.store(next, Relaxed);
+        return;
+    }
     let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     if us <= 250_000 {
         if recent.0.len() == 120 {
@@ -290,20 +380,19 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
     let frame = frame_interval_us();
     let interval = u64::from(if all_pictures { frame } else { frame / shown_each().max(1) });
     if interval == 0 {
+        note(0, frame);
         return;
     }
     static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
     let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let step = Duration::from_micros(interval);
-    let due = match *next {
-        // Behind by more than a step (a load, a hitch): start again from now.
-        Some(due) if due + step > now => due,
-        _ => now,
-    };
+    let due = due_at(*next, now, step);
+    let mut waited = 0;
     if due > now && crate::perf_flags::short_spin() {
         crate::perf_flags::wait_until(due);
-        WAITED_US.fetch_add(Instant::now().saturating_duration_since(now).as_micros().min(u128::from(u32::MAX)) as u64, Relaxed);
+        waited = Instant::now().saturating_duration_since(now).as_micros().min(u128::from(u32::MAX)) as u64;
+        WAITED_US.fetch_add(waited, Relaxed);
     } else if due > now {
         let coarse = Duration::from_micros(1500);
         if due - now > coarse {
@@ -312,9 +401,63 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
         while Instant::now() < due {
             std::hint::spin_loop();
         }
-        WAITED_US.fetch_add(Instant::now().saturating_duration_since(now).as_micros().min(u128::from(u32::MAX)) as u64, Relaxed);
+        waited = Instant::now().saturating_duration_since(now).as_micros().min(u128::from(u32::MAX)) as u64;
+        WAITED_US.fetch_add(waited, Relaxed);
     }
     *next = Some(due + step);
+    drop(next);
+    note(waited, frame);
+}
+
+/// When a present made `now` is due, its time having been `next` (none
+/// yet): behind by more than a `step` (a load, a hitch), now.
+fn due_at(next: Option<Instant>, now: Instant, step: Duration) -> Instant {
+    match next {
+        Some(due) if due + step > now => due,
+        _ => now,
+    }
+}
+
+/// Since the last line: presents paced, those held, their waits in all and
+/// the longest (microseconds).
+struct Held {
+    since: Option<Instant>,
+    presents: u64,
+    held: u64,
+    held_us: u64,
+    longest_us: u64,
+}
+
+/// A present waited `waited_us` (0: not held) with the game's frames held to
+/// `frame_us`; a line every 10 s at most, never one a frame.
+fn note(waited_us: u64, frame_us: u32) {
+    static HELD: Mutex<Held> = Mutex::new(Held { since: None, presents: 0, held: 0, held_us: 0, longest_us: 0 });
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let since = *held.since.get_or_insert(now);
+    held.presents += 1;
+    if waited_us > 0 {
+        held.held += 1;
+        held.held_us += waited_us;
+        held.longest_us = held.longest_us.max(waited_us);
+    }
+    let span = now - since;
+    if span < Duration::from_secs(10) {
+        return;
+    }
+    let line = std::mem::replace(&mut *held, Held { since: Some(now), presents: 0, held: 0, held_us: 0, longest_us: 0 });
+    drop(held);
+    tracing::info!(
+        "frame pacing, the last {:.1} s: {} of {} presents held, {:.1} ms in all, {:.2} ms on average of those held, the longest {:.1} ms; the game's frames held to {:.1} ms now (smooth {:.1} ms)",
+        span.as_secs_f64(),
+        line.held,
+        line.presents,
+        line.held_us as f64 / 1e3,
+        line.held_us as f64 / 1e3 / line.held.max(1) as f64,
+        line.longest_us as f64 / 1e3,
+        f64::from(frame_us) / 1e3,
+        f64::from(SMOOTH_US.load(Relaxed)) / 1e3,
+    );
 }
 
 #[cfg(test)]
@@ -349,6 +492,152 @@ mod tests {
         assert!(f64::from(smooth_next(0, held, 1)) <= 30_000.0 * 1.2 + 1.0);
         // Never below the median itself.
         assert_eq!(held_p90(10_000, 20_000), 10_000);
+    }
+
+    /// Feeds `times` to a bounded limit; at every frame the limit is never
+    /// more than [`MARGIN`] over the median of the last [`SHORT`] counted
+    /// frames, nor over 50 ms. Returns the limits.
+    fn feed(bounded: &mut Bounded, times: &[u32]) -> Vec<u32> {
+        times
+            .iter()
+            .map(|&us| {
+                let limit = bounded.took(us);
+                let lately = median(bounded.recent.iter().rev().take(SHORT).copied());
+                assert!(limit <= over(lately), "held to {limit} us with the last frames' median {lately} us");
+                assert!(limit <= SLOWEST_US);
+                limit
+            })
+            .collect()
+    }
+
+    /// A repeatable spread of frame times around `mid` (+- `spread`).
+    fn jitter(n: usize, mid: u32, spread: u32, seed: u32) -> Vec<u32> {
+        let mut x = seed.max(1);
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                mid - spread + x % (2 * spread + 1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bounded_even_frames_held_to_them() {
+        let mut b = Bounded::new();
+        let limits = feed(&mut b, &jitter(600, 33_000, 500, 7));
+        // Nothing before the first look, then about the frames' own time.
+        assert_eq!(limits[0], 0);
+        let last = *limits.last().unwrap();
+        assert!((32_500..=33_000 * 103 / 100).contains(&last), "{last}");
+    }
+
+    #[test]
+    fn bounded_isolated_hitches_do_not_raise_it() {
+        let mut b = Bounded::new();
+        let mut times = jitter(900, 33_000, 3_000, 11);
+        for (i, t) in times.iter_mut().enumerate() {
+            // One frame in 15 takes 60-120 ms, one in 200 is a 400 ms load.
+            if i % 15 == 7 {
+                *t = 60_000 + (i as u32 % 7) * 10_000;
+            }
+            if i % 200 == 99 {
+                *t = 400_000;
+            }
+        }
+        let limits = feed(&mut b, &times);
+        let most = limits.iter().copied().max().unwrap();
+        // Never near the 50 ms floor; never above the frames' median and 3 %.
+        assert!(most <= over(36_000), "{most}");
+    }
+
+    #[test]
+    fn bounded_falls_at_once_after_a_slow_burst() {
+        // A change of the upscaler's mode: 90 frames at 48-52 ms, then 30-36 ms again.
+        let mut b = Bounded::new();
+        let mut times = jitter(240, 33_000, 3_000, 3);
+        times.extend(jitter(90, 50_000, 2_000, 5));
+        times.extend(jitter(300, 33_000, 3_000, 9));
+        let limits = feed(&mut b, &times);
+        // Ten frames after the burst ends: back to the quick frames' time.
+        let after = limits[240 + 90 + 10];
+        assert!(after <= over(36_000), "{after}");
+        // The old limit, on the same frames, sat at 50 ms for seconds.
+        let mut old = 0;
+        let mut held_long = 0;
+        for i in 0..times.len() {
+            if (i + 1) % 120 == 0 {
+                let mut sorted = times[i + 1 - 120..=i].to_vec();
+                sorted.sort_unstable();
+                old = smooth_next(old, held_p90(sorted[108], sorted[60]), (i as u32 + 1) / 120);
+            }
+            if i > 340 && old > 40_000 {
+                held_long += 1;
+            }
+        }
+        assert!(held_long > 0, "the old limit was expected to stay high after the burst");
+    }
+
+    #[test]
+    fn bounded_follows_a_slower_regime_without_holding_over_it() {
+        // 25 ms frames, then 33 ms ones (out of a tunnel into the city), and back.
+        let mut b = Bounded::new();
+        let mut times = jitter(300, 25_000, 2_000, 13);
+        times.extend(jitter(300, 33_000, 3_000, 17));
+        times.extend(jitter(300, 25_000, 2_000, 19));
+        let limits = feed(&mut b, &times);
+        assert!(limits[599] >= 30_000, "{}", limits[599]);
+        assert!(limits[899] <= over(27_000), "{}", limits[899]);
+    }
+
+    #[test]
+    fn bounded_costs_little_average_frame_rate() {
+        // A drive: 30-36 ms frames, one in eight 8 ms slower. Each frame is
+        // ready its own time after the last present and waits as [`pace`]
+        // has it; its own time (the wait taken off) goes to the limit.
+        let mut times = jitter(6_000, 33_000, 3_000, 31);
+        for (i, t) in times.iter_mut().enumerate() {
+            if i % 8 == 3 {
+                *t += 8_000;
+            }
+        }
+        let start = Instant::now();
+        let mut b = Bounded::new();
+        let (mut present, mut next, mut limit, mut waited) = (start, None, 0u32, Duration::ZERO);
+        let mut most_held = Duration::ZERO;
+        for &us in &times {
+            let ready = present + Duration::from_micros(u64::from(us));
+            let step = Duration::from_micros(u64::from(limit));
+            let shown = if limit == 0 {
+                ready
+            } else {
+                let due = due_at(next, ready, step);
+                next = Some(due + step);
+                due.max(ready)
+            };
+            waited += shown - ready;
+            most_held = most_held.max(shown - ready);
+            present = shown;
+            limit = b.took(us);
+        }
+        let own: u64 = times.iter().map(|&t| u64::from(t)).sum();
+        let lost = waited.as_micros() as f64 / own as f64;
+        assert!(lost < 0.02, "{:.2} % of the frame rate lost", lost * 100.0);
+        assert!(most_held < Duration::from_millis(12), "{most_held:?}");
+    }
+
+    #[test]
+    fn bounded_restarts_after_own_frame_generation() {
+        let mut b = Bounded::new();
+        feed(&mut b, &jitter(300, 40_000, 2_000, 23));
+        // While the layer's own generation runs smooth pacing stands aside...
+        assert_eq!(interval_with(0, b.limit(), true), 0);
+        // ...and afterwards it starts from nothing, then follows the new frames.
+        b = Bounded::new();
+        let limits = feed(&mut b, &jitter(120, 28_000, 2_000, 29));
+        assert_eq!(limits[0], 0);
+        assert!(limits[119] <= over(30_000), "{}", limits[119]);
     }
 
     #[test]

@@ -773,13 +773,16 @@ Both off by default; settings.ini and F10's Display page, taken at the next star
   variable refresh stays in its range; or a number (the variable takes 30 to 360). With frame generation the game's
   own frames are held to the cap over the pictures shown for each. The presents wait for their time (a sleep, then
   a short spin); Reflex's own limit is not used. The game's `frame_rate` above still caps the game's frames.
-- `frame_pacing` (`LARP_FRAME_PACING`): `smooth` (the default since 1.3) or `cap`: every 120 frames the time 90 of 100 of the
-  last 120 took (and 3 %, but at most a fifth over the median since 1.3 RC3) becomes the least time between the game's frames: up at once when they are clearly slower,
-  down 3 % every fourth look while they keep to it, never slower than 20 a second. Frames then come at one even rate
-  rather than quick and slow by turns, which frame generation spreads over its pictures as judder; it costs average
-  frame rate where the game's frames are uneven (larp-frontier measured 20-38 fps against 37-43 with the cap alone on
-  a stuttering scene). It follows the presents the layer makes itself (no frame generation, Streamline's or Skodar's);
-  with the layer's own frame generation (NGX, FSR, MVFG) only the cap holds.
+- `frame_pacing` (`LARP_FRAME_PACING`): `smooth` (the default since 1.3) or `cap`. `smooth` holds the game's quicker
+  frames to about the time it lately takes: every 30 frames the time 60 of 100 of the last 120 took, never more than
+  3 % over their median, and at every frame never more than 3 % over the median of the last 16 (a hitch or a burst
+  of slow frames does not raise it; it falls with the frames at once). A line every 10 s says how many presents were
+  held and for how long. It follows the presents the layer makes itself (no frame generation, Streamline's or
+  Skodar's); with the layer's own frame generation (NGX, FSR, MVFG) only the cap holds, and smooth pacing starts
+  again afterwards. `LARP_PACING_FIX=0` (only to compare) brings back the regulator up to 1.3: the 90th percentile
+  of the last 120 (and 3 %, at most a fifth over the median), up at once, down a fifth a look, never slower than 20
+  a second, and held at its last value under the layer's own frame generation; on a 1.3 playtest drive it held
+  42 % of the 5 s windows above the game's own time and sat at 20 fps for 10 s after a change of the upscaler's mode.
 
 Ported from cuddlyblanket/larp-frontier (70710131f, 9eda4bcbe, 3e28436d7, b5214a66d, c1a7ca039).
 
