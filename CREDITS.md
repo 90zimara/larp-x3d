@@ -911,3 +911,6 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
 - larp-local, larpcity #5518 (head e9e1b80dff, open): the fault ring's place computed in the block of the lanes that
   store a fault, not on every title memory access, and its test (`LARP_FAULT_COLD`; `crates/larp-shader/src/emit/lower.rs`
   `memory`; the test's record reader after larpcity's `dxil_records`).
+- NoneNameDev, SomeRandomGame 4f515f8 (GPL-3.0-or-later): a class compare with a constant mask alike for both signs as
+  one compare of the magnitude with infinity (`LARP_CLASS_SHORT`; `levers.rs` `class_by_magnitude`, `lower/valu.rs`).
+  Ours: the mask taken from any constant operand, the model test over every f16 and a stride of the f32 bits.

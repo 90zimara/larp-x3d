@@ -107,6 +107,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_BARRIER_UAV",
     "LARP_BFE_NATIVE",
     "LARP_BVH_FENCES",
+    "LARP_CLASS_SHORT",
     "LARP_COLOUR_GUARD",
     "LARP_CVT_SATURATE",
     "LARP_DXIL_EXACT",

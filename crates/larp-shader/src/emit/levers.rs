@@ -131,14 +131,15 @@ fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
 pub(crate) fn fork_line() -> String {
     let say = |on: bool| if on { "on" } else { "off (=0)" };
     format!(
-        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}, LARP_TABLE_UNCLAMPED {}, LARP_FAULT_COLD {}",
+        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}, LARP_TABLE_UNCLAMPED {}, LARP_FAULT_COLD {}, LARP_CLASS_SHORT {}",
         say(minmax_nonzero_on()),
         say(bfe_native_on()),
         say(legacy_neutral_on()),
         say(split_lds_fast_on()),
         say(shift_fold_on()),
         say(table_unclamped_on()),
-        say(fault_cold_on())
+        say(fault_cold_on()),
+        say(class_short_on())
     )
 }
 
@@ -174,6 +175,35 @@ pub(crate) fn table_unclamped_on() -> bool {
 /// access takes. The same store; bit-identical results.
 pub(crate) fn fault_cold_on() -> bool {
     once_on!("LARP_FAULT_COLD")
+}
+
+/// `LARP_CLASS_SHORT` (on by default, `=0` turns it off; SomeRandomGame 4f515f8 by
+/// NoneNameDev, GPL-3.0-or-later, CREDITS.md): a class compare (`v_cmp_class_f32/f16`) whose
+/// mask is a constant naming each class for both signs alike is one unsigned compare of
+/// `bits & !sign` with infinity's bits ([`class_by_magnitude`]) in place of the whole class
+/// decode (~22 operations). Exact: the classes are read from the same bits.
+pub(crate) fn class_short_on() -> bool {
+    once_on!("LARP_CLASS_SHORT")
+}
+
+/// [`class_by_magnitude`] where `LARP_CLASS_SHORT` is on.
+pub(super) fn class_short(mask: u32) -> Option<u8> {
+    if class_short_on() { class_by_magnitude(mask) } else { None }
+}
+
+/// For a constant class mask (bit k: class k, signalling NaN, quiet NaN, -inf, -normal,
+/// -denormal, -0, +0, +denormal, +normal, +inf; bits past the tenth name none), the
+/// unsigned compare of the magnitude's bits against infinity's that answers it, where the
+/// mask names each class for both signs alike: NaN (3: above), infinity (0x204: equal),
+/// finite (0x1F8: below), NaN or infinity (0x207: at or above).
+pub(super) fn class_by_magnitude(mask: u32) -> Option<u8> {
+    match mask & 0x3FF {
+        0x003 => Some(pred::IUGT),
+        0x204 => Some(pred::EQ),
+        0x1F8 => Some(pred::IULT),
+        0x207 => Some(pred::IUGE),
+        _ => None,
+    }
 }
 
 /// `LARP_DXIL_EXACT=1`: see the module comment (one switch with `bitcode::opt::EXACT`).
@@ -458,6 +488,48 @@ fn needed(p: &Program, emitted: impl Fn(usize, usize) -> bool) -> HashSet<(usize
 mod tests {
     use super::*;
     use crate::ir;
+
+    /// `LARP_CLASS_SHORT`: the magnitude compare answers the class mask as the decode does,
+    /// for every f16 and for f32 at every class edge and a stride through all 2^32 bits.
+    #[test]
+    fn a_symmetric_class_mask_is_a_magnitude_compare() {
+        // The class number of `bits` as `Lower::compare` decodes it (0..=9).
+        fn class(bits: u32, f16: bool) -> u32 {
+            let (exp_sh, sign_sh, emax, mant, quiet) =
+                if f16 { (10, 15, 0x1F, 0x3FF, 0x200) } else { (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000) };
+            let (e, m, neg) = ((bits >> exp_sh) & emax, bits & mant, bits >> sign_sh & 1 != 0);
+            if e == emax && m != 0 {
+                return u32::from(bits & quiet != 0);
+            }
+            let t = if e == emax { 9 } else if e != 0 { 8 } else if m == 0 { 6 } else { 7 };
+            if neg { 11 - t } else { t }
+        }
+        let answer = |p: u8, a: u32, inf: u32| match p {
+            pred::IUGT => a > inf,
+            pred::EQ => a == inf,
+            pred::IULT => a < inf,
+            pred::IUGE => a >= inf,
+            _ => unreachable!(),
+        };
+        let masks = [0x003u32, 0x204, 0x1F8, 0x207, 0xFFFF_F003, 0x400 | 0x1F8];
+        for mask in masks {
+            let p = class_by_magnitude(mask).expect("a symmetric mask");
+            for bits in 0..=0xFFFFu32 {
+                let want = mask >> class(bits, true) & 1 != 0;
+                assert_eq!(answer(p, bits & 0x7FFF, 0x7C00), want, "f16 {bits:#x} mask {mask:#x}");
+            }
+            let edges = [0u32, 1, 0x7F_FFFF, 0x80_0000, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FBF_FFFF, 0x7FC0_0000, 0x7FFF_FFFF];
+            let strided = (0..=u32::MAX / 65_521).map(|i| i * 65_521);
+            for bits in edges.into_iter().chain(edges.map(|e| e | 0x8000_0000)).chain(strided) {
+                let want = mask >> class(bits, false) & 1 != 0;
+                assert_eq!(answer(p, bits & 0x7FFF_FFFF, 0x7F80_0000), want, "f32 {bits:#x} mask {mask:#x}");
+            }
+        }
+        // A mask that tells the signs apart, or names other sets, keeps the decode.
+        for mask in [0x001u32, 0x002, 0x004, 0x200, 0x060, 0x3FF, 0x000, 0x0F8, 0x100] {
+            assert_eq!(class_by_magnitude(mask), None, "{mask:#x}");
+        }
+    }
 
     #[test]
     fn only_a_constant_off_zero_spares_the_minmax_test() {
