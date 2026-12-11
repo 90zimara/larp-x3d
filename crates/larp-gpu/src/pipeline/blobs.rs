@@ -627,6 +627,11 @@ fn pipeline_in<T>(
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
+            // `LARP_DRIVER_CACHE_OPEN`: the first graphics one at the menu also compiled without it.
+            #[cfg(not(test))]
+            if KINDS[kind] != "compute" {
+                open_driver_cache(&create);
+            }
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
@@ -711,6 +716,58 @@ fn pipeline_in<T>(
         }
     }
     Ok(pso)
+}
+
+/// `LARP_DRIVER_CACHE_OPEN` (on unless `=0`): once, at the first graphics
+/// pipeline created from its blob while the world is not in yet (the menu),
+/// the same pipeline is also compiled without its blob and let go, so that
+/// NVIDIA's driver opens its own disk cache (`%LOCALAPPDATA%\NVIDIA\DXCache\
+/// *.nvph`, which it maps whole) there and not at the first creation without
+/// a blob in play. Ported from GIMZZY's larp V4.7 (`pipeline/blobs.rs`
+/// `open_driver_cache`, GPL-3.0-or-later), whose measures: in play one
+/// creation of 2.2 s (2.1 s of processor time, 1.39 million page faults), in
+/// another session five creations held 3.7 s together; done at the menu it took
+/// 1.9 s there and play had no hold of seconds (this module's own notes in
+/// `crate::drivercache` saw the same file mapped 22 minutes into a run, the
+/// working set 1.8 GB up in ten seconds). Ours: never in the world (GIMZZY's
+/// is at the first blob, wherever it is), where it would be a hitch of its
+/// own. The pipeline is the same as the one created from the blob and is
+/// dropped: the picture does not change.
+#[cfg_attr(test, allow(dead_code))]
+fn open_driver_cache<T>(create: &impl Fn(Option<&[u8]>) -> windows::core::Result<T>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| crate::switch_on("LARP_DRIVER_CACHE_OPEN")) {
+        open_driver_cache_in(&ONCE, crate::capture::in_world(), create);
+    }
+}
+
+/// [`open_driver_cache`] with its `once` and whether the world is in: whether
+/// it compiled now. In the world it does nothing and leaves `once` unspent.
+fn open_driver_cache_in<T>(
+    once: &std::sync::Once,
+    in_world: bool,
+    create: &impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+) -> bool {
+    if in_world || once.is_completed() {
+        return false;
+    }
+    let mut compiled = false;
+    once.call_once(|| {
+        let began = Instant::now();
+        let made = {
+            let _zone = larp_tracy::zone!("pipeline blobs: open the driver's disk cache");
+            create(None).is_ok()
+        };
+        compiled = true;
+        tracing::info!(
+            made,
+            ms = began.elapsed().as_millis() as u64,
+            "pipeline blobs: one pipeline compiled without its blob at the menu, for the driver to open its disk \
+             cache before play (LARP_DRIVER_CACHE_OPEN, from GIMZZY)"
+        );
+    });
+    compiled
 }
 
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {

@@ -384,3 +384,22 @@ fn a_guarded_compiler_fault_fails_once_per_attempt() {
     // The guard is off again outside: a normal creation passes its result through.
     assert_eq!(&*made_whole().unwrap(), BLOB_A);
 }
+
+/// `LARP_DRIVER_CACHE_OPEN`: one compile without a blob, at the menu only; in
+/// the world nothing, and the once is left for the menu (never spent there).
+#[test]
+fn the_driver_cache_is_opened_once_and_never_in_the_world() {
+    let once = std::sync::Once::new();
+    let compiled = std::cell::Cell::new(Vec::new());
+    let create = |cached: Option<&[u8]>| -> windows::core::Result<()> {
+        let mut seen = compiled.take();
+        seen.push(cached.is_some());
+        compiled.set(seen);
+        Ok(())
+    };
+    assert!(!open_driver_cache_in(&once, true, &create));
+    assert!(!once.is_completed());
+    assert!(open_driver_cache_in(&once, false, &create));
+    assert!(!open_driver_cache_in(&once, false, &create));
+    assert_eq!(compiled.take(), [false], "one compile, without its blob");
+}

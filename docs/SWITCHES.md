@@ -1185,6 +1185,7 @@ None changes the picture. Each is read once; `=0` gives the behaviour from befor
 |---|---|
 | `LARP_PIPELINE_COMMIT_GUARD` (on; `=0` off) | While the title is held at its menu and the listed pipelines are made, pipeline workers past the first two wait before taking one while Windows has under 4 GiB of commit or under 2 GiB of physical memory free, until 6 and 3 GiB are free again or the hold ends (vodka #129 and #239, via GIMZZY). Against the memory peak of a first start after the translation changed. Logged when it first holds and when all workers go again (with the time held). |
 | `LARP_MAKE_PANIC_GUARD` (on; `=0` off) | A panic while a pipeline worker makes a pipeline is caught: that pipeline is left out (as one the host refuses), whoever waits for it is woken and the worker goes on. Before, the worker's thread ended and a draw or the menu's hold waiting for that pipeline waited for good (GIMZZY V4.7, after Legend 9439cdb). |
+| `LARP_DRIVER_CACHE_OPEN` (on; `=0` off) | Once, at the first graphics pipeline created from its blob before the world is in (the menu), the same pipeline is also compiled without its blob and dropped, so that NVIDIA's driver opens its own disk cache (`DXCache\*.nvph`) there and not at the first creation without a blob in play (GIMZZY measured a 2.2 s hold in play; 1.9 s at the menu instead). Never done in the world. Logged with its time. |
 
 ## Safe settings
 
