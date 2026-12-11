@@ -698,11 +698,9 @@ mod tests {
                         translated.fetch_add(1, Ordering::Relaxed);
                         let mut h = std::hash::DefaultHasher::new();
                         std::hash::Hash::hash(&shader.dxil, &mut h);
-                        digests.lock().unwrap().push((c.as_ptr() as usize - data.as_ptr() as usize, std::hash::Hasher::finish(&h)));
-                        match v.validate(&mut shader.dxil) {
-                            Ok(()) => valid.fetch_add(1, Ordering::Relaxed),
-                            Err(_) => invalid.fetch_add(1, Ordering::Relaxed),
-                        };
+                        let ok = v.validate(&mut shader.dxil).is_ok();
+                        digests.lock().unwrap().push((c.as_ptr() as usize - data.as_ptr() as usize, std::hash::Hasher::finish(&h), ok));
+                        if ok { valid.fetch_add(1, Ordering::Relaxed) } else { invalid.fetch_add(1, Ordering::Relaxed) };
                     }
                 });
             }
@@ -711,7 +709,9 @@ mod tests {
         if let Some(out) = std::env::var_os("LARP_BOOK_DIGESTS") {
             let mut d = digests.into_inner().unwrap();
             d.sort_unstable();
-            let text: String = d.iter().map(|(at, h)| format!("{at} {h:016x}\n")).collect();
+            // (` invalid` after a translation the validator refuses)
+            let text: String =
+                d.iter().map(|(at, h, ok)| format!("{at} {h:016x}{}\n", if *ok { "" } else { " invalid" })).collect();
             std::fs::write(out, text).expect("digests");
         }
         let switches: Vec<String> = crate::SWITCHES
