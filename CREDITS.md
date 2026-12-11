@@ -932,4 +932,5 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
 - GIMZZY's larp fork V4.6 and V4.7 (git.gtahub.st/gimzzy/GimzzyLarp, tags `V4.7` 159e75fc49 and the V4.6 merge
   57f059ed9d, GPL-3.0-or-later), fitted to larp-dilih (branch `cand/estabilidad`): the pipeline workers' memory guard
   at the menu (`LARP_PIPELINE_COMMIT_GUARD`; `pipeline/make.rs` `wait_for_memory`), which GIMZZY took from
-  skuza-oss/vodka 5120b1b (#129) and vodka 0.5.4 (#239).
+  skuza-oss/vodka 5120b1b (#129) and vodka 0.5.4 (#239); a panic in a pipeline make caught (`LARP_MAKE_PANIC_GUARD`;
+  `pipeline/make.rs` `make_on_worker`, GIMZZY's `make_guarded` after Legend 9439cdb).

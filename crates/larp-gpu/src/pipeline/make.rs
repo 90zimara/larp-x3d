@@ -1945,6 +1945,35 @@ fn wait_for_memory(worker: usize) {
     }
 }
 
+/// `p` made on a worker (`chunked::timed_make`), a panic in it caught
+/// (`LARP_MAKE_PANIC_GUARD`, on unless `=0`; from GIMZZY's larp V4.7
+/// `make_guarded`, after Legend 9439cdb, GPL-3.0-or-later): the pipeline is
+/// left out (made `None`, as one [`left_out`] is), whoever waits for it is
+/// woken, and the worker goes on. Uncaught, the panic ended the worker's
+/// thread, and a draw or the menu's hold waiting for that pipeline waited for
+/// good. Nothing changes where nothing panics.
+fn make_on_worker(p: &Pending) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| crate::switch_on("LARP_MAKE_PANIC_GUARD")) {
+        make_guarded(p, || chunked::timed_make(p, false));
+    } else {
+        chunked::timed_make(p, false);
+    }
+}
+
+/// [`make_on_worker`]'s guard around `make`: whether it panicked.
+fn make_guarded(p: &Pending, make: impl FnOnce()) -> bool {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).is_ok() {
+        return false;
+    }
+    tracing::error!(pipeline = %p.key, "host pipeline worker: a make panicked, the pipeline is left out (LARP_MAKE_PANIC_GUARD)");
+    p.made.set(None);
+    let (lock, done) = &DONE;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    done.notify_all();
+    true
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -1983,7 +2012,7 @@ fn workers() -> bool {
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         let background = p.queue_state.load(Ordering::Relaxed) == MAKING_BACKGROUND;
-                        chunked::timed_make(&p, false);
+                        make_on_worker(&p);
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         TAKEN.fetch_sub(1, Ordering::Relaxed);
                         if for_title {
@@ -2265,5 +2294,20 @@ mod tests {
         assert!(!memory_recovered((20 * G, 2 * G + G / 2)), "memory between the two");
         assert!(memory_recovered((6 * G, 3 * G)));
         assert!(memory_free().is_some_and(|(commit, phys)| commit > 0 && phys > 0));
+    }
+
+    /// `LARP_MAKE_PANIC_GUARD`: a make that panics leaves the pipeline out
+    /// (`None`, as a left-out one) instead of ending the worker.
+    #[test]
+    fn a_panicking_make_leaves_the_pipeline_out() {
+        let p = Pending::new(Vec::new(), None);
+        assert!(!make_guarded(&p, || ()));
+        assert!(p.made.get().is_none(), "a make that returns sets nothing here");
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let panicked = make_guarded(&p, || panic!("a make that panics"));
+        std::panic::set_hook(hook);
+        assert!(panicked);
+        assert!(matches!(p.made.get(), Some(None)));
     }
 }
