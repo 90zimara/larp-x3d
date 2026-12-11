@@ -8629,6 +8629,12 @@ impl<'a> Lower<'a> {
         }
         if props != (11, 0) {
             self.note_slot(src);
+            if super::shader::shift_packed_on() && self.through_tables(src, false) {
+                // (`LARP_SHIFT_PACKED`: the word's slot without its view's shift; a view
+                // from the view heap is below 2^28, and a word with bit 31 keeps it.)
+                let keep = self.s.m.i32(super::shader::PACKED_WORD_KEEP);
+                return self.s.m.bin(self.cur, Bin::And, index, keep);
+            }
             return index;
         }
         if self.through_tables(src, false) { self.in_heap(index).1 } else { index }
@@ -8705,7 +8711,14 @@ impl<'a> Lower<'a> {
         let flag = self.s.m.bin(c, Bin::LShr, entry, top);
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let slot = self.s.m.select(c, in_heap, heap_view, entry);
+        // (`LARP_SHIFT_PACKED`: a slot's word without its view's shift.)
+        let slot = if super::shader::shift_packed_on() {
+            let keep = self.s.m.i32(super::shader::PACKED_WORD_KEEP);
+            self.s.m.bin(c, Bin::And, entry, keep)
+        } else {
+            entry
+        };
+        let slot = self.s.m.select(c, in_heap, heap_view, slot);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
@@ -9076,12 +9089,28 @@ impl<'a> Lower<'a> {
     /// through a table's list, the offset of its bytes in the heap view
     /// where the word names them there ([`Self::in_heap`]), as the raw
     /// handle of [`Self::listed`] is then the heap view's.
+    ///
+    /// With `LARP_SHIFT_PACKED` (`shader::shift_packed_on`) a word every leaf of `src` reads
+    /// from a list holds the shift itself, `(word >> 26) & 12`: no load. Where some leaf is
+    /// the view heap's, the shift is read by the word's slot (bits 28..29 cleared; a heap
+    /// slot is below 2^28).
     fn listed_shift(&mut self, src: &Source, index: V) -> V {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
-        let shift = self.shift_at(index);
+        let shift = if !super::shader::shift_packed_on() {
+            self.shift_at(index)
+        } else if self.through_tables(src, true) {
+            let c = self.cur;
+            let (k26, k12) = (self.s.m.i32(26), self.s.m.i32(12));
+            let s = self.s.m.bin(c, Bin::LShr, index, k26);
+            self.s.m.bin(c, Bin::And, s, k12)
+        } else {
+            let keep = self.s.m.i32(super::shader::PACKED_WORD_KEEP);
+            let slot = self.s.m.bin(self.cur, Bin::And, index, keep);
+            self.shift_at(slot)
+        };
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 

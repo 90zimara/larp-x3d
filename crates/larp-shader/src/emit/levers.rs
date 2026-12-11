@@ -131,7 +131,7 @@ fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
 pub(crate) fn fork_line() -> String {
     let say = |on: bool| if on { "on" } else { "off (=0)" };
     format!(
-        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}, LARP_TABLE_UNCLAMPED {}, LARP_FAULT_COLD {}, LARP_CLASS_SHORT {}",
+        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}, LARP_TABLE_UNCLAMPED {}, LARP_FAULT_COLD {}, LARP_CLASS_SHORT {}, LARP_SHIFT_PACKED {}",
         say(minmax_nonzero_on()),
         say(bfe_native_on()),
         say(legacy_neutral_on()),
@@ -139,7 +139,8 @@ pub(crate) fn fork_line() -> String {
         say(shift_fold_on()),
         say(table_unclamped_on()),
         say(fault_cold_on()),
-        say(class_short_on())
+        say(class_short_on()),
+        say(crate::emit::shift_packed_on())
     )
 }
 

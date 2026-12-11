@@ -75,6 +75,45 @@ pub const SLOT_SHIFTS: u8 = 253;
 /// first frames. No raw read goes through such a slot, so no offset takes it.
 pub const SHIFT_STRUCTURE: u32 = 0x80;
 
+/// `LARP_SHIFT_PACKED` (on by default, `=0` turns it off; after larpcity/larp #5478 by
+/// xinsys, GPL-3.0-or-later, CREDITS.md): the host writes a raw view's shift of 4, 8 or 12
+/// bytes (its [`SLOT_SHIFTS`] dword) also into bits 28..29 of the view's word in a table's
+/// list ([`SLOT_TABLES`]), as `shift / 4`, where the word is a slot (no [`BYTES_IN_HEAP`]);
+/// any other shift leaves them 0 (the views it is written for have none: [`SHIFT_STRUCTURE`]
+/// is never read as an offset). A translation then takes the shift of a view it reads
+/// through a list from the word it already loaded (`(word >> 26) & 12`) instead of a load
+/// from [`SLOT_SHIFTS`], and takes the word's slot with those bits cleared
+/// ([`PACKED_SHIFT_MASK`]). Views picked from the view heap read [`SLOT_SHIFTS`] as before.
+/// Host and translation must agree: the switch is in `SWITCHES` (cache key), and the host
+/// gives a replacement's lists the words with the bits cleared.
+pub fn shift_packed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_SHIFT_PACKED").is_some_and(|v| v == "0"))
+}
+
+/// The bits of a table list's slot word that hold its raw view's shift over 4
+/// ([`shift_packed_on`]).
+pub const PACKED_SHIFT_MASK: u32 = 0x3000_0000;
+/// A table list's slot word without [`PACKED_SHIFT_MASK`] (bit 31 kept).
+pub const PACKED_WORD_KEEP: u32 = !PACKED_SHIFT_MASK;
+
+/// The word a table's list holds for the view at host slot `word` whose [`SLOT_SHIFTS`]
+/// dword is `shift` ([`shift_packed_on`]): a word with [`BYTES_IN_HEAP`] as it is; a slot
+/// with `shift / 4` in bits 28..29 where `shift` is 4, 8 or 12 and the switch is on.
+pub fn pack_table_word(word: u32, shift: u32) -> u32 {
+    if word & BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    let slot = word & PACKED_WORD_KEEP;
+    if shift_packed_on() && matches!(shift, 4 | 8 | 12) { slot | (shift >> 2) << 28 } else { slot }
+}
+
+/// The slot of a table list's word ([`pack_table_word`]): bits 28..29 cleared where it
+/// names a slot; a word with [`BYTES_IN_HEAP`] as it is.
+pub fn table_word_slot(word: u32) -> u32 {
+    if word & BYTES_IN_HEAP != 0 { word } else { word & PACKED_WORD_KEEP }
+}
+
 /// `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is a raw buffer of host view
 /// slots the host binds for the stage: a view table's user-data dword is
 /// the byte offset of the table's list there times 8, and the descriptor at
