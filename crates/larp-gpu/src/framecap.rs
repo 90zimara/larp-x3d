@@ -121,12 +121,36 @@ fn smooth_asked() -> bool {
             Ok(v) => !v.trim().eq_ignore_ascii_case("cap"),
             Err(_) => ASKED_SMOOTH.load(Relaxed),
         };
-        if on {
-            tracing::info!("frame pacing: smooth, the game's frames held to the time they have lately taken");
+        if !on {
+            tracing::info!("frame pacing: cap, the presents held to the frame cap alone (if any)");
+        } else if fix_on() {
+            tracing::info!(
+                "frame pacing: smooth (fixed), the game's frames held to the time they have lately taken; with the layer's own frame generation (NGX, FSR, MVFG) the cap alone"
+            );
+        } else {
+            tracing::info!("frame pacing: smooth (as up to 1.3, LARP_PACING_FIX=0), the game's frames held to the time they have lately taken");
         }
         on
     })
 }
+
+/// `LARP_PACING_FIX` (on; `=0` smooth pacing as up to 1.3, only to compare):
+/// with the layer's own frame generation smooth pacing stands aside (the cap
+/// alone holds), as this file's doc says it does.
+fn fix_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PACING_FIX").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The layer's own frame generation (NGX, FSR, MVFG) runs: its presents are
+/// the pictures, and the game's frames never come to [`pace`] as such.
+fn own_generation() -> bool {
+    crate::dlssfg::running().is_some() && !(crate::streamline::active() || crate::skodar::ready())
+}
+
+/// Set while the layer's own frame generation ran: smooth pacing starts
+/// again from nothing at the game's next frame [`pace`] sees.
+static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The pictures the screen shows for each of the game's frames now.
 fn shown_each() -> u32 {
@@ -140,7 +164,22 @@ static SMOOTH_US: AtomicU32 = AtomicU32::new(0);
 fn frame_interval_us() -> u32 {
     let cap = cap_fps();
     let base = if cap <= 0.0 { 0 } else { (1_000_000.0 * f64::from(shown_each()) / cap).round() as u32 };
-    base.max(SMOOTH_US.load(Relaxed))
+    let own = fix_on() && own_generation();
+    if own {
+        RESTART.store(true, Relaxed);
+    }
+    interval_with(base, SMOOTH_US.load(Relaxed), own)
+}
+
+/// The least time between the game's frames from the cap's `base` and
+/// smooth pacing's `smooth` (microseconds): the cap alone while the layer's
+/// own frame generation runs (`own_generation`). Up to 1.3 smooth pacing
+/// held there too, at the limit it had when generation began (its frames no
+/// longer came to [`frame_took`]): every picture waited for half a frozen
+/// limit (a 1.3 playtest log: the game at 22-25 fps with 2x NGX against
+/// 24-30 just before, frames alternately 14 ms longer and shorter).
+fn interval_with(base: u32, smooth: u32, own_generation: bool) -> u32 {
+    if own_generation { base } else { base.max(smooth) }
 }
 
 /// Smooth pacing's next limit, from the last limit `now` (0: none yet), the
@@ -183,8 +222,18 @@ static WAITED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// A game frame took `gap` (between its presents): every 120 frames, the
 /// last 120 (but loads and hitches over 250 ms) move the smooth limit.
+/// The last 120 frame times, frames since the last look, and looks.
+static RECENT: Mutex<(VecDeque<u32>, u32, u32)> = Mutex::new((VecDeque::new(), 0, 0));
+
+/// Smooth pacing from nothing (after the layer's own frame generation ran).
+fn restart() {
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    *recent = (VecDeque::new(), 0, 0);
+    SMOOTH_US.store(0, Relaxed);
+    WAITED_US.store(0, Relaxed);
+}
+
 fn frame_took(gap: Duration) {
-    static RECENT: Mutex<(VecDeque<u32>, u32, u32)> = Mutex::new((VecDeque::new(), 0, 0));
     let us = gap.as_micros().min(u128::from(u32::MAX)) as u32;
     let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     if us <= 250_000 {
@@ -225,8 +274,16 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
     static LAST_GAME: Mutex<Option<Instant>> = Mutex::new(None);
     if game_frame && smooth_asked() {
         let now = Instant::now();
+        // After the layer's own frame generation: its pictures' waits and the
+        // time since the game's last frame came here are not this frame's.
+        let fresh = RESTART.swap(false, Relaxed);
+        if fresh {
+            restart();
+        }
         let waited = Duration::from_micros(WAITED_US.swap(0, Relaxed));
-        if let Some(last) = LAST_GAME.lock().unwrap_or_else(|e| e.into_inner()).replace(now) {
+        if let Some(last) = LAST_GAME.lock().unwrap_or_else(|e| e.into_inner()).replace(now)
+            && !fresh
+        {
             frame_took((now - last).saturating_sub(waited));
         }
     }
@@ -292,6 +349,16 @@ mod tests {
         assert!(f64::from(smooth_next(0, held, 1)) <= 30_000.0 * 1.2 + 1.0);
         // Never below the median itself.
         assert_eq!(held_p90(10_000, 20_000), 10_000);
+    }
+
+    #[test]
+    fn own_frame_generation_holds_to_the_cap_alone() {
+        // No frame generation (or Streamline's, Skodar's): the slower of the two.
+        assert_eq!(interval_with(0, 40_000, false), 40_000);
+        assert_eq!(interval_with(16_667, 12_000, false), 16_667);
+        // The layer's own: the cap alone, whatever limit smooth pacing had.
+        assert_eq!(interval_with(0, 40_000, true), 0);
+        assert_eq!(interval_with(14_467, 40_000, true), 14_467);
     }
 
     #[test]
