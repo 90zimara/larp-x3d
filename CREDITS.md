@@ -176,7 +176,11 @@ prompts, b8c34eb5a). Hand-ported parts, credited in their commits:
   greedtv92). The world map's mouse with `controls.ini` (`map_mouse`, `LARP_MAP_MOUSE`; the mouse let go on the map
   and given to it, the switch and its default on) after larpcity/larp's `mapmouse.rs` (release/v1.3.0, f2d29fea,
   GPL-3.0-or-later), which ports the same Darner map hooks (`mousehook.rs` / `gameinput.rs` v2026.12.04.01,
-  TrustNo1, GPL-3.0) as `mouselook.rs` and `menumouse.rs` already carry for `bindings.ini`. The vehicle camera's auto-centre hold (`LARP_VEHICLE_AUTO_CENTER`, `crates/larp-hle/src/vehicle.rs`):
+  TrustNo1, GPL-3.0) as `mouselook.rs` and `menumouse.rs` already carry for `bindings.ini`. The puzzle drag
+  (`left_stick_drag` / `right_stick_drag`, `stick_drag_range`; `crates/larp-hle/src/modules/gameinput/stickdrag.rs`),
+  `walk` / `walk_scale` and the keypad's `NumAdd` / `NumSubtract` key names after larpcity/larp's
+  `modules/gameinput/mouse.rs` (release/v1.3.0, f2d29fea, GPL-3.0-or-later), and its Classic PC layout written as
+  this reader's sections (`binds/larpcity_classic.txt`). The vehicle camera's auto-centre hold (`LARP_VEHICLE_AUTO_CENTER`, `crates/larp-hle/src/vehicle.rs`):
   reduced from gamingwithhomie's `vehicle.rs` (cb4b72167 by r32601366, the 1.5 s `auto` mode 449414335 by greedtv92),
   itself from Darner.
 
