@@ -1381,6 +1381,18 @@ against it); a run whose game gives another value than its console's warns once.
   values from outside a loop moved to the block that enters it; no memory read and no division moves) and 512 (`x-x`,
   `x^x`, constants of the same operation in a row, a select tested again). Part of the shader cache's key: turning it
   on translates every shader again (SomeRandomGame f15bdec).
+- `LARP_TABLE_HOIST` (on; this fork's own, 11-dec-2026; `=0` off, `=2` the cautious form): a clean-up pass of the
+  translator (pass bit 2048): the reads of the host's own tables (a view table's list of slots `t252`, the views'
+  shifts `t253` and strides `t255`) at the same place, made the same way in sibling blocks (each guarded access of the
+  console code has its own block, so the same descriptor's list word was read again in each), are made once at the
+  end of the lowest block above them all, with the arithmetic that makes their place; the others take that one.
+  Exact: the host does not change those tables while a program runs and the place is the same value on every path.
+  A read so moved may run on a path where it did not (the list's view bounds it, the shifts and strides are read at a
+  slot clamped below their length). In the 14 measured programs (the atlas's 7 most expensive translated ones and the
+  8 pixel programs of the driver harness) the table reads go from 1,036 to 497 (none read twice) and the driver's code (RTX 5080,
+  `GetCachedBlob`) from 1,812,944 to 1,794,944 bytes (-1.0 %; one program +2.7 %). `=2` (pass bit 4096 as well) moves
+  a read only where every path on meets one of them (no path runs a read it did not): 1,036 to 984. Part of the
+  shader cache's key: changing it translates every shader again.
 - `LARP_SWEEP_BEHIND=1` (off; 1.3): with the present sent ahead, the sweep of idle host copies runs with flights in
   the air instead of settling every flight every 5 s for it (a long frame each time). What it lets go of is named by
   no list or slot and is retired behind the running submissions (SomeRandomGame 8dbf8b5).
