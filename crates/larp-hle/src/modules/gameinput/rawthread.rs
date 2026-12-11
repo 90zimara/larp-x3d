@@ -68,6 +68,11 @@ pub(crate) fn take_over() -> bool {
     true
 }
 
+/// The thread's window while it has the mouse, else 0 (`crate::mousediag`'s probe).
+pub(crate) fn sink_window() -> usize {
+    if OWNS.load(Ordering::Acquire) { SINK.load(Ordering::Acquire) } else { 0 }
+}
+
 /// Registers the mouse's raw input for `hwnd` (the thread's window), in the background too.
 fn register(hwnd: HWND) -> bool {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
@@ -108,6 +113,10 @@ fn fan_out(dx: i32, dy: i32) {
 }
 
 unsafe extern "system" fn sink(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
+    // `LARP_MOUSE_DIAG`'s probe (its own message), and the packets' times.
+    if crate::mousediag::thread_message(message, lparam) {
+        return 0;
+    }
     match message {
         wm::WM_INPUT => {
             // The quiet watch's clock, as the game window's `WM_INPUT` set it.

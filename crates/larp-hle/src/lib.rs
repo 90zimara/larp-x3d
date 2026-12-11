@@ -41,6 +41,8 @@ pub mod joinwake;
 /// `LARP_KEEP_AWAKE=1`: the screen on and the PC awake while the game runs (DILIH port, 1.3).
 pub mod keepawake;
 pub mod modules;
+/// `LARP_MOUSE_DIAG=1`: how the mouse's counts reach the look, a line every 5 s.
+pub mod mousediag;
 pub mod mouselook;
 pub mod native;
 pub mod native_input;

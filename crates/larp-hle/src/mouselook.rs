@@ -209,6 +209,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     unsafe { *slot = ret };
     LOOK_BLOCK.store(block, Ordering::Relaxed);
     LOOK_RUNS.fetch_add(1, Ordering::Relaxed);
+    diag_look(block as usize);
     let (dx, dy) = take_delta(block as usize);
     if dx == 0 && dy == 0 {
         return;
@@ -309,12 +310,22 @@ pub fn feed(dx: i32, dy: i32) -> bool {
     // The menus and the wheel as the input poll last read them ([`refresh_ui_state`]): this runs
     // for every raw mouse packet (1000-8000 a second, in bursts), and their reads walk the pause
     // globals and the HUD table.
-    if !installed()
-        || crate::modules::gameinput::f10_open()
-        || !look_live(LAST_LOOK_US.load(Ordering::Relaxed), now_us())
-        || menu_now()
-        || wheel_now()
-    {
+    if !installed() {
+        return false;
+    }
+    let to_stick = if crate::modules::gameinput::f10_open() {
+        Some(crate::mousediag::Fed::F10)
+    } else if !look_live(LAST_LOOK_US.load(Ordering::Relaxed), now_us()) {
+        Some(crate::mousediag::Fed::Stale)
+    } else if menu_now() {
+        Some(crate::mousediag::Fed::Menu)
+    } else if wheel_now() {
+        Some(crate::mousediag::Fed::Wheel)
+    } else {
+        None
+    };
+    crate::mousediag::fed(to_stick.unwrap_or(crate::mousediag::Fed::Look), dx, dy);
+    if to_stick.is_some() {
         return false;
     }
     CAPTURED.store(true, Ordering::Relaxed);
@@ -385,13 +396,38 @@ fn take_delta(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     if !CAPTURED.load(Ordering::Relaxed) || wheel_now() || !take_live(last, now) {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        let (dx, dy) = (RAW_DX.swap(0, Ordering::Relaxed), RAW_DY.swap(0, Ordering::Relaxed));
+        crate::mousediag::taken(dx, dy, true);
         return (0, 0);
     }
     let engine = engine_ms();
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    latch.hand_out(block, now, engine, || (RAW_DX.swap(0, Ordering::AcqRel), RAW_DY.swap(0, Ordering::AcqRel)))
+    latch.hand_out(block, now, engine, || {
+        let (dx, dy) = (RAW_DX.swap(0, Ordering::AcqRel), RAW_DY.swap(0, Ordering::AcqRel));
+        crate::mousediag::taken(dx, dy, false);
+        (dx, dy)
+    })
+}
+
+/// `LARP_MOUSE_DIAG`: a run of the look on `block` for `crate::mousediag`, fresh unless a second
+/// camera in the engine tick of the last fresh one ([`same_tick`]), with the block's zoom scales.
+fn diag_look(block: usize) {
+    if !crate::mousediag::on() {
+        return;
+    }
+    static LAST: std::sync::Mutex<(usize, u64, u32)> = std::sync::Mutex::new((0, 0, 0));
+    let (now, engine) = (now_us(), engine_ms());
+    let fresh = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = !same_tick(block, last.0, engine, last.2, now.saturating_sub(last.1));
+        if fresh {
+            *last = (block, now, engine);
+        }
+        fresh
+    };
+    // SAFETY: the live look block the look just filled.
+    let zoom = |at: usize| unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
+    crate::mousediag::on_look(fresh, zoom(0x20), zoom(0x30));
 }
 
 /// The title's menus or pause ([`menu_or_paused`] is some) and its weapon wheel
@@ -1619,6 +1655,76 @@ mod tests {
         let mut l = Latch::new();
         hand(&mut l, orbit, 100_000, 5_000, (7, 0), &mut takes);
         assert_eq!(hand(&mut l, first, 145_000, 5_000, (2, 0), &mut takes), (2, 0));
+    }
+
+    /// A steady hand on a 1000 Hz mouse, one count a millisecond for `ms` ms, read as each packet
+    /// comes (`read_at(t)` the ms a packet sent at `t` reaches the counts), and the looks at the
+    /// times `looks` (ms; a second camera 6 ms after each in the same engine tick): the counts each
+    /// fresh look took, and what the second cameras got.
+    fn steady_hand(ms: u64, looks: &[u64], read_at: impl Fn(u64) -> u64) -> (Vec<i32>, Vec<i32>) {
+        let (orbit, first) = (0x1000, 0x2000);
+        let mut l = Latch::new();
+        let mut gathered = 0i32;
+        let mut read = 0u64;
+        let (mut fresh, mut second) = (Vec::new(), Vec::new());
+        for (i, &at) in looks.iter().enumerate() {
+            // The packets read by now: sent at `t` < `ms`, read at or before this look.
+            let upto = (read..ms).take_while(|&t| read_at(t) <= at).count() as u64;
+            gathered += upto as i32;
+            read += upto;
+            let engine = 5_000 + i as u32 * 33;
+            fresh.push(l.hand_out(orbit, at * 1_000, engine, || (std::mem::take(&mut gathered), 0)).0);
+            second.push(l.hand_out(first, (at + 6) * 1_000, engine, || (std::mem::take(&mut gathered), 0)).0);
+        }
+        (fresh, second)
+    }
+
+    #[test]
+    fn small_moves_reach_the_look_whole_and_in_step() {
+        // 30-36 fps, uneven frames; one count a millisecond (a slow aim in a scope).
+        let looks: Vec<u64> = [0u64, 33, 61, 97, 128, 162, 190, 226, 259, 288, 322, 355]
+            .iter()
+            .map(|t| t + 40)
+            .collect();
+        let ms = *looks.last().unwrap() + 1;
+        // Read as they come (the raw input thread): each look takes the counts of its own frame.
+        let (fresh, second) = steady_hand(ms, &looks, |t| t);
+        assert_eq!(fresh.iter().sum::<i32>() as u64, ms, "every count, once");
+        assert_eq!(second, fresh, "the second camera of a tick turns by the same counts");
+        for (i, w) in looks.windows(2).enumerate() {
+            assert_eq!(fresh[i + 1] as u64, w[1] - w[0], "look {} gets its own frame's motion", i + 1);
+        }
+        // The turn they make: full resolution, linear in the counts and the zoom (a scope at 0.1):
+        // one count in a scope turns a tenth of one on foot, and the looks add up to the whole.
+        let s = DEFAULT_SENS;
+        let scope = (0.1, 0.1);
+        let turned: f32 = fresh.iter().map(|&c| look_delta(c, 0, s, scope, false).0).sum();
+        assert!((turned - (-(ms as f32) * s * 0.1)).abs() < 1e-6, "{turned}");
+        assert_eq!(look_delta(1, 0, s, scope, false).0, -s * 0.1);
+        for (i, w) in looks.windows(2).enumerate() {
+            let per_ms = look_delta(fresh[i + 1], 0, s, scope, false).0 / (w[1] - w[0]) as f32;
+            assert!((per_ms - (-s * 0.1)).abs() < 1e-9, "a steady turn per ms in every frame");
+        }
+    }
+
+    #[test]
+    fn packets_that_wait_for_a_message_loop_out_of_step_reach_the_look_in_pieces() {
+        // The cause, modelled: the game window's packets are read when the title's message loop
+        // runs, here every 33 ms at another moment than the look (a frame that slipped puts two
+        // loops in one look, the next none). The total arrives, but frames get 0 or 2x.
+        let looks: Vec<u64> = [0u64, 33, 61, 97, 128, 162, 190, 226, 259, 288, 322, 355]
+            .iter()
+            .map(|t| t + 40)
+            .collect();
+        let ms = *looks.last().unwrap() + 1;
+        // The loop at 35 ms and every 33 ms after: a packet is read at the first loop after it.
+        let pump = |t: u64| if t < 35 { 35 } else { 35 + 33 * ((t - 35) / 33 + 1) };
+        let (fresh, _) = steady_hand(ms, &looks, pump);
+        let steady: Vec<i32> = looks.windows(2).map(|w| (w[1] - w[0]) as i32).collect();
+        let off: i32 = fresh[1..].iter().zip(&steady).map(|(a, b)| (a - b).abs()).sum();
+        assert!(fresh[1..].contains(&0), "a look with none: {fresh:?}");
+        assert!(fresh[1..].contains(&66), "and one with two frames' worth: {fresh:?}");
+        assert!(off * 4 > steady.iter().sum::<i32>(), "much of the motion in another frame: {fresh:?}");
     }
 
     #[test]
