@@ -39,6 +39,7 @@ pub(crate) mod menumouse;
 pub(crate) mod mnk;
 mod mouse;
 mod padcursor;
+mod stickdrag;
 pub(crate) mod rawthread;
 pub(crate) use mnk::aim_settings;
 pub(crate) use mouse::{direct_aim, look_scale, mouse_captured, native_bindings_text, set_mouse_sens, setting};

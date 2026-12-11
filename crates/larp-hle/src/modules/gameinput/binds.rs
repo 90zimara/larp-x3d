@@ -70,6 +70,10 @@ pub(super) enum Out {
     /// Walking slowly while held: the left stick shortened to [`Binds::walk_scale`] (larpcity's
     /// `walk`, release/v1.3.0 f2d29fea).
     Walk,
+    /// The puzzle drag while held: the mouse places the left / right stick (`stickdrag`,
+    /// larpcity's `left_stick_drag` / `right_stick_drag`).
+    LeftDrag,
+    RightDrag,
     /// Known to the keymap; no pad input of this game is known for it yet.
     Nothing,
 }
@@ -222,6 +226,10 @@ const GENERAL: &[Action] = &[
     a(&["pad_menu"], P(MENU)),
     a(&["pad_lt"], LT),
     a(&["pad_rt"], RT),
+    // Held: the mouse places that stick, which stays where it leaves it (puzzles; larpcity's Classic PC
+    // profile: Mouse4, and R or Mouse5 where a puzzle shows the R stick). Unbound in the keymap.
+    a(&["left_stick_drag"], Out::LeftDrag),
+    a(&["right_stick_drag"], Out::RightDrag),
 ];
 const FOOT: &[Action] = &[
     a(&["move_forward", "move_up"], ls(Up)),
@@ -813,6 +821,7 @@ const SETTINGS: &[&str] = &[
     "vehicle_sensitivity",
     "aircraft_sensitivity",
     "walk_scale",
+    "stick_drag_range",
 ];
 
 impl Binds {
@@ -1071,6 +1080,8 @@ pub(super) struct Pressed {
     pub(super) right: [f32; 2],
     /// A `walk` key is held: the left stick is shortened (already, in `left`).
     pub(super) walk: bool,
+    /// The puzzle drag's keys held: left, right (the mouse places that stick: `mouse.rs`).
+    pub(super) drag: [bool; 2],
 }
 
 /// One binding's state between polls.
@@ -1285,6 +1296,8 @@ impl State {
                 Out::LeftStick(dir) => stick(&mut out.left, dir),
                 Out::RightStick(dir) => stick(&mut out.right, dir),
                 Out::Walk => out.walk = true,
+                Out::LeftDrag => out.drag[0] = true,
+                Out::RightDrag => out.drag[1] = true,
                 Out::MiniGame | Nothing => {}
             }
         }
@@ -2018,6 +2031,23 @@ dpad_right = Right
         assert_eq!(binds("[mouse]\nwalk_scale = 3\n").walk_scale, 0.95);
         assert_eq!(binds("walk_scale = 0.05\n").walk_scale, 0.1);
         assert_eq!(walk_stick([0.0, 0.0], 0.4), [0.0, 0.0]);
+    }
+
+    /// larpcity's puzzle drag keys: [general]'s, held in every situation (a section's own key wins), pressing
+    /// no pad input of their own.
+    #[test]
+    fn the_drag_keys_say_which_stick() {
+        let t = Instant::now();
+        let b = binds("[general]\nleft_stick_drag = Mouse4\nright_stick_drag = R, Mouse5\n[foot]\nreload = B\n[mouse]\nstick_drag_range = 800\n");
+        let p = at(&b, &mut State::new(), Ctx::Foot, &["R"], t);
+        assert_eq!(p, Pressed { drag: [false, true], ..Pressed::default() }, "R, no longer reload's (X) nor the radio's");
+        // A section's own key wins: the keymap's [foot] reload is R.
+        let own = binds("[general]\nright_stick_drag = R\n");
+        assert_eq!(at(&own, &mut State::new(), Ctx::Foot, &["R"], t).buttons, X);
+        assert_eq!(at(&b, &mut State::new(), Ctx::Minigame, &["Mouse4"], t).drag, [true, false]);
+        assert_eq!(at(&b, &mut State::new(), Ctx::Vehicle, &["Mouse5", "Mouse4"], t).drag, [true, true]);
+        // The keymap binds none.
+        assert_eq!(at(&binds(""), &mut State::new(), Ctx::Foot, &["Mouse4", "Mouse5"], t).drag, [false, false]);
     }
 
     /// A player's controls.ini on disk (`LARP_CHECK_CONTROLS_INI`, its path) reads whole: none of its

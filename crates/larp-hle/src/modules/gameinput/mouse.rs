@@ -593,6 +593,17 @@ fn bound_keys_of(b: &Binds, ctx: binds::Ctx) -> Vec<(larp_core::pad::PadControl,
 /// `point` or `hold`, the weapon wheel's and minigames' by default).
 static MOUSE_IS_STICK: AtomicBool = AtomicBool::new(false);
 
+/// A puzzle drag key was held at the last poll (`left_stick_drag`, `right_stick_drag`): the mouse
+/// places that stick, not the camera ([`super::stickdrag`]).
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+static DRAG: std::sync::Mutex<super::stickdrag::Drag> = std::sync::Mutex::new(super::stickdrag::Drag::new());
+
+/// `stick_drag_range` (controls.ini, else `LARP_STICK_DRAG_RANGE`): mouse counts to a full stick.
+fn drag_range() -> f32 {
+    static RANGE: OnceLock<f32> = OnceLock::new();
+    *RANGE.get_or_init(|| super::stickdrag::range(setting("stick_drag_range", "LARP_STICK_DRAG_RANGE").as_deref()))
+}
+
 /// The situation the title is in, as far as it can be read (`binds::Ctx`): its menus,
 /// pause and map; the weapon wheel; driving, flying or cycling (`crate::vehicle::seat_kind`);
 /// else on foot. Not told apart (no signal for them in our code or the forks'): the phone,
@@ -1007,7 +1018,7 @@ fn captured_motion(dx: i32, dy: i32) {
     }
     // Relative motion only: the title's look takes it 1:1 where it can
     // (Alt held keeps it on the stick, for mini-games that read the stick).
-    if alt_held() || MOUSE_IS_STICK.load(Ordering::Relaxed) || !crate::mouselook::feed(dx, dy) {
+    if alt_held() || MOUSE_IS_STICK.load(Ordering::Relaxed) || DRAGGING.load(Ordering::Relaxed) || !crate::mouselook::feed(dx, dy) {
         RAW_DX.fetch_add(dx, Ordering::Relaxed);
         RAW_DY.fetch_add(dy, Ordering::Relaxed);
     }
@@ -1167,6 +1178,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let mut ry = (dy * scale * y_sign).clamp(-1.0, 1.0);
 
+    // The puzzle drag (captured only: on the map the mouse is the map's): the mouse places that stick.
+    let held = if CAPTURED.load(Ordering::Relaxed) { pressed.drag } else { [false; 2] };
+    if held != [false; 2] && !DRAGGING.swap(true, Ordering::Relaxed) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(range = drag_range(), "controls.ini: puzzle drag: the mouse places the stick while its key is held"));
+    }
+    DRAGGING.store(held != [false; 2], Ordering::Relaxed);
+    let [left_drag, right_drag] =
+        DRAG.lock().unwrap_or_else(|e| e.into_inner()).advance(held, dx, dy, drag_range(), INVERT_Y.load(Ordering::Relaxed));
+    if let Some([x, y]) = right_drag {
+        (rx, ry) = (x, y);
+    } else if left_drag.is_some() {
+        (rx, ry) = (0.0, 0.0);
+    }
+    let [left_x, left_y] = left_drag.unwrap_or(pressed.left);
+
     // Keys bound to the right stick while the mouse is still.
     if rx == 0.0 {
         rx = pressed.right[0];
@@ -1186,8 +1213,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons: pressed.buttons | map.buttons,
         left_trigger: pressed.left_trigger.max(map.left_trigger),
         right_trigger: pressed.right_trigger.max(map.right_trigger),
-        left_x: pressed.left[0],
-        left_y: pressed.left[1],
+        left_x,
+        left_y,
         right_x: rx,
         right_y: ry,
     };

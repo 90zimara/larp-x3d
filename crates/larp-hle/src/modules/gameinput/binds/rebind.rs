@@ -234,6 +234,8 @@ fn out_text(out: Out) -> String {
         Out::RightStick(d) => stick("right", d),
         Out::MiniGame => "[minigame] on or off".into(),
         Out::Walk => "walk (the left stick shortened)".into(),
+        Out::LeftDrag => "the left stick follows the mouse".into(),
+        Out::RightDrag => "the right stick follows the mouse".into(),
         Out::Nothing => "no pad input known yet".into(),
     }
 }
