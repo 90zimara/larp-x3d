@@ -934,4 +934,6 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
   at the menu (`LARP_PIPELINE_COMMIT_GUARD`; `pipeline/make.rs` `wait_for_memory`), which GIMZZY took from
   skuza-oss/vodka 5120b1b (#129) and vodka 0.5.4 (#239); a panic in a pipeline make caught (`LARP_MAKE_PANIC_GUARD`;
   `pipeline/make.rs` `make_on_worker`, GIMZZY's `make_guarded` after Legend 9439cdb); the driver's disk cache opened
-  at the menu (`LARP_DRIVER_CACHE_OPEN`; `pipeline/blobs.rs` `open_driver_cache`, ours only before the world is in).
+  at the menu (`LARP_DRIVER_CACHE_OPEN`; `pipeline/blobs.rs` `open_driver_cache`, ours only before the world is in);
+  the lists' indirect budget placed in a standing heap (`LARP_SMALL_BUFFERS_PLACED`; `host.rs` `make_card_budget`,
+  GIMZZY's `Host::uav_piece` after Nerr 5.2 / koolaid).

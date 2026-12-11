@@ -11698,8 +11698,34 @@ impl HostList {
     /// them itself (`WriteBufferImmediate`). The clamp charges them with
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
+    ///
+    /// `LARP_SMALL_BUFFERS_PLACED` (on unless `=0`): a piece of a heap that
+    /// stays (`crate::heaps`) instead of a committed buffer of its own, whose
+    /// creation now and then held the calling thread for tens of ms (from
+    /// GIMZZY's larp V4.7 `Host::uav_piece`, after Nerr 5.2 / koolaid,
+    /// GPL-3.0-or-later). A piece is not zeroed as a committed buffer is: the
+    /// words read (0 to 9) are zeroed in the list before its first clamp
+    /// ([`HostList::zero_card_budget`]) and copied out from there
+    /// ([`HostList::card_budget_out`]), so nothing reads what it held before.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        static PLACED: OnceLock<bool> = OnceLock::new();
+        let host = host()?;
+        let placed = if *PLACED.get_or_init(|| crate::switch_on("LARP_SMALL_BUFFERS_PLACED")) {
+            crate::heaps::buffer(
+                &host.device,
+                crate::heaps::Kind::Card,
+                Pool::Bind,
+                256,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        } else {
+            None
+        };
+        let buffer = match placed {
+            Some(buffer) => buffer,
+            None => host.uav_buffer(Pool::Bind, 256)?,
+        };
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
