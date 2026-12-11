@@ -33,7 +33,7 @@ mod halves;
 /// Translation levers behind `LARP_*` switches, a child module likewise.
 #[path = "levers.rs"]
 mod levers;
-pub(super) use levers::fork_line;
+pub(super) use levers::{fork_line, shift_fold_on};
 /// Analyses of lanes and waves made before lowering, a child module likewise.
 #[path = "lanes.rs"]
 mod lanes;
@@ -9102,11 +9102,10 @@ impl<'a> Lower<'a> {
     /// sum passes 2^32. An offset of 2^32 - 4, say (an element below index
     /// 0), lies outside the console's view and outside the host's, and must
     /// not wrap onto the bytes the host's view has before the console's.
+    ///
+    /// (`Shader::shifted_offset`; a raw access at it takes `LARP_SHIFT_FOLD`'s offset.)
     fn shifted(&mut self, off: V, shift: V) -> V {
-        let c = self.cur;
-        let biased = self.s.m.bin(c, Bin::Add, off, shift);
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
-        self.s.m.select(c, wrapped, off, biased)
+        self.s.shifted_offset(self.cur, off, shift)
     }
 
     /// The heap index of a descriptor that may differ between lanes,

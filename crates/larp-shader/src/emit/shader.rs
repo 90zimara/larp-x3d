@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Md, Module, Ty, V, pred};
 use super::container::{self, Binding, Psv, SigElement};
 
 #[cfg(test)]
@@ -113,6 +113,13 @@ pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
 /// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
 /// translation keeps the byte offset of every raw load below 2^31 - 64.
 pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
+
+/// The last byte offset a raw access takes ([`Shader::op`] clamps every one to it).
+pub const RAW_LAST: u32 = 0x7fff_ffc0;
+
+// Every shift the host writes (an offset in the heap view among them) is at or below
+// [`RAW_LAST`]: what `LARP_SHIFT_FOLD`'s offset needs to be the old one ([`shift_fold`]).
+const _: () = assert!(CONSTANTS_REACH <= RAW_LAST as u64);
 
 /// The view-heap slot of the raw view of the title memory the card reads
 /// in place (the title's graphics heap), which a table's constants are
@@ -355,6 +362,10 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// The offsets [`Shader::shifted_offset`] made (the pick of `off + shift`, or `off`
+    /// where the sum wraps), with their `off` and `shift`: a raw access at one of them
+    /// takes [`shift_fold`]'s offset instead (`LARP_SHIFT_FOLD`).
+    shifted: std::collections::HashMap<V, (V, V)>,
 }
 
 impl Shader {
@@ -441,7 +452,37 @@ impl Shader {
             lds: None,
             main,
             entry,
+            shifted: std::collections::HashMap::new(),
         }
+    }
+
+    /// The byte offset `off` through a raw view that begins `shift` bytes early, in `block`:
+    /// `off + shift`, or `off` itself where the sum passes 2^32 (`Lower::shifted`). A raw
+    /// access at it ([`Self::op`]) takes [`shift_fold`]'s offset instead where
+    /// `LARP_SHIFT_FOLD` is on; anything else made of it reads this one.
+    pub fn shifted_offset(&mut self, block: usize, off: V, shift: V) -> V {
+        let biased = self.m.bin(block, Bin::Add, off, shift);
+        let wrapped = self.m.cmp(block, pred::IULT, biased, shift);
+        let picked = self.m.select(block, wrapped, off, biased);
+        if super::lower::shift_fold_on() {
+            self.shifted.insert(picked, (off, shift));
+        }
+        picked
+    }
+
+    /// `LARP_SHIFT_FOLD`'s offset for a raw access at `off` through a view that begins
+    /// `shift` bytes early, in `block`: `umin(off, RAW_LAST - s) + s` with
+    /// `s = umin(shift, RAW_LAST)`. At or below [`RAW_LAST`] for every input, so the access
+    /// needs no clamp of its own; for every `off` and every `shift` up to [`RAW_LAST`] the
+    /// same offset as the clamp of [`Self::shifted_offset`]'s ([`shift_fold`]'s proof and
+    /// tests). `s` and `RAW_LAST - s` are the view's, one for all its accesses (`opt::REUSE`).
+    pub(crate) fn shift_fold(&mut self, block: usize, off: V, shift: V) -> V {
+        let i32t = self.t.i32;
+        let last = self.m.i32(RAW_LAST);
+        let s = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[shift, last]);
+        let room = self.m.bin(block, Bin::Sub, last, s);
+        let low = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[off, room]);
+        self.m.bin(block, Bin::Add, low, s)
     }
 
     /// A compute shader written for waves of 64 lanes, rewritten for host waves of 32 whose
@@ -514,11 +555,21 @@ impl Shader {
             // the first coordinate.
             139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { RAW_LAST };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
+                    // (`LARP_SHIFT_FOLD`: an offset moved by its view's shift, clamped with it)
+                    let folded = match self.shifted.get(&args[at]) {
+                        Some(&(off, shift)) if most == RAW_LAST => Some((off, shift)),
+                        _ => None,
+                    };
+                    let v = match folded {
+                        Some((off, shift)) => self.shift_fold(block, off, shift),
+                        None => {
+                            let last = self.m.i32(most);
+                            self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
+                        }
+                    };
                     if args.len() <= bounded_stack.len() {
                         bounded_stack[..args.len()].copy_from_slice(args);
                         bounded_stack[at] = v;
@@ -1438,3 +1489,201 @@ mod salt_tests {
         assert_eq!(super::salted_ident(Some(" run7 ")), "larp salt run7");
     }
 }
+
+/// `LARP_SHIFT_FOLD` ([`Shader::shift_fold`]): the offset of a raw access through a view that
+/// begins `s` bytes early. Before: `umin(off + s < s ? off : off + s, RAW_LAST)` (the sum, its
+/// wrap test, the pick, the access's clamp). After: `umin(off, RAW_LAST - s') + s'`,
+/// `s' = umin(s, RAW_LAST)`.
+///
+/// The same for every `off` when `s <= RAW_LAST` (`L`): then `s' = s` and `L - s` does not
+/// wrap.
+/// - `off < L - s`: `off + s < L < 2^32`, no wrap: before `off + s`, after `off + s`.
+/// - `off >= L - s`, the sum not wrapping: `off + s >= L`, before `L`; after `(L - s) + s = L`.
+/// - the sum wrapping: `off >= 2^32 - s > L - s` (as `L < 2^32`), before `umin(off, L)`,
+///   which is `L` since `off >= 2^32 - s >= 2^32 - L > L` (`L < 2^31`); after `L`.
+///
+/// Every shift the host writes is at or below `L`: a raw view's 0 to 15 bytes
+/// (`larp-gpu` `descriptor/host.rs`, `start % 16`), `SHIFT_STRUCTURE`, and an offset in the
+/// heap view below [`CONSTANTS_REACH`] (`heap_view`'s `within`, the view's length clamped to
+/// the reach). Above `L` (no shift the host writes) the offset is still at most
+/// `(L - L) + L = L`: no access goes past the clamp.
+#[cfg(test)]
+mod shift_fold {
+    use super::{CONSTANTS_REACH, RAW_LAST};
+
+    const L: u32 = RAW_LAST;
+
+    fn before(off: u32, s: u32) -> u32 {
+        let sum = off.wrapping_add(s);
+        let picked = if sum < s { off } else { sum };
+        picked.min(L)
+    }
+
+    fn after(off: u32, s: u32) -> u32 {
+        let s = s.min(L);
+        off.min(L - s) + s
+    }
+
+    /// The shifts the host writes, and the edges of the range.
+    fn shifts() -> Vec<u32> {
+        let mut v: Vec<u32> = (0..=16).chain([0x80, 0x100, 0xFFF0, 0x1_0000]).collect();
+        v.extend((0..64u32).map(|k| ((CONSTANTS_REACH as u32) / 64 * k) & !15));
+        v.extend([CONSTANTS_REACH as u32 - 16, CONSTANTS_REACH as u32, L - 64, L - 1, L]);
+        v
+    }
+
+    /// `off` at every edge of either form for `s`, and a stride over the rest.
+    fn offsets(s: u32) -> Vec<u32> {
+        let mut v = Vec::new();
+        for edge in [0u32, L.wrapping_sub(s), L, 0u32.wrapping_sub(s), u32::MAX, 0x8000_0000] {
+            for d in 0..8u32 {
+                v.push(edge.wrapping_add(d));
+                v.push(edge.wrapping_sub(d));
+            }
+        }
+        v.extend((0..1u64 << 20).map(|k| (k * 4093 + u64::from(s)) as u32));
+        v
+    }
+
+    #[test]
+    fn the_fold_is_the_clamp_of_the_shifted_offset() {
+        for s in shifts() {
+            for off in offsets(s) {
+                assert_eq!(after(off, s), before(off, s), "off {off:#x} shift {s:#x}");
+            }
+        }
+    }
+
+    /// A shift past `RAW_LAST` (none the host writes) still leaves every offset at or below it.
+    #[test]
+    fn no_offset_passes_the_clamp_whatever_the_shift() {
+        for s in [L + 1, 0x8000_0000, 0x8000_0040, 0xFFFF_FFF0, u32::MAX] {
+            for off in offsets(s) {
+                assert!(after(off, s) <= L, "off {off:#x} shift {s:#x}");
+            }
+        }
+    }
+
+    /// Every `off` for the shifts the host writes most: `cargo test --release -p larp-shader
+    /// -- --ignored every_offset_folds`.
+    #[test]
+    #[ignore = "2^32 offsets a shift; run with --release"]
+    fn every_offset_folds() {
+        let all = [0, 4, 8, 12, 15, 0x80, CONSTANTS_REACH as u32, L];
+        std::thread::scope(|t| {
+            for s in all {
+                t.spawn(move || {
+                    for off in 0..=u32::MAX {
+                        assert_eq!(after(off, s), before(off, s), "off {off:#x} shift {s:#x}");
+                    }
+                });
+            }
+        });
+    }
+
+    /// With `LARP_SHIFT_FOLD` on (the default), an access at a shifted offset takes the
+    /// fold: no wrap test, no pick, and the access's own clamp left out.
+    #[test]
+    fn a_shifted_access_takes_the_fold() {
+        if !crate::emit::lower::shift_fold_on() {
+            return;
+        }
+        let mut s = super::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h = s.root_srv_handle(0);
+        let i32t = s.t.i32;
+        let (off, shift) = (s.m.undef(i32t), s.m.undef(i32t));
+        let picked = s.shifted_offset(b, off, shift);
+        let before = s.m.inst_count();
+        let (iu, mask, four) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+        let ((), names) = super::recording(|| {
+            s.op(b, "rawBufferLoad.f32", super::Attr::ReadOnly, s.t.res_ret, 139, &[h, picked, iu, mask, four]);
+        });
+        // umin(shift, L), L - s, umin(off, L - s), + s, the load: no clamp of the sum.
+        assert_eq!(s.m.inst_count() - before, 5, "{names:?}");
+        assert_eq!(names.iter().filter(|n| *n == "binary.i32").count(), 2, "{names:?}");
+    }
+
+    /// The fold and the old offset on the card, every `off` (256 batches of 2^24 threads) for
+    /// shifts the host writes and the edges: integer operations only, which D3D fixes; this
+    /// checks the emitted code, as `the_fold_is_the_clamp_of_the_shifted_offset` the model.
+    #[cfg(windows)]
+    #[test]
+    fn every_offset_folds_on_the_card() {
+        use crate::emit::bitcode::{Term, pred};
+        use crate::emit::host::{GPU_TEST_LOCK, Host};
+        let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var("LARP_WARP").is_ok_and(|v| v == "1") {
+            eprintln!("every_offset_folds_on_the_card: WARP asked; skipped");
+            return;
+        }
+        let host = match Host::new() {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("every_offset_folds_on_the_card: no hardware SM 6.6 device ({e}); skipped");
+                return;
+            }
+        };
+        // (The last run, the sum without its clamp, must differ: the sweep sees a difference.)
+        let runs = [0u32, 4, 12, 0x80, CONSTANTS_REACH as u32, L].map(|s| (s, false)).into_iter().chain([(0x80, true)]);
+        for (shift, control) in runs {
+            let mut s = super::Shader::new(false);
+            s.threads = Some([256, 1, 1]);
+            s.user_data = 4;
+            let b = s.entry;
+            let (i32t, zero) = (s.t.i32, s.m.i32(0));
+            let h_ud = s.user_data_handle();
+            let h_out = s.root_uav_handle(0);
+            let row = s.op(b, "cbufferLoadLegacy.i32", super::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h_ud, zero]);
+            let batch = s.m.extract(b, row, 0);
+            let (c0, c1) = (s.m.i32(0), s.m.i32(1));
+            let tx = s.op(b, "threadId.i32", super::Attr::ReadNone, i32t, 93, &[c0]);
+            let ty = s.op(b, "threadId.i32", super::Attr::ReadNone, i32t, 93, &[c1]);
+            let (k16, k24) = (s.m.i32(16), s.m.i32(24));
+            let hi = s.m.bin(b, super::Bin::Shl, ty, k16);
+            let top = s.m.bin(b, super::Bin::Shl, batch, k24);
+            let off = s.m.bin(b, super::Bin::Or, tx, hi);
+            let off = s.m.bin(b, super::Bin::Or, off, top);
+            // (the shift from the user data, so the card's compiler sees no constant)
+            let k = s.m.extract(b, row, 1);
+            let sh = s.m.i32(shift);
+            let sh = s.m.bin(b, super::Bin::Or, k, sh);
+            let sum = s.m.bin(b, super::Bin::Add, off, sh);
+            let wrapped = s.m.cmp(b, pred::IULT, sum, sh);
+            let picked = s.m.select(b, wrapped, off, sum);
+            let last = s.m.i32(L);
+            let old = s.op(b, "binary.i32", super::Attr::ReadNone, i32t, 40, &[picked, last]);
+            let new = if control { s.m.bin(b, super::Bin::Add, off, sh) } else { s.shift_fold(b, off, sh) };
+            let bad = s.m.cmp(b, pred::NE, old, new);
+            let (count, done) = (s.m.new_block(), s.m.new_block());
+            s.m.terminate(b, Term::CondBr(bad, count, done));
+            let undef = s.m.undef(i32t);
+            let one = s.m.i32(1);
+            let slot = s.op(count, "atomicBinOp.i32", super::Attr::NoUnwind, i32t, 78, &[h_out, c0, zero, undef, undef, one]);
+            let first = s.m.cmp(count, pred::EQ, slot, zero);
+            let keep = s.m.new_block();
+            s.m.terminate(count, Term::CondBr(first, keep, done));
+            let (k16b, mask, four) = (s.m.i32(16), s.m.i8(0xF), s.m.i32(4));
+            s.op(keep, "rawBufferStore.i32", super::Attr::NoUnwind, s.t.void, 140, &[h_out, k16b, undef, off, old, new, zero, mask, four]);
+            s.m.terminate(keep, Term::Br(done));
+            s.m.terminate(done, Term::Ret);
+            let program = crate::emit::f16native::card::program(s.finish());
+            let start = std::time::Instant::now();
+            let words = crate::emit::f16native::card::run(&host, &program, 256, [256, 256], 64);
+            if control {
+                eprintln!("control (shift {shift:#x}, no clamp): {} offsets differ", words[0]);
+                assert!(words[0] > 0, "the sweep saw no difference where there is one");
+                continue;
+            }
+            eprintln!(
+                "shift {shift:#x}: {} offsets differ ({} ms){}",
+                words[0],
+                start.elapsed().as_millis(),
+                if words[0] > 0 { format!("; first off {:#x} old {:#x} new {:#x}", words[4], words[5], words[6]) } else { String::new() }
+            );
+            assert_eq!(words[0], 0, "shift {shift:#x}");
+        }
+    }
+}
+

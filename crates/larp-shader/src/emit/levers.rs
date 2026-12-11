@@ -4,7 +4,8 @@
 //!
 //! This fork (`opt/7800x3d`, for one machine) turns three of them on by default, each off
 //! with `=0`: `LARP_MINMAX_NONZERO`, `LARP_BFE_NATIVE` and `LARP_LEGACY_NEUTRAL` (with a
-//! normal constant only, [`zero_test`]); [`fork_line`] says what is on.
+//! normal constant only, [`zero_test`]), and one of its own, `LARP_SHIFT_FOLD`
+//! ([`shift_fold_on`]); [`fork_line`] says what is on.
 //!
 //! - `LARP_MINMAX_NONZERO`: `max`/`min` of floats without the two-zeros test where one
 //!   operand is a constant that is no zero. Exact.
@@ -129,12 +130,27 @@ fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
 pub(crate) fn fork_line() -> String {
     let say = |on: bool| if on { "on" } else { "off (=0)" };
     format!(
-        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}",
+        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}",
         say(minmax_nonzero_on()),
         say(bfe_native_on()),
         say(legacy_neutral_on()),
-        say(split_lds_fast_on())
+        say(split_lds_fast_on()),
+        say(shift_fold_on())
     )
+}
+
+/// `LARP_SHIFT_FOLD` (this fork's own; on by default, `=0` turns it off): a raw access at an
+/// offset moved by its view's shift (`Lower::shifted`: `off + shift`, or `off` where the sum
+/// passes 2^32) takes the offset already clamped, `umin(off, LAST - s) + s` with
+/// `s = umin(shift, LAST)`, in place of the sum, its wrap test and the access's own clamp to
+/// `LAST` (`Shader::op`): two operations an access where there were four. The same offset
+/// for every `off` and every shift up to `LAST` (`shader::shift_fold`'s tests), which every
+/// shift the host writes is (its views' 0 to 15 bytes, `SHIFT_STRUCTURE`, and offsets in the
+/// heap view below `CONSTANTS_REACH`); for any other shift the offset still stays at or
+/// below `LAST`. Not `LARP_SHIFT_CLAMP` of perf/shader-overhead (held back, `larp-core`'s
+/// `sense.rs`): no clamp is dropped that a value can pass.
+pub(crate) fn shift_fold_on() -> bool {
+    once_on!("LARP_SHIFT_FOLD")
 }
 
 /// `LARP_DXIL_EXACT=1`: see the module comment (one switch with `bitcode::opt::EXACT`).

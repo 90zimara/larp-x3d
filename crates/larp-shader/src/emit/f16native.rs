@@ -653,7 +653,7 @@ mod tests {
 /// the short form's agreement with it on the card closes the loop to the CPU models of
 /// the tests above, `f16_every_f32`).
 #[cfg(all(test, windows))]
-mod card {
+pub(crate) mod card {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::*;
@@ -737,7 +737,7 @@ mod card {
         (program(dxil), half)
     }
 
-    fn program(dxil: Vec<u8>) -> HostShader {
+    pub(crate) fn program(dxil: Vec<u8>) -> HostShader {
         HostShader {
             stage: HwStage::Cs,
             dxil,
@@ -782,7 +782,7 @@ mod card {
 
     /// Runs `program` once per batch (user data 0 = the batch) over `groups`, into a zeroed
     /// buffer of `bytes`, and reads the buffer back.
-    fn run(host: &Host, program: &HostShader, batches: u32, groups: [u32; 2], bytes: u64) -> Vec<u32> {
+    pub(crate) fn run(host: &Host, program: &HostShader, batches: u32, groups: [u32; 2], bytes: u64) -> Vec<u32> {
         let (root, pso) = host.compute_pipeline(program).expect("compute pipeline");
         let device = &host.device;
         // SAFETY: plain D3D12 calls; every buffer lives until the fence is passed.
