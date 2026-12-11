@@ -6,7 +6,8 @@
 //! without a file it is what runs. A user's `controls.ini` wins line by line.
 //!
 //! A line is `action = keys | how`: keys separated by commas (`Ctrl, C`), each a key
-//! (A-Z, 0-9, F1-F24, Num0-Num9, Space, Shift, Ctrl, Alt, Tab, Enter, Esc, Backspace,
+//! (A-Z, 0-9, F1-F24, Num0-Num9, NumAdd, NumSubtract, NumMultiply, NumDivide, NumDecimal,
+//! Space, Shift, Ctrl, Alt, Tab, Enter, Esc, Backspace,
 //! CapsLock, Up/Down/Left/Right, Insert, Delete, Home, End, PgUp, PgDn,
 //! `; = , - . / ` [ \ ] '` or their names Semicolon .. Quote), a mouse button
 //! (Mouse1-Mouse5), a wheel notch (WheelUp, WheelDown) or a combination with Shift,
@@ -710,6 +711,12 @@ pub(super) fn parse_vk(name: &str) -> Option<u8> {
         "END" => 0x23,
         "PGUP" | "PAGEUP" => 0x21,
         "PGDN" | "PAGEDOWN" => 0x22,
+        // The numeric keypad's other keys, by larpcity's names (its flight keys: NUMADD, NUMSUBTRACT).
+        "NUMMULTIPLY" | "MULTIPLY" => 0x6A,
+        "NUMADD" | "ADD" | "NUMPLUS" => 0x6B,
+        "NUMSUBTRACT" | "SUBTRACT" | "NUMMINUS" => 0x6D,
+        "NUMDECIMAL" | "DECIMAL" => 0x6E,
+        "NUMDIVIDE" | "DIVIDE" => 0x6F,
         "SEMICOLON" => 0xBA,
         "EQUALS" => 0xBB,
         "COMMA" => 0xBC,
@@ -1314,6 +1321,9 @@ mod tests {
         assert_eq!(parse_vk("F24"), Some(0x87));
         assert_eq!(parse_vk("Num7"), Some(0x67));
         assert_eq!(parse_vk("F25"), None);
+        // larpcity's flight keys' names for the keypad's + and -.
+        assert_eq!((parse_vk("NUMADD"), parse_vk("NumSubtract"), parse_vk("NumMultiply")), (Some(0x6B), Some(0x6D), Some(0x6A)));
+        assert_eq!((parse_vk("NumDivide"), parse_vk("NumDecimal"), parse_vk("Num10")), (Some(0x6F), Some(0x6E), None));
     }
 
     /// The whole keymap reads, every line into its section's table; the defaults are it.
