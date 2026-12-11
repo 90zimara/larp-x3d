@@ -1961,4 +1961,17 @@ dpad_right = Right
         assert_eq!(native_key(Key { vk: 0xBE, with: 0 }).as_deref(), Some("0xBE"));
         assert_eq!(native_key(Key { vk: 0x63, with: 0 }).as_deref(), Some("Numpad3"));
     }
+
+    /// A player's controls.ini on disk (`LARP_CHECK_CONTROLS_INI`, its path) reads whole: none of its
+    /// lines would be said in the log as `controls.ini: ...` (an action unknown to its section, a key
+    /// or a how this reader does not know, a [mouse] mode). Without the variable there is nothing to check.
+    #[test]
+    fn the_file_named_reads_whole() {
+        let Ok(path) = std::env::var("LARP_CHECK_CONTROLS_INI") else {
+            return;
+        };
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let (_, problems) = Binds::parse(&text);
+        assert!(problems.is_empty(), "{path}: {} lines this reader leaves out:\n{}", problems.len(), problems.join("\n"));
+    }
 }
