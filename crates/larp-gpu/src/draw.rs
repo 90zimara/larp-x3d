@@ -2166,6 +2166,35 @@ fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
     (u64::from(first) + u64::from(count)).checked_mul(stride).is_some_and(|len| len <= size)
 }
 
+/// `LARP_SLOTLESS_SKIP` (on in this build; `0` as before): at a bind through table lists, a
+/// table whose stage takes no entry's word as a view's slot alone (`TablePlan::slot_bits`
+/// empty, not `every_slot`) skips the walk of its list's entries named by their bytes' place,
+/// which can find none to view there (`State::stage_lists`). Asked once.
+fn slotless_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on_by_default("LARP_SLOTLESS_SKIP");
+        tracing::info!(
+            on,
+            "table lists: a stage that takes no entry as a slot alone does not walk its lists' bytes' entries \
+             (LARP_SLOTLESS_SKIP, on by default; 0 as before)"
+        );
+        on
+    })
+}
+
+/// Whether a stage takes the word of its table's entry `k` as a view's slot alone: every entry
+/// (`every_slot`), or entry `k`'s bit of `slot_bits` (`TablePlan`).
+fn takes_slot_alone(every_slot: bool, slot_bits: &[u64], k: u32) -> bool {
+    every_slot || slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+}
+
+/// Whether a stage takes the word of any entry of its table as a view's slot alone
+/// ([`takes_slot_alone`] for some entry).
+fn any_slot_alone(every_slot: bool, slot_bits: &[u64]) -> bool {
+    every_slot || slot_bits.iter().any(|&w| w != 0)
+}
+
 /// Whether a table's list can be built from the list before it: the layout, read now, names the
 /// same entries in the same order (each its index and class), and the list before holds a record
 /// for each (larpcity/larp #3844, "index out of bounds" building a descriptor table after about 30
@@ -5558,11 +5587,19 @@ impl State {
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
             viewed.clear();
-            viewed.extend(built.bytes.iter().filter(|&&k| {
-                let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                (table_plan.every_slot || slot) && reads.has(k)
-            })
-            .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))));
+            // (`LARP_SLOTLESS_SKIP`: a table whose stage takes no entry's word as a slot alone has
+            // none to view, so its list's bytes' slots are not walked.)
+            if any_slot_alone(table_plan.every_slot, &table_plan.slot_bits) || !slotless_skip() {
+                viewed.extend(
+                    built
+                        .bytes
+                        .iter()
+                        .filter(|&&k| takes_slot_alone(table_plan.every_slot, &table_plan.slot_bits, k) && reads.has(k))
+                        .filter_map(|&k| {
+                            Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))
+                        }),
+                );
+            }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -8020,7 +8057,22 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 #[cfg(test)]
 mod table_list_guard_tests {
-    use super::{names_the_same, sized_for, vertices_fit};
+    use super::{any_slot_alone, names_the_same, sized_for, takes_slot_alone, vertices_fit};
+
+    /// `LARP_SLOTLESS_SKIP`: a table with no entry taken as a slot alone has none at any entry,
+    /// and one with any has that one.
+    #[test]
+    fn slotless_tables_take_no_entry_as_a_slot_alone() {
+        for bits in [vec![], vec![0u64], vec![0, 0, 0], vec![1 << 5], vec![0, 1 << 63], vec![0, 0, 3]] {
+            for every in [false, true] {
+                let any = any_slot_alone(every, &bits);
+                let found = (0..256).any(|k| takes_slot_alone(every, &bits, k));
+                assert_eq!(any, found, "bits {bits:x?} every {every}");
+            }
+        }
+        assert!(takes_slot_alone(false, &[0, 1 << 63], 127));
+        assert!(!takes_slot_alone(false, &[0, 1 << 63], 126));
+    }
 
     #[test]
     fn rectangles_vertices_fit_refuses_wrapping_range() {
