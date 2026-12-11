@@ -1176,6 +1176,15 @@ From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). All off by default; each is r
 | `LARP_F16_NATIVE=1` | 16-bit float results narrowed by a shorter instruction sequence that gives the same bits as today's emulation for every input (tests prove it over every half and a sample of floats). Fewer shader instructions; no picture change. Part of the shader cache key. |
 | `LARP_CARD_RESERVE_MB=<1-4096>` | The texture heaps' free-space reserve near the card memory target in MB, in place of a sixteenth of the budget. |
 
+## Memory and stutter ports from GIMZZY V4.6 / V4.7 (cand/estabilidad)
+
+From GIMZZY's larp fork V4.6 and V4.7 (git.gtahub.st/gimzzy/GimzzyLarp, GPL-3.0-or-later; credits in CREDITS.md).
+None changes the picture. Each is read once; `=0` gives the behaviour from before the port.
+
+| Switch | What it does |
+|---|---|
+| `LARP_PIPELINE_COMMIT_GUARD` (on; `=0` off) | While the title is held at its menu and the listed pipelines are made, pipeline workers past the first two wait before taking one while Windows has under 4 GiB of commit or under 2 GiB of physical memory free, until 6 and 3 GiB are free again or the hold ends (vodka #129 and #239, via GIMZZY). Against the memory peak of a first start after the translation changed. Logged when it first holds and when all workers go again (with the time held). |
+
 ## Safe settings
 
 The game never runs on a setting known to break it, or on one that makes no sense (owner, 2026-12-07),

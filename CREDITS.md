@@ -929,3 +929,7 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
   64-128 lanes that never meet run as one wave of 32 in passes, and `v_mbcnt` of the all-ones mask in a mesh shader as
   the lane, with their tests (`LARP_MESH_FOLD`; `bitcode.rs` `fold_mesh_wave32`, `shader.rs` `try_fold_mesh_wave32`,
   `lower/valu.rs`, `buffer_tests.rs`).
+- GIMZZY's larp fork V4.6 and V4.7 (git.gtahub.st/gimzzy/GimzzyLarp, tags `V4.7` 159e75fc49 and the V4.6 merge
+  57f059ed9d, GPL-3.0-or-later), fitted to larp-dilih (branch `cand/estabilidad`): the pipeline workers' memory guard
+  at the menu (`LARP_PIPELINE_COMMIT_GUARD`; `pipeline/make.rs` `wait_for_memory`), which GIMZZY took from
+  skuza-oss/vodka 5120b1b (#129) and vodka 0.5.4 (#239).

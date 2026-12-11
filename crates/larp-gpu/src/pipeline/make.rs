@@ -1865,6 +1865,86 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// What Windows has free of commit and of physical memory, in bytes.
+fn memory_free() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data, its length set before the call.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a valid, sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPageFile, m.ullAvailPhys))
+}
+
+/// [`wait_for_memory`]'s thresholds: commit and physical memory free under
+/// which workers past the first two stop taking pipelines, and what lets them
+/// go again (vodka's: 4 and 6 GiB of commit, 2 and 3 GiB of memory).
+const COMMIT_LOW: u64 = 4 << 30;
+const COMMIT_RESUME: u64 = 6 << 30;
+const PHYS_LOW: u64 = 2 << 30;
+const PHYS_RESUME: u64 = 3 << 30;
+
+/// Whether `free` (commit, physical) is too low for more than two compilers.
+fn memory_low(free: (u64, u64)) -> bool {
+    free.0 < COMMIT_LOW || free.1 < PHYS_LOW
+}
+
+/// Whether `free` (commit, physical) lets the held workers go again.
+fn memory_recovered(free: (u64, u64)) -> bool {
+    free.0 >= COMMIT_RESUME && free.1 >= PHYS_RESUME
+}
+
+/// Workers held by [`wait_for_memory`] now, and their time held in ms since the start.
+static MEMORY_HELD: AtomicUsize = AtomicUsize::new(0);
+static MEMORY_HELD_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_PIPELINE_COMMIT_GUARD` (on unless `=0`). Ported from GIMZZY's larp (V4.6 and V4.7,
+/// `pipeline/make.rs` `wait_for_commit`, GPL-3.0-or-later), which took it from skuza-oss/vodka
+/// 5120b1b (#129, commit) and 0.5.4 (#239, physical memory: a 32 GB PC with commit to spare
+/// still thrashed its page file while the listed pipelines were compiled, the compilers having
+/// taken the physical memory).
+///
+/// While the title is held at its menu and the listed pipelines are made (the first start
+/// after a change of the translation: tens of thousands, 16 compilers at once on an 8-core,
+/// 16-thread PC), workers past the first two wait before they take a pipeline while commit
+/// runs under 4 GiB or physical memory under 2 GiB, until 6 and 3 GiB are free again or the
+/// hold ends. A waiting worker holds no pipeline, so nothing waits on it; the first two go on.
+/// The pipelines made are the same, only fewer at once: the picture does not change.
+fn wait_for_memory(worker: usize) {
+    if worker < 2 || !HOLD.load(Ordering::Relaxed) {
+        return;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch_on("LARP_PIPELINE_COMMIT_GUARD")) {
+        return;
+    }
+    let Some(free) = memory_free().filter(|&free| memory_low(free)) else { return };
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            commit_mb = free.0 >> 20,
+            memory_mb = free.1 >> 20,
+            "host pipeline workers: Windows is low on memory, compiling with two until it recovers \
+             (LARP_PIPELINE_COMMIT_GUARD, said once; the held time is in the line when they go again)"
+        );
+    }
+    let began = Instant::now();
+    MEMORY_HELD.fetch_add(1, Ordering::Relaxed);
+    while HOLD.load(Ordering::Relaxed) && !memory_free().is_some_and(memory_recovered) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let all_ms = MEMORY_HELD_MS.fetch_add(ms, Ordering::Relaxed).saturating_add(ms);
+    if MEMORY_HELD.fetch_sub(1, Ordering::Relaxed) == 1 {
+        let now = memory_free().unwrap_or_default();
+        tracing::info!(
+            held_ms_all_workers = all_ms,
+            commit_mb = now.0 >> 20,
+            memory_mb = now.1 >> 20,
+            "host pipeline workers: memory recovered or the hold ended, all of them compile again"
+        );
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -1884,7 +1964,7 @@ fn workers() -> bool {
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
-            let spawned = builder.spawn(|| {
+            let spawned = builder.spawn(move || {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
                     unsafe {
@@ -1895,6 +1975,8 @@ fn workers() -> bool {
                     crate::cpus::bulk_thread("pipeline makers");
                     meshwarm::worker_started();
                     loop {
+                        // `LARP_PIPELINE_COMMIT_GUARD`: past the first two, none taken while memory is short at the menu.
+                        wait_for_memory(i);
                         let asked = Instant::now();
                         let (p, made_ahead, for_title) = next();
                         crate::cpus::bulk_thread("pipeline makers");
@@ -2169,5 +2251,19 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    /// `LARP_PIPELINE_COMMIT_GUARD`: held on either kind of memory short, let
+    /// go only once both are back (a gap between, so it does not flap).
+    #[test]
+    fn the_memory_guard_holds_on_either_and_lets_go_on_both() {
+        const G: u64 = 1 << 30;
+        assert!(!memory_low((20 * G, 10 * G)));
+        assert!(memory_low((3 * G, 10 * G)), "commit short");
+        assert!(memory_low((20 * G, G)), "physical memory short");
+        assert!(!memory_recovered((5 * G, 10 * G)), "commit between the two");
+        assert!(!memory_recovered((20 * G, 2 * G + G / 2)), "memory between the two");
+        assert!(memory_recovered((6 * G, 3 * G)));
+        assert!(memory_free().is_some_and(|(commit, phys)| commit > 0 && phys > 0));
     }
 }
