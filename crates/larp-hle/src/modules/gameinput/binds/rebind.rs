@@ -112,6 +112,11 @@ pub(crate) fn vk_name(vk: u8) -> Option<String> {
         b'A'..=b'Z' | b'0'..=b'9' => return Some((vk as char).to_string()),
         0x70..=0x87 => return Some(format!("F{}", vk - 0x6F)),
         0x60..=0x69 => return Some(format!("Num{}", vk - 0x60)),
+        0x6A => "NumMultiply",
+        0x6B => "NumAdd",
+        0x6D => "NumSubtract",
+        0x6E => "NumDecimal",
+        0x6F => "NumDivide",
         0x01 => "Mouse1",
         0x02 => "Mouse2",
         0x04 => "Mouse3",
@@ -228,6 +233,9 @@ fn out_text(out: Out) -> String {
         Out::LeftStick(d) => stick("left", d),
         Out::RightStick(d) => stick("right", d),
         Out::MiniGame => "[minigame] on or off".into(),
+        Out::Walk => "walk (the left stick shortened)".into(),
+        Out::LeftDrag => "the left stick follows the mouse".into(),
+        Out::RightDrag => "the right stick follows the mouse".into(),
         Out::Nothing => "no pad input known yet".into(),
     }
 }

@@ -381,6 +381,12 @@ bindings there. When the map closes the mouse moving in the window takes it back
 unchanged. `map_mouse = 0` (or `LARP_MAP_MOUSE=0`, which wins) gives the map the stick as before; with
 `mouse_mode = stick` there is no map mouse.
 
+**Puzzle drag and walking** (`controls.ini` bindings, unbound in the keymap; larpcity's Classic PC keys):
+`left_stick_drag` / `right_stick_drag` ([general]) held, the mouse places that stick and it stays where the
+mouse leaves it (slide, drag, turn and dial puzzles; a puzzle showing the R stick wants the right one), the
+camera still meanwhile; let go, the stick centres. `walk` ([foot]) held shortens the move keys' left stick to
+`walk_scale`. Keypad keys beyond the digits: `NumAdd`, `NumSubtract`, `NumMultiply`, `NumDivide`, `NumDecimal`.
+
 | Setting (`controls.ini`) | Variable | Values |
 |---|---|---|
 | `mouse_mode` | `LARP_MOUSE_MODE` | `direct` (default): 1:1 camera; `stick`: the mouse is the right stick everywhere (before 1.2) |
@@ -390,6 +396,8 @@ unchanged. `map_mouse = 0` (or `LARP_MAP_MOUSE=0`, which wins) gives the map the
 | `aircraft_sensitivity` | `LARP_MOUSE_SENS_AIRCRAFT` | times this in a plane, a helicopter or a blimp; settings.ini / F10: `aircraft_sensitivity` |
 | `invert_y` | `LARP_MOUSE_INVERT_Y` | `1`: mouse up looks down |
 | `map_mouse` | `LARP_MAP_MOUSE` | on (default): the world map's cursor, drag to pan, wheel to zoom (above); `0` / `off`: the map takes the stick as before. The variable wins over the line |
+| `stick_drag_range` | `LARP_STICK_DRAG_RANGE` | the puzzle drag's mouse counts from the centre to a full stick, 400 default (50 to 5000). The line wins over the variable |
+| `walk_scale` | | the left stick's length while a `walk` key is held, 0.4 default (0.1 to 0.95) |
 | | `LARP_CAMERA_DIRECTOR` | on by default (build 1.0.2.1; read only): which camera is in charge, the game's normal one, the cinematic camera in a vehicle or another (cut-scenes, scripted cameras); `0` turns the read off. `LARP_CAMERA_DIRECTOR_LOG=1` logs each change (after DelusionalWizard/Delusion, DelusionFix v1.7.2) |
 | `vehicle_auto_center` | `LARP_VEHICLE_AUTO_CENTER` | `auto` (default): the vehicle camera stays where the mouse turned it until the mouse is still 1.5 s, then centres behind the vehicle; `off`: it stays; `on`: the title's own (as with a pad) |
 

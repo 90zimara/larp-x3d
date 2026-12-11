@@ -6,7 +6,8 @@
 //! without a file it is what runs. A user's `controls.ini` wins line by line.
 //!
 //! A line is `action = keys | how`: keys separated by commas (`Ctrl, C`), each a key
-//! (A-Z, 0-9, F1-F24, Num0-Num9, Space, Shift, Ctrl, Alt, Tab, Enter, Esc, Backspace,
+//! (A-Z, 0-9, F1-F24, Num0-Num9, NumAdd, NumSubtract, NumMultiply, NumDivide, NumDecimal,
+//! Space, Shift, Ctrl, Alt, Tab, Enter, Esc, Backspace,
 //! CapsLock, Up/Down/Left/Right, Insert, Delete, Home, End, PgUp, PgDn,
 //! `; = , - . / ` [ \ ] '` or their names Semicolon .. Quote), a mouse button
 //! (Mouse1-Mouse5), a wheel notch (WheelUp, WheelDown) or a combination with Shift,
@@ -66,6 +67,13 @@ pub(super) enum Out {
     RightStick(Dir),
     /// The [minigame] section on or off (`mini_game`, a toggle).
     MiniGame,
+    /// Walking slowly while held: the left stick shortened to [`Binds::walk_scale`] (larpcity's
+    /// `walk`, release/v1.3.0 f2d29fea).
+    Walk,
+    /// The puzzle drag while held: the mouse places the left / right stick (`stickdrag`,
+    /// larpcity's `left_stick_drag` / `right_stick_drag`).
+    LeftDrag,
+    RightDrag,
     /// Known to the keymap; no pad input of this game is known for it yet.
     Nothing,
 }
@@ -218,6 +226,10 @@ const GENERAL: &[Action] = &[
     a(&["pad_menu"], P(MENU)),
     a(&["pad_lt"], LT),
     a(&["pad_rt"], RT),
+    // Held: the mouse places that stick, which stays where it leaves it (puzzles; larpcity's Classic PC
+    // profile: Mouse4, and R or Mouse5 where a puzzle shows the R stick). Unbound in the keymap.
+    a(&["left_stick_drag"], Out::LeftDrag),
+    a(&["right_stick_drag"], Out::RightDrag),
 ];
 const FOOT: &[Action] = &[
     a(&["move_forward", "move_up"], ls(Up)),
@@ -237,6 +249,9 @@ const FOOT: &[Action] = &[
     // Older names, from before sections.
     a(&["horn"], P(LEFT_STICK)),
     a(&["headlights"], P(B)),
+    // Held: walk slowly, the move keys' left stick shortened to `walk_scale` (larpcity's `walk`,
+    // its Classic PC profile's G). Unbound in the keymap.
+    a(&["walk"], Out::Walk),
 ];
 const AIM: &[Action] = &[
     // The game's SNIPER_ZOOM_IN / _OUT_SECONDARY (modeape's LARP_SCROLL_SCOPE_ZOOM too).
@@ -631,6 +646,8 @@ pub(super) struct Binds {
     mouse: HashMap<Ctx, MouseMode>,
     /// [mouse]'s `stick_speed`: the mouse as the right stick, times this.
     pub(super) stick_speed: f32,
+    /// [mouse]'s `walk_scale`: the left stick's length while a `walk` key is held (0.1 - 0.95, 0.4).
+    pub(super) walk_scale: f32,
     /// The weapon wheel's keys [tab_menu]'s keep_open took (#280: the file's keep_open lacked them).
     kept_open: Vec<Key>,
 }
@@ -710,6 +727,12 @@ pub(super) fn parse_vk(name: &str) -> Option<u8> {
         "END" => 0x23,
         "PGUP" | "PAGEUP" => 0x21,
         "PGDN" | "PAGEDOWN" => 0x22,
+        // The numeric keypad's other keys, by larpcity's names (its flight keys: NUMADD, NUMSUBTRACT).
+        "NUMMULTIPLY" | "MULTIPLY" => 0x6A,
+        "NUMADD" | "ADD" | "NUMPLUS" => 0x6B,
+        "NUMSUBTRACT" | "SUBTRACT" | "NUMMINUS" => 0x6D,
+        "NUMDECIMAL" | "DECIMAL" => 0x6E,
+        "NUMDIVIDE" | "DIVIDE" => 0x6F,
         "SEMICOLON" => 0xBA,
         "EQUALS" => 0xBB,
         "COMMA" => 0xBC,
@@ -797,6 +820,8 @@ const SETTINGS: &[&str] = &[
     "aim_sensitivity",
     "vehicle_sensitivity",
     "aircraft_sensitivity",
+    "walk_scale",
+    "stick_drag_range",
 ];
 
 impl Binds {
@@ -929,6 +954,8 @@ impl Binds {
         let long = setting("long_press_ms").and_then(|v| v.parse::<u64>().ok()).filter(|ms| (100..=5000).contains(ms)).unwrap_or(600);
         let stick_speed =
             setting("stick_speed").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && (0.1..=10.0).contains(v)).unwrap_or(1.0);
+        // larpcity's walk_scale: 0.4, held within 0.1 - 0.95.
+        let walk_scale = setting("walk_scale").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(0.4, |v| v.clamp(0.1, 0.95));
         let mut mouse = HashMap::new();
         for (ctx, name) in SECTIONS {
             let mode = match setting(name).as_deref() {
@@ -942,7 +969,7 @@ impl Binds {
             };
             mouse.insert(ctx, mode);
         }
-        (Binds { list, long: Duration::from_millis(long), mouse, stick_speed, kept_open }, problems)
+        (Binds { list, long: Duration::from_millis(long), mouse, stick_speed, walk_scale, kept_open }, problems)
     }
 
     /// The pad buttons of the game's `scheme`: the tables' (the default scheme's) or [`CLASSIC`]'s.
@@ -1051,6 +1078,10 @@ pub(super) struct Pressed {
     pub(super) right_trigger: f32,
     pub(super) left: [f32; 2],
     pub(super) right: [f32; 2],
+    /// A `walk` key is held: the left stick is shortened (already, in `left`).
+    pub(super) walk: bool,
+    /// The puzzle drag's keys held: left, right (the mouse places that stick: `mouse.rs`).
+    pub(super) drag: [bool; 2],
 }
 
 /// One binding's state between polls.
@@ -1095,6 +1126,13 @@ pub(super) struct State {
 pub(super) fn within_circle([x, y]: [f32; 2]) -> [f32; 2] {
     let len = x.hypot(y);
     if len > 1.0 { [x / len, y / len] } else { [x, y] }
+}
+
+/// The left stick while walking: its direction kept, its length `scale` (still: still). After
+/// larpcity's `walk_stick` (release/v1.3.0 f2d29fea, GPL-3.0).
+fn walk_stick([x, y]: [f32; 2], scale: f32) -> [f32; 2] {
+    let len = x.hypot(y);
+    if len <= 0.001 { [x, y] } else { [x / len * scale, y / len * scale] }
 }
 
 impl State {
@@ -1257,6 +1295,9 @@ impl State {
                 RT => out.right_trigger = 1.0,
                 Out::LeftStick(dir) => stick(&mut out.left, dir),
                 Out::RightStick(dir) => stick(&mut out.right, dir),
+                Out::Walk => out.walk = true,
+                Out::LeftDrag => out.drag[0] = true,
+                Out::RightDrag => out.drag[1] = true,
                 Out::MiniGame | Nothing => {}
             }
         }
@@ -1275,6 +1316,9 @@ impl State {
                 *v = v.clamp(-1.0, 1.0);
             }
             *axes = within_circle(*axes);
+        }
+        if out.walk {
+            out.left = walk_stick(out.left, binds.walk_scale);
         }
         self.holds.retain(|h| raw(&h.key));
         out
@@ -1314,6 +1358,9 @@ mod tests {
         assert_eq!(parse_vk("F24"), Some(0x87));
         assert_eq!(parse_vk("Num7"), Some(0x67));
         assert_eq!(parse_vk("F25"), None);
+        // larpcity's flight keys' names for the keypad's + and -.
+        assert_eq!((parse_vk("NUMADD"), parse_vk("NumSubtract"), parse_vk("NumMultiply")), (Some(0x6B), Some(0x6D), Some(0x6A)));
+        assert_eq!((parse_vk("NumDivide"), parse_vk("NumDecimal"), parse_vk("Num10")), (Some(0x6F), Some(0x6E), None));
     }
 
     /// The whole keymap reads, every line into its section's table; the defaults are it.
@@ -1960,5 +2007,156 @@ dpad_right = Right
         assert_eq!(keys(&b, Ctx::Aim, "scope_in"), vec![Key { vk: WHEEL_UP, with: 0x10 }]);
         assert_eq!(native_key(Key { vk: 0xBE, with: 0 }).as_deref(), Some("0xBE"));
         assert_eq!(native_key(Key { vk: 0x63, with: 0 }).as_deref(), Some("Numpad3"));
+    }
+
+    /// larpcity's walk: held, the move keys' left stick is as long as `walk_scale` (0.4 unless said), its
+    /// direction kept; alone it moves nothing; in a vehicle the key is the section's (G: the horn there).
+    #[test]
+    fn walk_shortens_the_left_stick() {
+        let t = Instant::now();
+        let b = binds("[foot]\nwalk = G\n[vehicle]\nhorn = G\n");
+        assert_eq!(b.walk_scale, 0.4);
+        let len = |v: [f32; 2]| v[0].hypot(v[1]);
+        let p = at(&b, &mut State::new(), Ctx::Foot, &["W", "G"], t);
+        assert!(p.walk && (p.left[1] - 0.4).abs() < 1e-6 && p.left[0] == 0.0, "{p:?}");
+        let p = at(&b, &mut State::new(), Ctx::Foot, &["W", "D", "G"], t);
+        assert!((len(p.left) - 0.4).abs() < 1e-5 && (p.left[0] - p.left[1]).abs() < 1e-6, "{p:?}");
+        assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["G"], t), Pressed { walk: true, ..Pressed::default() });
+        // Aiming on foot walks too ([aim] lies over [foot]); in a vehicle G is the horn.
+        assert!((len(at(&b, &mut State::new(), Ctx::Aim, &["S", "G"], t).left) - 0.4).abs() < 1e-6);
+        let p = at(&b, &mut State::new(), Ctx::Vehicle, &["G"], t);
+        assert_eq!((p.walk, p.buttons), (false, LEFT_STICK));
+        // walk_scale from [mouse], held within 0.1 - 0.95.
+        assert_eq!(binds("[mouse]\nwalk_scale = 0.6\n").walk_scale, 0.6);
+        assert_eq!(binds("[mouse]\nwalk_scale = 3\n").walk_scale, 0.95);
+        assert_eq!(binds("walk_scale = 0.05\n").walk_scale, 0.1);
+        assert_eq!(walk_stick([0.0, 0.0], 0.4), [0.0, 0.0]);
+    }
+
+    /// larpcity's puzzle drag keys: [general]'s, held in every situation (a section's own key wins), pressing
+    /// no pad input of their own.
+    #[test]
+    fn the_drag_keys_say_which_stick() {
+        let t = Instant::now();
+        let b = binds("[general]\nleft_stick_drag = Mouse4\nright_stick_drag = R, Mouse5\n[foot]\nreload = B\n[mouse]\nstick_drag_range = 800\n");
+        let p = at(&b, &mut State::new(), Ctx::Foot, &["R"], t);
+        assert_eq!(p, Pressed { drag: [false, true], ..Pressed::default() }, "R, no longer reload's (X) nor the radio's");
+        // A section's own key wins: the keymap's [foot] reload is R.
+        let own = binds("[general]\nright_stick_drag = R\n");
+        assert_eq!(at(&own, &mut State::new(), Ctx::Foot, &["R"], t).buttons, X);
+        assert_eq!(at(&b, &mut State::new(), Ctx::Minigame, &["Mouse4"], t).drag, [true, false]);
+        assert_eq!(at(&b, &mut State::new(), Ctx::Vehicle, &["Mouse5", "Mouse4"], t).drag, [true, true]);
+        // The keymap binds none.
+        assert_eq!(at(&binds(""), &mut State::new(), Ctx::Foot, &["Mouse4", "Mouse5"], t).drag, [false, false]);
+    }
+
+    /// larpcity's Classic PC keys, translated (`binds/larpcity_classic.txt`).
+    const LARPCITY: &str = include_str!("binds/larpcity_classic.txt");
+
+    /// The first key of each pad control that a key cap can name (as `larp_game::prompts` picks it: the
+    /// keypad, the punctuation and the wheel have no cap), in situation `ctx`.
+    fn caps(b: &Binds, ctx: Ctx) -> Vec<(Out, Option<u8>)> {
+        let named = |vk: &u8| !matches!(*vk, WHEEL_UP | WHEEL_DOWN | 0x60..=0x6F | 0xBA..=0xDF);
+        let buttons = [MENU, VIEW, A, B, X, Y, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK];
+        let mut outs: Vec<Out> = buttons.iter().map(|&bit| Out::Buttons(bit)).collect();
+        outs.extend([LT, RT, ls(Up), ls(Dn), ls(Lf), ls(Rt)]);
+        outs.into_iter().map(|out| (out, b.keys_in(ctx, out).iter().copied().find(named))).collect()
+    }
+
+    /// larpcity's Classic PC layout reads whole, and its keys press what they pressed there.
+    #[test]
+    fn larpcitys_classic_keys_read_whole_and_press_its_pad() {
+        let (b, problems) = Binds::parse(LARPCITY);
+        assert!(problems.is_empty(), "{problems:#?}");
+        let t = Instant::now();
+        let press = |ctx: Ctx, key: &str| at(&b, &mut State::new(), ctx, &[key], t);
+        for (key, out) in [
+            ("Space", A),
+            ("Shift", LEFT_STICK),
+            ("Ctrl", B),
+            ("B", X),
+            ("F", Y),
+            ("E", Y),
+            ("Tab", LEFT_SHOULDER),
+            ("Q", RIGHT_SHOULDER),
+            ("Mouse3", RIGHT_SHOULDER),
+            ("C", RIGHT_STICK),
+            ("CapsLock", LEFT_STICK | RIGHT_STICK),
+            ("V", VIEW),
+            ("M", VIEW),
+            ("Esc", MENU),
+            ("P", MENU),
+            ("T", UP),
+            ("Enter", A),
+            ("Backspace", B),
+        ] {
+            assert_eq!(press(Ctx::Foot, key).buttons, out, "on foot: {key}");
+        }
+        assert_eq!((press(Ctx::Foot, "Mouse2").left_trigger, press(Ctx::Foot, "Z").left_trigger), (1.0, 1.0));
+        assert_eq!((press(Ctx::Foot, "Mouse1").right_trigger, press(Ctx::Foot, "X").right_trigger), (1.0, 1.0));
+        assert_eq!((press(Ctx::Foot, "I").right, press(Ctx::Foot, "J").right), ([0.0, 1.0], [-1.0, 0.0]));
+        // The wheel: the D-pad left (up) and right (down), a notch at a time.
+        let notch = |ctx: Ctx, vk: u8| State::new().step(&b, ctx, |_| false, |n| n == vk, t).buttons;
+        assert_eq!((notch(Ctx::Foot, WHEEL_UP), notch(Ctx::Foot, WHEEL_DOWN), notch(Ctx::Menu, WHEEL_UP)), (LEFT, RIGHT, LEFT));
+        // At the wheel: W / X gas, S / Z / the right button the brake (LT), Space the handbrake, G the horn, Q the radio
+        // (D-pad left), the left and middle buttons fire (RB), Shift / Ctrl lean (no L3, no B).
+        let v = |key: &str| press(Ctx::Vehicle, key);
+        assert_eq!((v("W").right_trigger, v("X").right_trigger), (1.0, 1.0));
+        assert_eq!((v("S").left_trigger, v("Z").left_trigger, v("Mouse2").left_trigger), (1.0, 1.0, 1.0));
+        assert_eq!((v("Space").buttons, v("G").buttons, v("Q").buttons, v("B").buttons), (A, LEFT_STICK, LEFT, X));
+        assert_eq!((v("Mouse1").buttons, v("Mouse1").right_trigger, v("Mouse3").buttons), (RIGHT_SHOULDER, 0.0, RIGHT_SHOULDER));
+        assert_eq!((v("Shift").left, v("Shift").buttons, v("Ctrl").left, v("Ctrl").buttons), ([0.0, 1.0], 0, [0.0, -1.0], 0));
+        // Walking (G on foot) and the puzzle drag.
+        assert!(press(Ctx::Foot, "G").walk && !press(Ctx::Vehicle, "G").walk);
+        assert_eq!((press(Ctx::Foot, "Mouse4").drag, press(Ctx::Foot, "R").drag, press(Ctx::Menu, "Mouse5").drag), ([true, false], [false, true], [false, true]));
+        assert_eq!(press(Ctx::Foot, "R").buttons, 0, "R is the drag's alone");
+        // The pilot's seat: the numpad and W / S, the buttons the throttle, Space and Q fire, A / D the rudder (X / B).
+        let f = |key: &str| press(Ctx::Aircraft, key);
+        assert_eq!((f("Mouse1").right_trigger, f("NumAdd").right_trigger, f("Mouse2").left_trigger, f("NumSubtract").left_trigger), (1.0, 1.0, 1.0, 1.0));
+        assert_eq!((f("Space").buttons, f("Q").buttons, f("A").buttons, f("Num9").buttons, f("G").buttons), (RIGHT_SHOULDER, RIGHT_SHOULDER, X, B, LEFT_STICK));
+        assert_eq!((f("Num8").left, f("K").left, f("Num4").left), ([0.0, 1.0], [0.0, -1.0], [-1.0, 0.0]));
+        // In menus the buttons are the triggers too (larpcity's), Ctrl goes back.
+        assert_eq!((press(Ctx::Menu, "Mouse2").left_trigger, press(Ctx::Menu, "Mouse1").right_trigger, press(Ctx::Menu, "Ctrl").buttons), (1.0, 1.0, B));
+    }
+
+    /// The key caps: the icon movie is drawn as the situation is when the title loads it (the start's menus, a
+    /// loading screen) and stays so, in the world too. With larpcity's keys the caps are larpcity's own list
+    /// in the menus, on foot and with the situation unread alike, and the left trigger is the right button in a
+    /// vehicle too (the taxi's "talk to the driver": a cap of Z, [menu]'s key in the keymap, before).
+    #[test]
+    fn larpcitys_key_caps_are_the_same_in_menus_and_on_foot() {
+        let b = binds(LARPCITY);
+        let k = |name: &str| Some(parse_vk(name).unwrap());
+        let want: Vec<Option<u8>> = [
+            "Esc", "V", "Space", "Ctrl", "B", "F", "Up", "Down", "Left", "Right", "Tab", "Q", "Shift", "C", "Mouse2", "Mouse1", "W", "S", "A",
+            "D",
+        ]
+        .iter()
+        .map(|n| k(n))
+        .collect();
+        for ctx in [Ctx::Menu, Ctx::Foot, Ctx::Unknown, Ctx::Aim] {
+            let got: Vec<Option<u8>> = caps(&b, ctx).into_iter().map(|(_, vk)| vk).collect();
+            assert_eq!(got, want, "{ctx:?}");
+        }
+        for ctx in [Ctx::Vehicle, Ctx::Bicycle, Ctx::TabMenu, Ctx::Swim, Ctx::Parachute, Ctx::Minigame] {
+            assert_eq!(caps(&b, ctx).into_iter().find(|(o, _)| *o == LT).unwrap().1, k("Mouse2"), "{ctx:?}");
+        }
+        // The keymap's caps differ: LT is Z in [menu], the right button on foot.
+        let keymap = binds("");
+        let lt = |ctx| caps(&keymap, ctx).into_iter().find(|(o, _)| *o == LT).unwrap().1;
+        assert_eq!((lt(Ctx::Menu), lt(Ctx::Foot), lt(Ctx::Vehicle)), (k("Z"), k("Mouse2"), k("S")));
+    }
+
+    /// A player's controls.ini on disk (`LARP_CHECK_CONTROLS_INI`, its path) reads whole: none of its
+    /// lines would be said in the log as `controls.ini: ...` (an action unknown to its section, a key
+    /// or a how this reader does not know, a [mouse] mode). Without the variable there is nothing to check.
+    #[test]
+    fn the_file_named_reads_whole() {
+        let Ok(path) = std::env::var("LARP_CHECK_CONTROLS_INI") else {
+            return;
+        };
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let (_, problems) = Binds::parse(&text);
+        assert!(problems.is_empty(), "{path}: {} lines this reader leaves out:\n{}", problems.len(), problems.join("\n"));
     }
 }

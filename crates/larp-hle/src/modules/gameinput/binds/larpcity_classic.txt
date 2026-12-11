@@ -1,0 +1,242 @@
+# larpcity's "Classic PC" keyboard and mouse (larpcity/larp release/v1.3.0, f2d29fea: its default profile,
+# on the game's default control scheme) written as this reader's sections: the same keys press the same
+# pad inputs. A larpcity player's controls.ini, translated; a test reads it (binds.rs).
+#
+# larpcity's keys: Space A (jump; the handbrake at the wheel), Shift L3 (run), Ctrl B (crouch), B X (melee),
+# F / E Y, Tab LB, Q and the middle button RB (cover; Q is the radio at the wheel), C R3, CapsLock L3 + R3,
+# V / M View, Esc / P Menu, the arrows and T the D-pad, the wheel the D-pad left / right, I K J L the right
+# stick, the right button and Z LT, the left button and X RT (at the wheel W / X the gas, S / Z the brake, the
+# left button fires, RB), G walks (the horn at the wheel), H the headlights, Mouse4 / R / Mouse5 the puzzle
+# drag, and its pilot-seat flight keys. The right button is LT in vehicles too (as larpcity's passenger seat).
+# Not here: its profile line (control_scheme stays default), keyboard_driving (always, in [vehicle]) and
+# right_stick_mouse (Alt, fixed here).
+
+[mouse]
+sensitivity = 1
+invert_y = 0
+stick_speed = 1
+long_press_ms = 600
+vehicle_auto_center = auto
+map_mouse = 1
+walk_scale = 0.4
+stick_drag_range = 400
+foot = camera
+aim = camera
+vehicle = camera
+phone = camera
+tab_menu = point
+aircraft = camera
+bicycle = camera
+swim = camera
+parachute = camera
+minigame = camera
+
+[general]
+pause = Esc, P | held
+map = V, M | held
+holster =  | tap
+weapon_menu = Tab | held
+phone =  | tap
+waink =  | held
+objective =  | tap
+quick_nav =  | held
+radio =  | tap
+radio_menu =  | held
+detonate =  | tap
+partner_menu =  | held
+look_behind = C | held
+focus = CapsLock | held
+look_up = I | held
+look_down = K | held
+look_left = J | held
+look_right = L | held
+mini_game = U | toggle
+pad_a = Space, Enter | held
+pad_b = Ctrl, Backspace | held
+pad_x = B | held
+pad_y = F, E | held
+pad_rb = Q, Mouse3 | held
+pad_ls = Shift | held
+pad_lt = Mouse2, Z | held
+pad_rt = Mouse1, X | held
+dpad_up = Up, T | held
+dpad_down = Down | held
+dpad_left = Left, WheelUp | held
+dpad_right = Right, WheelDown | held
+left_stick_drag = Mouse4 | held
+right_stick_drag = R, Mouse5 | held
+
+[foot]
+move_forward = W | held
+move_back = S | held
+move_left = A | held
+move_right = D | held
+walk = G | held
+run = Shift | held
+jump = Space | held
+crouch = Ctrl | held
+rest =  | long
+interact = F, E | held
+melee = B | held
+reload = B | held
+aim = Mouse2, Z | held
+shoot = Mouse1, X | held
+cover = Q, Mouse3 | held
+
+[aim]
+scope_in =  | tap
+scope_out =  | tap
+target_left =  | tap
+target_right =  | tap
+switch_shoulder =  | tap
+
+[vehicle]
+accelerate = W, X | held
+brake = Mouse2, S, Z | held
+steer_left = A | held
+steer_right = D | held
+lean_forward = Shift | held
+lean_back = Ctrl | held
+handbrake = Space | held
+horn = G | held
+enter_exit = F, E | held
+shoot = Mouse1, Mouse3 | held
+refuel = B | held
+melee = B | held
+look_behind = C | held
+headlights = H | held
+duck =  | held
+dpad_left = Q | held
+
+[phone]
+close =  | tap
+back = Ctrl, Backspace | held
+select = Space, Enter | held
+dpad_up = Up, T | held
+dpad_down = Down | held
+dpad_left = Left, WheelUp | held
+dpad_right = Right, WheelDown | held
+x = B | held
+y = F, E | held
+lb = Tab | held
+rb = Q, Mouse3 | held
+
+[tab_menu]
+keep_open = Tab | held
+select = Space, Enter | held
+use_first = B | held
+use_second = F, E | held
+wear_other = Mouse2, Z | held
+up = W | held
+down = S | held
+prev_page = A, WheelUp | held
+next_page = D, WheelDown | held
+info_page = C | held
+category_prev =  | tap
+category_next = Mouse1, X | held
+back = Ctrl, Backspace | held
+switch_tab = Q, Mouse3 | held
+
+[aircraft]
+throttle_up = W, NumAdd, Mouse1 | held
+throttle_down = S, NumSubtract, Mouse2 | held
+yaw_left = A, Num7 | held
+yaw_right = D, Num9 | held
+pitch_down = Num8, I | held
+pitch_up = Num5, K | held
+roll_left = Num4, J | held
+roll_right = Num6, L | held
+undercarriage = G | held
+exit = F, E | held
+shoot = Space, Num0, Q, Mouse3 | held
+look_behind = C | held
+none = Ctrl | held
+
+[bicycle]
+pedal = W, X | held
+brake = Mouse2, S, Z | held
+turn_left = A | held
+turn_right = D | held
+lean_forward = Shift | held
+lean_back = Ctrl | held
+sprint = Space | held
+bunnyhop =  | held
+bell = G | held
+dismount = F, E | held
+shoot = Mouse1, Mouse3 | held
+melee = B | held
+look_behind = C | held
+dpad_left = Q | held
+none =  | held
+
+[swim]
+move_forward = W | held
+move_back = S | held
+move_left = A | held
+move_right = D | held
+swim_faster = Shift | held
+surface = Space | held
+dive = Ctrl | held
+aim = Mouse2, Z | held
+shoot = Mouse1, X | held
+melee = B | held
+look_behind = C | held
+
+[parachute]
+turn_forward = W | held
+turn_back = S | held
+turn_left = A | held
+turn_right = D | held
+open = Space | held
+detach = F, E | held
+brake_left = Mouse2, Z | held
+brake_right = Mouse1, X | held
+shoot = Q, Mouse3 | held
+look_behind = C | held
+
+[minigame]
+ls_up = W | held
+ls_down = S | held
+ls_left = A | held
+ls_right = D | held
+rb = Q, Mouse3 | held
+lb = Tab | held
+rt = Mouse1, X | held
+lt = Mouse2, Z | held
+a = Space, Enter | held
+b = Ctrl, Backspace | held
+x = B | held
+y = F, E | held
+ls_click = Shift | held
+rs_click = C | held
+rs_up = I | held
+rs_down = K | held
+rs_left = J | held
+rs_right = L | held
+dpad_up = Up, T | held
+dpad_down = Down | held
+dpad_left = Left, WheelUp | held
+dpad_right = Right, WheelDown | held
+mini_game = U | toggle
+
+[menu]
+select = Space, Enter | held
+back = Ctrl, Backspace | held
+x = B | held
+y = F, E | held
+tab_left = Tab | held
+tab_right = Q, Mouse3 | held
+lt = Mouse2, Z | held
+rt = Mouse1, X | held
+up = W | held
+down = S | held
+left = A | held
+right = D | held
+dpad_up = Up, T | held
+dpad_down = Down | held
+dpad_left = Left, WheelUp | held
+dpad_right = Right, WheelDown | held
+ls_click = Shift | held
+rs_click = C | held
+view = V, M | held
+menu = Esc, P | held
