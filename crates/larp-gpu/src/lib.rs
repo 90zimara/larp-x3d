@@ -138,6 +138,7 @@ mod mvfg;
 mod hostcaps;
 pub mod nvapi;
 mod indirect;
+mod indirect_runs;
 
 /// Enables or disables indirect dispatch splitting for GI Ultra (Q3) full-res
 /// stochastic reflection and ScreenProbes shaders (`indirect::OVER_Q3`). Off by

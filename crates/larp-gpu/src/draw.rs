@@ -1628,6 +1628,12 @@ pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
 }
 
+/// `n` more title draws run on the host inside one execution
+/// (`crate::indirect_runs`: a run of indirect draws counts as its calls).
+pub(crate) fn add_drawn(n: u64) {
+    DRAWN.fetch_add(n, Ordering::Relaxed);
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]

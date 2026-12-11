@@ -131,6 +131,9 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// `LARP_INDIRECT_BATCH`: indirect draws held to run as one
+    /// (`crate::indirect_runs`), executed at the next touch of `host`.
+    held: crate::indirect_runs::Held,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -202,13 +205,70 @@ fn title_mark(this: This, name: &'static str) {
     }
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU. A run of
+/// indirect draws the list holds is executed on it first
+/// ([`send_held`]): every call of the title's that records reaches its host
+/// list through here (or through [`with_recording`], [`record_aside`],
+/// [`cut`] and [`end_at_write`], which send it too).
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
+    send_held(this);
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// `LARP_INDIRECT_BATCH` (`crate::indirect_runs`): the run of indirect
+/// draws title list `this` holds, executed on its host list now, where its
+/// first call stood: nothing was recorded on the list since. One load when
+/// none is held. Never called with the list's draw state locked: a run is
+/// held only between two calls of the title's, and the first touch of the
+/// host list in a call (before any lock) sends it.
+#[inline]
+fn send_held(this: This) {
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    if list.held.any() {
+        send_run(this, list);
+    }
+}
+
+#[cold]
+fn send_run(this: This, list: &List) {
+    let Some(run) = list.held.take() else { return };
+    let Some(host) = list.host.as_ref() else { return };
+    let first = *run.first();
+    let joined = run.pieces.len() > 1;
+    // One call alone goes as it always did (below). A run goes as one
+    // execution of its first call with every record of the run; the guard
+    // bounds records one execution at a time, so with it each goes alone.
+    let ran = joined && !crate::indirect::guarded() && {
+        // (as `execute_indirect_now` would for the first call: Loom's buffer first)
+        if crate::barriers::loom_on() {
+            crate::barriers::loom_work(host);
+        }
+        let drawn = crate::draw::drawn();
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ran = state.execute_indirect(host, (first.kind, first.stride, run.records), first.address, None);
+        if ran {
+            // Each title call is one draw for the open queries and the draw count.
+            for _ in &run.pieces {
+                state.queried(host, true);
+            }
+            if crate::draw::drawn() > drawn {
+                crate::draw::add_drawn(run.pieces.len() as u64 - 1);
+            }
+        }
+        ran
+    };
+    crate::indirect_runs::executed(run.pieces.len(), joined && !ran);
+    if !ran {
+        // (dropped as one, or one call: each as without runs)
+        for p in &run.pieces {
+            execute_indirect_now(this, p.signature as This, p.max, p.arguments as This, p.offset, std::ptr::null(), 0);
+        }
+    }
 }
 
 /// Loom (`crate::barriers` `loom`, off by default): work that is not a
@@ -262,6 +322,7 @@ pub(crate) fn with_recording<R>(
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
     }
+    send_held(this);
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
@@ -497,6 +558,7 @@ fn cut(this: This, wait: ValueWait) {
     if this.is_null() {
         return;
     }
+    send_held(this);
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -586,6 +648,7 @@ fn waited(address: u64, bytes: usize) -> bool {
 /// recorded in and counts when that one has run (said once, counted).
 fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
+    send_held(this);
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -662,6 +725,7 @@ pub(crate) fn record_aside<R>(this: This, f: impl FnOnce(&crate::host::HostList)
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
     }
+    send_held(this);
     // SAFETY: one of our lists, recorded by this thread (the title's build call is one of
     // the list's calls): nothing else records into it or submits it meanwhile.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -980,6 +1044,7 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        held: Default::default(),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -1020,6 +1085,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    // A run of indirect draws held by a recording the title never closed
+    // goes with it (`crate::indirect_runs`).
+    // SAFETY: the title passes one of our lists.
+    if unsafe { &*this.cast::<List>() }.held.take().is_some() {
+        crate::indirect_runs::discarded();
+    }
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -2552,9 +2623,65 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
+    if crate::indirect_runs::on() && held_for_run(this, signature, max, arguments, offset, count) {
+        return;
+    }
+    execute_indirect_now(this, signature, max, arguments, offset, count, count_offset);
+}
+
+/// `LARP_INDIRECT_BATCH` (`crate::indirect_runs`): whether this call is held
+/// for a run instead of being executed now: joined to the run the list holds,
+/// or, after that run is executed (it goes first), the start of a new one.
+/// False (executed now, the held run first) for a call that may not join.
+/// Touches nothing of the host list.
+fn held_for_run(this: This, signature: This, max: u32, arguments: This, offset: u64, count: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let Some((stride, [[kind, ..]])) = crate::signature::layout(signature) else {
+        return false;
+    };
+    let kind = host_kind(*kind);
+    let counted = !count.is_null();
+    crate::indirect_runs::seen(kind, counted);
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    if list.host.is_none() || !crate::indirect_runs::holdable(kind, stride, max, counted, crate::indirect::guarded()) {
+        return false;
+    }
+    let Some(address) = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset) else {
+        return false;
+    };
+    let piece = crate::indirect_runs::Piece {
+        signature: signature as usize,
+        kind,
+        stride,
+        max,
+        arguments: arguments as usize,
+        offset,
+        address,
+    };
+    if list.held.join(piece) {
+        return true;
+    }
+    send_held(this);
+    list.held.start(piece);
+    true
+}
+
+/// [`execute_indirect`] of one call, now.
+fn execute_indirect_now(
+    this: This,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    loom_work(this);
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };

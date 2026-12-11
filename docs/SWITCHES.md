@@ -1721,6 +1721,18 @@ run length is `LARP_CAPTURE_RUN` (was `LARP_CAPTURE_FRAMES`, which lists frame n
 on the card-work and descriptor-view locks; two per-draw counters no longer write a shared cache line in release
 builds.
 
+## Indirect draws in runs (LARP_INDIRECT_BATCH, on by default)
+
+`LARP_INDIRECT_BATCH` (on; `=0` off): consecutive `ExecuteIndirect` calls of one game command list are executed on
+the card as one when nothing else of that list comes between them and they read consecutive records of the same
+signature of one draw argument (draw, indexed draw or mesh dispatch), with no count buffer: one execution of the
+first call with the sum of their records, the same draws in the same order. Dispatches, executions with a count
+buffer, and everything after a dropped refused pipeline's dispatch (when every record is bounded on the card) go one
+by one as before; a joined execution that cannot run (its records leave the game buffer that holds the first one)
+goes call by call. A line every 5 s: `indirect runs (LARP_INDIRECT_BATCH=1) the last 5 s, per frame: ...` (the
+game's indirect executions by kind, how many the card got, the runs joined from two or more calls and the calls in
+them). The rules and why they keep the work the same are in the doc of `crates/larp-gpu/src/indirect_runs.rs`.
+
 ## Profiling (DILIH port)
 
 `LARP_CPU_SAMPLE=250` (looks a second; off by default) samples every thread

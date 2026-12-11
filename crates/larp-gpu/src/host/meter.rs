@@ -430,6 +430,7 @@ impl Meter {
             crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::posfetch::report(frames5);
             crate::rtbuilds::report(frames5);
+            crate::indirect_runs::report(frames5); // `LARP_INDIRECT_BATCH`
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
