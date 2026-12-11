@@ -1,8 +1,13 @@
-//! `LARP_MOUSE_THREAD=1` (off by default, for an A/B): the mouse's raw input on a thread of its own
-//! at the highest priority, a message-only window registered with `RIDEV_INPUTSINK`, instead of on
-//! the game's window, whose messages wait for the title's loop (once a frame: at 30-40 fps a 1000-8000
-//! Hz mouse's packets came in bursts). Adapted from LarpCeption d2f1ae8 (larpalpatin,
-//! GPL-3.0-or-later), by way of DelusionalWizard/Delusion d81f6c1 (GPL-3.0-or-later).
+//! `LARP_MOUSE_THREAD` (on by default since the camera fix; `0` / `off` as before): the mouse's raw
+//! input on a thread of its own at the highest priority, a message-only window registered with
+//! `RIDEV_INPUTSINK`, instead of on the game's window, whose messages wait for the title's loop (once
+//! a frame: at 30-40 fps a 1000-8000 Hz mouse's packets came in bursts). The look takes the counts
+//! gathered up to its own moment; read on the game window they were those of the loop's last run,
+//! which falls at another moment of the frame than the look and slips across it, so a steady hand
+//! turned the camera by none in one frame and by two frames' worth in the next: in pieces, the more
+//! visible the more a scope magnifies it (`crate::mousediag` measures it). Adapted from LarpCeption
+//! d2f1ae8 (larpalpatin, GPL-3.0-or-later), by way of DelusionalWizard/Delusion d81f6c1
+//! (GPL-3.0-or-later).
 //!
 //! Windows keeps one raw mouse registration a process: whichever registered last gets every packet
 //! and the others none ("the mouse stops working", #243). So this thread is the only owner while it
@@ -32,15 +37,15 @@ static OWNS: AtomicBool = AtomicBool::new(false);
 /// Its message-only window.
 static SINK: AtomicUsize = AtomicUsize::new(0);
 
-/// `LARP_MOUSE_THREAD` is on (`1`, `on`, `true`, `yes`).
+/// `LARP_MOUSE_THREAD` is on (the default; `0`, `off`, `false` or `no` turn it off).
 fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| wanted_of(std::env::var("LARP_MOUSE_THREAD").ok().as_deref()))
 }
 
-/// [`wanted`] for the variable's text: off unless `1`, `on`, `true` or `yes`.
+/// [`wanted`] for the variable's text: on unless `0`, `off`, `false` or `no`.
 fn wanted_of(given: Option<&str>) -> bool {
-    given.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    !given.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// Instead of registering raw mouse input for the game's window (on its thread, in front): with
@@ -192,7 +197,7 @@ fn start() {
     }
     match rx.recv_timeout(std::time::Duration::from_secs(2)) {
         Ok(Ok(())) => {
-            tracing::info!("mouse: raw mouse input on its own thread (LARP_MOUSE_THREAD=1), the game window registers none")
+            tracing::info!("mouse: raw mouse input on its own thread (LARP_MOUSE_THREAD, on; 0 puts it back on the game window), the game window registers none")
         }
         Ok(Err(why)) => tracing::warn!(why, "mouse: the raw input thread did not start; raw input on the game window"),
         Err(_) => tracing::warn!("mouse: the raw input thread did not answer; raw input on the game window"),
@@ -204,13 +209,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_thread_is_off_unless_asked_for() {
-        assert!(!wanted_of(None));
-        assert!(!wanted_of(Some("0")));
-        assert!(!wanted_of(Some("off")));
-        assert!(!wanted_of(Some("")));
+    fn the_thread_is_on_unless_turned_off() {
+        assert!(wanted_of(None));
+        assert!(wanted_of(Some("")));
         assert!(wanted_of(Some("1")));
         assert!(wanted_of(Some(" On ")));
-        assert!(wanted_of(Some("yes")));
+        assert!(!wanted_of(Some("0")));
+        assert!(!wanted_of(Some(" OFF ")));
+        assert!(!wanted_of(Some("false")));
+        assert!(!wanted_of(Some("no")));
     }
 }

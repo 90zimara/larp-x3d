@@ -28,7 +28,7 @@
 //!
 //! Fast swipes ([`take_delta`]): a second look camera gets the counts the first took in the same
 //! engine tick ([`same_tick`]), and counts are kept for [`TAKE_STALE_US`] (350 ms) between runs of
-//! the look; with `LARP_MOUSE_THREAD=1` the raw counts come from a thread of their own
+//! the look; with `LARP_MOUSE_THREAD` (on by default) the raw counts come from a thread of their own
 //! (`gameinput::rawthread`). Adapted from LarpCeption d2f1ae8 (larpalpatin, GPL-3.0-or-later),
 //! by way of DelusionalWizard/Delusion d81f6c1 (GPL-3.0-or-later). The title's menus and weapon
 //! wheel are read once a poll for the raw counts ([`refresh_ui_state`]; the idea from
@@ -556,7 +556,7 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
 
 fn register_raw(hwnd: *mut std::ffi::c_void) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    // `LARP_MOUSE_THREAD=1`: the raw input thread has the mouse (registered again there), the window
+    // `LARP_MOUSE_THREAD` (on by default): the raw input thread has the mouse (registered again there), the window
     // never: one registration a process, the last one taking the mouse from the others.
     if crate::modules::gameinput::rawthread::take_over() {
         return;
