@@ -142,6 +142,21 @@ The layer's own registers in `space1`, bound only when the translation declares 
 | `u248`..`u251` | a replacement that declares positions: the instance array of the top level at `t<248+k>` (`crate::rt::SLOT_INSTANCES`) |
 | `u254` | a replacement that declares positions: the pool of the triangles' positions (`crate::rt::SLOT_POOL`) |
 
+### A table's constants through root views of their own: `.direct`
+
+The layer reads a table's constant view at fixed offsets through a root constant buffer view of its own
+(`LARP_CONSTANTS_CACHED`, on): `b<128 + k> space1`, its rows `cbufferLoadLegacy` at a row the translation computes
+from a user-data dword, with the dwords of kind `Other(267)` (`emit::USER_CONSTANTS_SKEW`). A replacement is given
+the translation through the lists instead (the views read as raw bytes, above), unless
+`<hash>.<stage>.direct` beside it states the translation's interface it was made for: one line per user-data dword,
+`user <dword> <root parameter> <type> <dword in it>`, and one per constant view, `constants <register> <table's root
+parameter> <entry> <end>` (`#` begins a comment). The layer takes such a replacement only for a translation whose
+lines are those (a translator that places the views otherwise leaves the translation in place, with a `shader
+replacement refused` line that prints the translation's lines); under `LARP_CONSTANTS_CACHED=0` it is refused. The
+lines of a translation are in the `shader replaced` line (`own_constant_views`, `;` between lines). It
+is for a replacement made from such a translation ("From a translation"), which reads its constants as the
+translation does: through the constant cache rather than the heap.
+
 ### Immediate samplers: `s<n>, space0`
 
 `SamplerState s0 : register(s0, space0)` up to the count the interface gives; the host declares them as static

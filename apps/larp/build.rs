@@ -6,7 +6,7 @@
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
-//! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
+//! `*.h` under `shaders/`); and a `.views`, `.interface` or `.direct` file beside a
 //! source is copied beside the output. A file that fails, or is misnamed,
 //! fails the build.
 //!
@@ -259,7 +259,7 @@ fn replacements(shaders: &Path, folder: &str, out: &Path, model: &str, dxc: fn()
         else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "views" | "interface" | "direct") {
             continue;
         }
         let Some(profile) = profile(name, model) else {

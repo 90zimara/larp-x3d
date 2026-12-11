@@ -207,9 +207,11 @@ impl Shader {
                         let mut applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         // A replacement reads its views through the lists: its bindings are
                         // those of the translation with no view of its own
-                        // (`LARP_CONSTANTS_CACHED`).
+                        // (`LARP_CONSTANTS_CACHED`); unless it was made for those views (its
+                        // `.direct` file, which `apply` checked).
                         if applied.is_some()
                             && !t.host.direct_constants.is_empty()
+                            && !crate::shader_replace::keeps_direct(&self.hash, self.stage)
                             && let Ok(mut listed) = translate_lists(&self.container)
                         {
                             applied = crate::shader_replace::apply(&self.hash, self.stage, &mut listed.host);
@@ -295,7 +297,8 @@ impl Shader {
     /// (`larp_shader::emit::translate_with_lists`), made on first use: for a pipeline
     /// whose stages together pass the root signature's 64 dwords with views of their own
     /// (`LARP_CONSTANTS_CACHED`). The translation itself where it has none (a replaced
-    /// program's has none).
+    /// program's has none, but for a replacement that keeps them, `shader_replace::keeps_direct`:
+    /// such a pipeline runs the translation through the lists, not the replacement).
     pub(crate) fn lists_translated(&self) -> Option<&Translated> {
         let t = self.translated()?;
         if t.host.direct_constants.is_empty() {

@@ -38,6 +38,14 @@
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
+//!
+//! A replacement made from a translation that reads its tables' constants through root views of
+//! its own (`LARP_CONSTANTS_CACHED`, [`HostShader::direct_constants`]) may keep that interface:
+//! `<hash>.<stage>.direct` beside it states the translation's user data and constant views
+//! ([`direct_lines`]). Without one, the layer gives a replacement the translation through the lists
+//! (`crate::pipeline`). With one, [`apply`] takes the replacement only for a translation whose
+//! interface is the one stated, so a translator that places the views otherwise leaves the
+//! translation in place rather than the replacement reading another view's constants.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -147,6 +155,9 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Its `.direct` file: the lines ([`direct_lines`]) of the translation, with its own constant
+    /// views, that it was made for.
+    direct: Option<Vec<String>>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
 }
@@ -327,6 +338,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let (directs, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "direct"));
     // `<hash>.<stage>.hdr.dxil`: the HDR tone mapping's replacement of the
     // program (`crate::tonemap`), in place of its plain one where tone
     // mapping is on for the run, else not read at all (sorted after the
@@ -444,6 +457,31 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    for path in directs {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let declared = key(name, ".direct")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.direct".to_owned())
+            .and_then(|(hash, stage, _)| {
+                let key = (hash, stage);
+                if !files.contains_key(&key) {
+                    return Err(format!(
+                        "a statement of constant views with no usable {}.{}.dxil beside it",
+                        key.0, key.1
+                    ));
+                }
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("unreadable: {e}"))?;
+                let lines = direct_text_lines(&text);
+                if lines.is_empty() {
+                    return Err("it states no constant view".to_owned());
+                }
+                files.get_mut(&key).expect("checked above").direct = Some(lines);
+                Ok(())
+            });
+        if let Err(why) = declared {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+        }
+    }
     // A wide variant inherits the portable file's interface and structure views.
     // Only installed replacements qualify, so removing one also removes its variant.
     for file in files.values_mut() {
@@ -453,6 +491,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 Ok((_, mut wide)) => {
                     wide.views.clone_from(&file.views);
                     wide.interface.clone_from(&file.interface);
+                    wide.direct.clone_from(&file.direct);
                     wide.heap = file.heap;
                     file.wide = Some(Box::new(wide));
                 }
@@ -645,6 +684,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
+        direct: None,
         wide: None,
     };
     Ok(((hash, stage), file))
@@ -762,6 +802,35 @@ static LAYER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 /// constants (`crate::tonemap`): its pipelines get the root parameter.
 pub fn layer_constants(hash: &str) -> bool {
     LAYER.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+}
+
+/// The lines that state a translation's interface with its tables' constants read through root
+/// views of their own: one per user-data dword (`user <dword> <root parameter> <type> <dword in
+/// it>`) and one per constant view (`constants <register> <table's root parameter> <entry> <end>`,
+/// [`larp_shader::emit::DirectConstant`]). A `.direct` file holds them (`#` begins a comment).
+fn direct_lines(host: &HostShader) -> Vec<String> {
+    let mut user: Vec<&UserData> = host.user_data.iter().collect();
+    user.sort_by_key(|u| u.index);
+    let user = user.into_iter().map(|u| format!("user {} {} {:?} {}", u.index, u.slot, u.root, u.dword));
+    let views =
+        host.direct_constants.iter().map(|d| format!("constants {} {} {} {}", d.slot, d.table, d.entry, d.end));
+    user.chain(views).collect()
+}
+
+/// A `.direct` file's lines, as [`direct_lines`] writes them: comments and blank lines left out,
+/// words one space apart.
+fn direct_text_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.split('#').next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Whether the replacement for program `hash` of `stage` keeps the translation's own constant
+/// views (it has a `.direct` file): the layer then does not give it the translation through the
+/// lists.
+pub fn keeps_direct(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some_and(|f| f.direct.is_some())
 }
 
 /// What the host declares for a stage translated as `host`, for the log.
@@ -891,6 +960,34 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
     }
     let file = file(hash, stage)?;
+    // Made for the translation with its own constant views: only for that one.
+    if let Some(stated) = &file.direct {
+        let lines = direct_lines(host);
+        let why = if host.direct_constants.is_empty() {
+            Some(
+                "it is made for the translation's own constant views (its .direct file), and this translation reads \
+                 them through the lists"
+                    .to_owned(),
+            )
+        } else if *stated != lines {
+            Some(format!(
+                "its .direct file states another interface than the translation's (the translation's: {})",
+                lines.join("; ")
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                "shader replacement refused: {why}; the translation is used"
+            );
+            return None;
+        }
+    }
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -982,6 +1079,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             heap.push(hash.to_owned());
         }
     }
+    // The translation's own constant views, as a `.direct` file states them (none: through the lists).
+    let own_constant_views = if host.direct_constants.is_empty() { String::new() } else { direct_lines(host).join("; ") };
     tracing::info!(
         hash,
         stage,
@@ -994,6 +1093,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         heap_structures = file.heap,
         layer_constants = layer,
         positions = if reads_positions(file) { "read" } else { "not read" },
+        direct = file.direct.is_some(),
+        own_constant_views = %own_constant_views,
         interface = %interface(host),
         "shader replaced"
     );
@@ -1200,6 +1301,15 @@ mod tests {
         assert!(shadow_replacement_left_out(Some(" 0")));
         assert!(!shadow_replacement_left_out(Some("1")));
         assert!(!shadow_replacement_left_out(Some(" 1 ")));
+    }
+
+    #[test]
+    fn a_direct_file_reads_as_the_lines_it_states() {
+        let text = "# be6ce5d849d51127\n user 4 0 Table 0\n\nconstants  128 0 5 4096 # a view\n";
+        assert_eq!(direct_text_lines(text), ["user 4 0 Table 0", "constants 128 0 5 4096"]);
+        assert!(direct_text_lines("# nothing\n\n").is_empty());
+        let named = key("be6ce5d849d51127.compute.direct", ".direct").map(|(h, s, _)| (h, s));
+        assert_eq!(named, Some(("be6ce5d849d51127".to_owned(), "compute")));
     }
 
     #[test]
