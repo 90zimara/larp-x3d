@@ -908,3 +908,6 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
   lookup (`prompts/hook.rs` `class_lookup`), with their tests (`LARP_PROMPTS_LIVE`, on by default, 1.3.1). Ours: the
   key-cap look is our drawing of the bound keys of the keyboard's situation, the device used last is our own
   (`gameinput/lastused.rs`; its `LastInput` and mouse plumbing not ported).
+- larp-local, larpcity #5518 (head e9e1b80dff, open): the fault ring's place computed in the block of the lanes that
+  store a fault, not on every title memory access, and its test (`LARP_FAULT_COLD`; `crates/larp-shader/src/emit/lower.rs`
+  `memory`; the test's record reader after larpcity's `dxil_records`).

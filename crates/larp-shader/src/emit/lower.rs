@@ -33,7 +33,7 @@ mod halves;
 /// Translation levers behind `LARP_*` switches, a child module likewise.
 #[path = "levers.rs"]
 mod levers;
-pub(super) use levers::{fork_line, shift_fold_on, table_unclamped_on};
+pub(super) use levers::{fault_cold_on, fork_line, shift_fold_on, table_unclamped_on};
 /// Analyses of lanes and waves made before lowering, a child module likewise.
 #[path = "lanes.rs"]
 mod lanes;
@@ -3635,16 +3635,30 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
+        // The place: `page % (MEMORY_FAULTS - 1) + 1` dwords in. With `LARP_FAULT_COLD` (on)
+        // it is computed in the guarded block, which only a lane that stores enters
+        // (larpcity/larp #5518): the same store, no remainder on the path every access takes.
+        let place_at = |l: &mut Self, b: usize| {
+            let places = k(l, MEMORY_FAULTS - 1);
+            let place = l.s.m.bin(b, Bin::URem, page, places);
+            let one = k(l, 1);
+            let place = l.s.m.bin(b, Bin::Add, place, one);
+            let k2 = k(l, 2);
+            l.s.m.bin(b, Bin::Shl, place, k2)
+        };
+        let cold = fault_cold_on();
+        let place = if cold { None } else { Some(place_at(self, c)) };
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        let place = match place {
+            Some(place) => place,
+            None => {
+                let b = self.cur;
+                place_at(self, b)
+            }
+        };
         self.s.op(
             self.cur,
             "rawBufferStore.i32",
@@ -12777,6 +12791,107 @@ mod int_image_load_tests {
             }
         }
         names
+    }
+
+    /// Calls `record` with the enclosing block's id, the code and the operands of every
+    /// record of a DXIL bitcode stream produced by `emit::bitcode::Module` (unabbreviated
+    /// LLVM 3.7 records), the reader of [`dxil_names`] (after larpcity/larp's, #5518).
+    fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+        let start = dxil.windows(4).position(|w| w == b"BC\xc0\xde").expect("BC magic in DXIL");
+        let bc = &dxil[start + 4..];
+        let mut pos = 0usize;
+        let mut read = |pos: &mut usize, n: usize| {
+            let mut v = 0u64;
+            for i in 0..n {
+                let bit = (bc[*pos / 8] >> (*pos % 8)) & 1;
+                v |= u64::from(bit) << i;
+                *pos += 1;
+            }
+            v
+        };
+        let vbr = |pos: &mut usize, width: usize, read: &mut dyn FnMut(&mut usize, usize) -> u64| {
+            let mask = (1u64 << (width - 1)) - 1;
+            let (mut v, mut shift) = (0u64, 0);
+            loop {
+                let chunk = read(pos, width);
+                v |= (chunk & mask) << shift;
+                if chunk >> (width - 1) == 0 {
+                    return v;
+                }
+                shift += width - 1;
+            }
+        };
+        let align32 = |pos: &mut usize| *pos = pos.div_ceil(32) * 32;
+        let mut stack: Vec<(u64, usize)> = Vec::new();
+        while pos + 2 <= bc.len() * 8 {
+            let width = stack.last().map_or(2, |s| s.1);
+            match read(&mut pos, width) {
+                0 => {
+                    align32(&mut pos);
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                1 => {
+                    let id = vbr(&mut pos, 8, &mut read);
+                    let new_width = vbr(&mut pos, 4, &mut read) as usize;
+                    align32(&mut pos);
+                    let _len_words = read(&mut pos, 32);
+                    stack.push((id, new_width));
+                }
+                3 => {
+                    let code = vbr(&mut pos, 6, &mut read);
+                    let n = vbr(&mut pos, 6, &mut read) as usize;
+                    let ops: Vec<u64> = (0..n).map(|_| vbr(&mut pos, 6, &mut read)).collect();
+                    record(stack.last().map(|s| s.0), code, &ops);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// `LARP_FAULT_COLD` (larpcity/larp #5518 by larp-local): the fault ring's place
+    /// (`page % (MEMORY_FAULTS - 1)`, plus one, times four) is computed only in the block of
+    /// the lanes that store a fault, not on the path every title memory access takes.
+    #[test]
+    fn memory_fault_place_is_in_the_cold_block() {
+        if !super::fault_cold_on() {
+            return;
+        }
+        // global_load_dword v0, v[1:2], off: FLAT (0x37), seg 2 (global), op 0x0C, saddr 0x7D
+        let global_load: [u32; 2] = [0x37 << 26 | 0x0C << 18 | 2 << 14, 0x7D << 16 | 1];
+        #[allow(unused_mut)]
+        let mut dxil = emit_image_load_cs(&global_load);
+        #[cfg(windows)]
+        if let Some(path) = crate::emit::validator::Validator::default_path()
+            && let Ok(mut val) = crate::emit::validator::Validator::load(Some(&path))
+        {
+            assert!(val.validate(&mut dxil).is_ok(), "the DXIL validates");
+        }
+        // FUNCTION_BLOCK (12) records cut into blocks at RET (10) and BR (11); a BINOP (2)
+        // of opcode 5 is a URem. Each block: its URems and its branch's operands.
+        let mut blocks: Vec<(usize, Option<Vec<u64>>)> = vec![(0, None)];
+        dxil_records(&dxil, |blk, code, ops| {
+            if blk != Some(12) {
+                return;
+            }
+            if code == 2 && ops.get(2) == Some(&5) {
+                blocks.last_mut().unwrap().0 += 1;
+            } else if code == 10 || code == 11 {
+                if code == 11 {
+                    blocks.last_mut().unwrap().1 = Some(ops.to_vec());
+                }
+                blocks.push((0, None));
+            }
+        });
+        let total: usize = blocks.iter().map(|b| b.0).sum();
+        assert_eq!(total, 1, "one URem: {blocks:?}");
+        // The URem's block is entered by a conditional branch only (the guarded store's).
+        let at = blocks.iter().position(|b| b.0 == 1).unwrap();
+        assert_ne!(at, 0, "not in the entry block: {blocks:?}");
+        let entered: Vec<&Vec<u64>> = blocks.iter().filter_map(|b| b.1.as_ref()).filter(|br| br.contains(&(at as u64))).collect();
+        assert!(entered.iter().all(|br| br.len() == 3 && br[0] == at as u64), "{blocks:?}");
+        assert!(!entered.is_empty(), "{blocks:?}");
     }
 
     #[test]

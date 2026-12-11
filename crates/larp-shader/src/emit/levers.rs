@@ -131,13 +131,14 @@ fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
 pub(crate) fn fork_line() -> String {
     let say = |on: bool| if on { "on" } else { "off (=0)" };
     format!(
-        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}, LARP_TABLE_UNCLAMPED {}",
+        "LARP_MINMAX_NONZERO {}, LARP_BFE_NATIVE {}, LARP_LEGACY_NEUTRAL {}, LARP_SPLIT_LDS_FAST {}, LARP_SHIFT_FOLD {}, LARP_TABLE_UNCLAMPED {}, LARP_FAULT_COLD {}",
         say(minmax_nonzero_on()),
         say(bfe_native_on()),
         say(legacy_neutral_on()),
         say(split_lds_fast_on()),
         say(shift_fold_on()),
-        say(table_unclamped_on())
+        say(table_unclamped_on()),
+        say(fault_cold_on())
     )
 }
 
@@ -164,6 +165,15 @@ pub(crate) fn shift_fold_on() -> bool {
 /// a clamp dropped by a bound worked out from the code (`LARP_CLAMP_RANGE`, held back).
 pub(crate) fn table_unclamped_on() -> bool {
     once_on!("LARP_TABLE_UNCLAMPED")
+}
+
+/// `LARP_FAULT_COLD` (on by default, `=0` turns it off; larpcity/larp #5518 by larp-local,
+/// GPL-3.0-or-later, CREDITS.md): a title memory access (`Lower::memory`) computes the fault
+/// ring's place of a page without a copy (`page % (MEMORY_FAULTS - 1)`, plus one, times
+/// four) in the block only the lanes that store the fault enter, not on the path every
+/// access takes. The same store; bit-identical results.
+pub(crate) fn fault_cold_on() -> bool {
+    once_on!("LARP_FAULT_COLD")
 }
 
 /// `LARP_DXIL_EXACT=1`: see the module comment (one switch with `bitcode::opt::EXACT`).
