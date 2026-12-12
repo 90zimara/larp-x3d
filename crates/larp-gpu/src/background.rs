@@ -6,6 +6,15 @@
 //! traced heavy scene) is switched off for the run with
 //! `ID3D12Device6::SetBackgroundProcessingMode`. From dsvk/bandaid
 //! (GPL-3.0-or-later), after Darner's `DARNER_D3D12_BACKGROUND`.
+//!
+//! The call only works with **Windows Developer Mode** on (the registry value
+//! [`DEV_MODE_VALUE`] under [`DEV_MODE_KEY`]); without it the runtime refuses
+//! it and the driver's background threads keep running (found by cRxw21: 8
+//! "D3D Background" threads busy in `nvgpucomp64.dll` beside the game). Then
+//! the log has a warning that says
+//! so, and `crate::bgidle` (`LARP_D3D_BG_IDLE`) lowers those threads to idle
+//! priority. `larp windows-dev-mode` ([`command`]) turns Developer Mode on
+//! (the launcher's "Turn on (needs administrator)" runs it as administrator).
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, ID3D12Device,
@@ -13,15 +22,46 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
+/// Where Windows keeps the Developer Mode setting (HKEY_LOCAL_MACHINE).
+pub const DEV_MODE_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock";
+/// The DWORD that is 1 with Developer Mode on.
+pub const DEV_MODE_VALUE: &str = "AllowDevelopmentWithoutDevLicense";
+
+/// What the call came to: the background work switched off, or why not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Switched off.
+    Off,
+    /// Left on by `LARP_D3D12_BACKGROUND=1`.
+    LeftOn,
+    /// The device has no `ID3D12Device6`.
+    NoDevice6,
+    /// The runtime refused the call (Windows Developer Mode off, as a rule).
+    Refused,
+}
+
+impl Outcome {
+    /// Whether the driver's background threads still run because the call
+    /// could not switch them off (not because a switch asked for them).
+    pub(crate) fn still_running_unasked(self) -> bool {
+        matches!(self, Outcome::NoDevice6 | Outcome::Refused)
+    }
+}
+
 /// Called once the host device is made.
 pub(crate) fn at_device(device: &ID3D12Device) {
+    let outcome = switch_off(device);
+    crate::bgidle::start(outcome.still_running_unasked());
+}
+
+fn switch_off(device: &ID3D12Device) -> Outcome {
     if larp_core::switch::on("LARP_D3D12_BACKGROUND") {
         tracing::info!("the runtime's background shader work is left as it is (LARP_D3D12_BACKGROUND=1)");
-        return;
+        return Outcome::LeftOn;
     }
     let Ok(device6) = device.cast::<ID3D12Device6>() else {
         tracing::warn!("LARP_D3D12_BACKGROUND: the device has no ID3D12Device6; background work left as it is");
-        return;
+        return Outcome::NoDevice6;
     };
     // SAFETY: a plain device setting; no event or out value.
     let set = unsafe {
@@ -32,8 +72,180 @@ pub(crate) fn at_device(device: &ID3D12Device) {
             None,
         )
     };
-    tracing::info!(
-        ok = set.is_ok(),
-        "the runtime's background shader work is switched off, off by default (LARP_D3D12_BACKGROUND=1 turns it back on)"
-    );
+    match set {
+        Ok(()) => {
+            tracing::info!(
+                ok = true,
+                "the runtime's background shader work is switched off, off by default (LARP_D3D12_BACKGROUND=1 turns it back on)"
+            );
+            Outcome::Off
+        }
+        Err(e) => {
+            let dev = developer_mode();
+            tracing::warn!(
+                ok = false,
+                error = %e,
+                windows_developer_mode = developer_mode_word(dev),
+                "{}",
+                refused_text(dev)
+            );
+            Outcome::Refused
+        }
+    }
+}
+
+/// The warning when the runtime refused the call (`dev`: Developer Mode as
+/// the registry has it).
+fn refused_text(dev: Option<bool>) -> &'static str {
+    match dev {
+        Some(true) => {
+            "the runtime's background shader work could NOT be switched off, though Windows Developer Mode is on: \
+             the graphics driver keeps compiling shaders again on its \"D3D Background\" threads for minutes after \
+             pipelines load, beside the game; \
+             LARP_D3D_BG_IDLE lowers those threads to idle priority"
+        }
+        _ => {
+            "the runtime's background shader work could NOT be switched off: SetBackgroundProcessingMode needs Windows \
+             Developer Mode, which is off on this PC. The graphics driver keeps compiling shaders again on its \"D3D \
+             Background\" threads for minutes after pipelines load, beside the game. The \
+             launcher's \"Turn on (needs administrator)\" turns Developer Mode on (or Windows Settings > System > For \
+             developers, where it can be turned off again); meanwhile LARP_D3D_BG_IDLE lowers those threads to idle \
+             priority"
+        }
+    }
+}
+
+fn developer_mode_word(dev: Option<bool>) -> &'static str {
+    match dev {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "unknown (the registry value could not be read)",
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Windows Developer Mode as the registry has it: `Some(false)` when the
+/// value is missing or 0, `None` when the key could not be read for another
+/// reason.
+pub fn developer_mode() -> Option<bool> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    let (key, name) = (wide(DEV_MODE_KEY), wide(DEV_MODE_VALUE));
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: NUL-terminated names and a DWORD-sized out value.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    match status {
+        ERROR_SUCCESS => Some(value != 0),
+        ERROR_FILE_NOT_FOUND => Some(false),
+        _ => None,
+    }
+}
+
+/// What turning Developer Mode on came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnOn {
+    WasOn,
+    TurnedOn,
+    NeedsAdministrator,
+    Failed(u32),
+}
+
+/// Sets [`DEV_MODE_VALUE`] to 1 (what Windows Settings > System > For
+/// developers > Developer Mode does to the registry).
+fn turn_on() -> TurnOn {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_DWORD, RegSetKeyValueW};
+    if developer_mode() == Some(true) {
+        return TurnOn::WasOn;
+    }
+    let (key, name) = (wide(DEV_MODE_KEY), wide(DEV_MODE_VALUE));
+    let one = 1u32;
+    // SAFETY: NUL-terminated names and a DWORD's bytes; the key is made if missing.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            REG_DWORD,
+            (&raw const one).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    match status {
+        ERROR_SUCCESS if developer_mode() == Some(true) => TurnOn::TurnedOn,
+        ERROR_SUCCESS => TurnOn::Failed(0),
+        ERROR_ACCESS_DENIED => TurnOn::NeedsAdministrator,
+        other => TurnOn::Failed(other),
+    }
+}
+
+/// `larp windows-dev-mode`: turns Windows Developer Mode on, said in one line
+/// on standard output. The exit code: 0 on (now or before), 1 failed, 2 needs
+/// administrator rights (as `larp nvprofile`'s).
+pub fn command() -> i32 {
+    match turn_on() {
+        TurnOn::WasOn => {
+            println!("Windows Developer Mode: on already");
+            0
+        }
+        TurnOn::TurnedOn => {
+            println!(
+                "Windows Developer Mode: turned on (the game can switch the driver's background shader work off; \
+                 Windows Settings > System > For developers turns it off again)"
+            );
+            0
+        }
+        TurnOn::NeedsAdministrator => {
+            println!("Windows Developer Mode: turning it on needs administrator rights");
+            2
+        }
+        TurnOn::Failed(code) => {
+            println!("Windows Developer Mode: could not be turned on (registry error {code})");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refused_or_missing_call_leaves_the_threads_unasked() {
+        assert!(Outcome::Refused.still_running_unasked());
+        assert!(Outcome::NoDevice6.still_running_unasked());
+        assert!(!Outcome::Off.still_running_unasked());
+        assert!(!Outcome::LeftOn.still_running_unasked(), "LARP_D3D12_BACKGROUND=1 asked for them");
+    }
+
+    #[test]
+    fn the_warning_names_developer_mode_and_the_way_back() {
+        let off = refused_text(Some(false));
+        for want in ["Windows Developer Mode", "Turn on (needs administrator)", "For developers", "LARP_D3D_BG_IDLE", "D3D Background"] {
+            assert!(off.contains(want), "{want}");
+        }
+        assert_eq!(refused_text(None), off, "unknown reads as off");
+        assert!(refused_text(Some(true)).contains("though Windows Developer Mode is on"));
+        assert!(!off.contains("  "), "a line join left a double space");
+    }
+
+    #[test]
+    fn this_pc_answers() {
+        // Read only: whatever the PC has, the key is readable or missing.
+        assert!(developer_mode().is_some());
+    }
 }

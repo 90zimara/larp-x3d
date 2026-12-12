@@ -152,6 +152,10 @@ enum Command {
     /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     Nvprofile,
+    /// Turn Windows Developer Mode on (`larp-gpu` `background.rs`): without
+    /// it the D3D12 runtime will not switch the driver's background shader
+    /// work off. Exit code 0 on, 1 failed, 2 needs administrator rights.
+    WindowsDevMode,
     /// Put the newest logs, the game's settings.ini and crash notes and the
     /// launcher's settings into one .zip for a bug report, the Windows user
     /// name taken out of every path (`ziplogs.rs`).
@@ -273,6 +277,7 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::WindowsDevMode => std::process::exit(larp_hle::background::command()),
         Command::ZipLogs => ziplogs::run(),
         Command::Pads { test } => {
             if test {
