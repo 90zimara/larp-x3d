@@ -486,13 +486,21 @@ impl Stream {
         let (input, input_length) = (command.input, command.input_length);
         let (output, output_length) = (command.output, command.output_length);
         (result.input, result.input_length, result.output) = (input, input_length, output);
-        if input.is_null() || output.is_null() {
+        // No input (null or empty) is a drain or a flush of what is kept: allowed.
+        if output.is_null() || (input_length > 0 && input.is_null()) {
             result.error = E_INVALIDARG;
             return;
         }
-        // SAFETY: the title's input in its connection memory.
-        let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+        let bytes: &[u8] = if input_length == 0 {
+            &[]
+        } else {
+            // SAFETY: the title's input in its connection memory, not null.
+            unsafe { std::slice::from_raw_parts(input, input_length as usize) }
+        };
         let frames: Vec<f32> = match &mut self.decoder {
+            // Nothing to decode: an empty packet given to Opus is a lost one, and it would make
+            // up (conceal) a packet's worth of sound, heard as a burst at a voice's end.
+            Some(_) if bytes.is_empty() => Vec::new(),
             Some(decoder) => {
                 let mut pcm = vec![0f32; MAX_FRAMES * channels];
                 let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else {
@@ -934,6 +942,69 @@ mod tests {
         let result = run(handle, (&raw const command).cast());
         let (error, frames, pitch) = (result.error, result.frames, result.pitch);
         assert_eq!((error, frames, pitch), (S_OK, 480, 2.0));
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    /// A drain (input null or empty) or a flush with no input gives out what is kept and
+    /// decodes nothing: an empty packet to Opus is a lost one, which it fills with made-up
+    /// sound (a burst at a voice's end), and a null input was refused, so the drain failed.
+    #[test]
+    fn decode_convert_opus_drains_and_flushes_empty_input_without_plc() {
+        let tone: Vec<f32> = (0..960).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+        let (handle, base) = connect(DECODE_CONVERT_OPUS, 256, 0);
+        let start = activate(1, 1, 1.0);
+        let error = run(handle, (&raw const start).cast()).error;
+        assert_eq!(error, S_OK);
+        // SAFETY: inside the connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
+        let mut command = Process {
+            id: id(PROCESS, 1),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: u32::MAX,
+            input_length: n as u32,
+            input: base,
+            output_length: 256 * 4,
+            output: base.wrapping_add(0x1_0000),
+        };
+        // 960 frames decoded: 256 out, the rest kept (one held for the interpolation).
+        let first = run(handle, (&raw const command).cast());
+        let (error, frames, state, kept_first) = (first.error, first.frames, first.state, (first.state_data & 0xffff) as u32);
+        assert_eq!((error, frames), (S_OK, 256));
+        assert_ne!(state & MORE_OUTPUT_AVAILABLE, 0);
+        assert!(kept_first >= 512, "kept {kept_first}");
+
+        // A drain with a null input: no E_INVALIDARG, and no made-up frames.
+        command.input = std::ptr::null();
+        command.input_length = 0;
+        let drain_null = run(handle, (&raw const command).cast());
+        let (error, frames, kept_second) = (drain_null.error, drain_null.frames, (drain_null.state_data & 0xffff) as u32);
+        assert_eq!((error, frames), (S_OK, 256));
+        assert_eq!(kept_second, kept_first - 256);
+
+        // A drain with an input but no bytes: no packet concealment either.
+        command.input = base;
+        let drain_empty = run(handle, (&raw const command).cast());
+        let (error, frames, kept_third) = (drain_empty.error, drain_empty.frames, (drain_empty.state_data & 0xffff) as u32);
+        assert_eq!((error, frames), (S_OK, 256));
+        assert_eq!(kept_third, kept_second - 256);
+
+        // A flush with no input gives exactly the kept tail and leaves nothing.
+        command.id.options = FLUSH;
+        command.input = std::ptr::null();
+        let flushed = run(handle, (&raw const command).cast());
+        let (error, frames, left) = (flushed.error, flushed.frames, (flushed.state_data & 0xffff) as u32);
+        assert_eq!((error, frames, left), (S_OK, kept_third, 0));
+
+        // A length with a null input is still refused.
+        command.id.options = 0;
+        command.input_length = 4;
+        let bad = run(handle, (&raw const command).cast());
+        assert_eq!({ bad.error }, E_INVALIDARG);
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
 
