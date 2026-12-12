@@ -755,12 +755,17 @@ pub fn unlocking(lock: Lock) {
         crate::copyback::readbacks::closing(&rb);
         return;
     }
+    // A read lock opened no entry in `OPEN` (`locked` returns before it for
+    // mode 1), so its unlock must not lower or remove the entry of a write
+    // lock open at the same pointer: that ended the write lock's window
+    // early and its final range was never made (larp #5466).
+    if lock.mode == 1 {
+        return;
+    }
     // A buffer object of `crate::bufobj`: the whole object goes up from
     // title memory, whether the lock's opening was seen or not; before its
     // first use nothing does.
-    if lock.mode != 1
-        && let Some(object) = lock_object(&lock)
-    {
+    if let Some(object) = lock_object(&lock) {
         crate::bufobj::close_begins(&object);
         crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
@@ -788,7 +793,7 @@ pub fn unlocking(lock: Lock) {
     };
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
-    if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
+    if seen.is_some() && is_taken(&resource) {
         let now = crate::shadow::taken_written(resource.memory as u64);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
@@ -1563,4 +1568,32 @@ pub(crate) mod check {
             UNREADABLE.load(Relaxed),
         );
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// larp #5466: a read lock's unlock at the pointer of an open write lock
+    /// leaves the write lock's entry open.
+    #[test]
+    fn read_unlock_keeps_a_write_lock_open() {
+        const BASE: usize = 0x7A00_0000_0000;
+        const LEN: usize = 0x20_0000;
+        let (kind, flags, protect) = WC_HEAP_ARGS;
+        crate::regions::reserved(BASE, LEN, kind, flags, protect, true);
+        let ptr = BASE + 0x1000;
+        let resource = Resource { mem_flags: 4, bind: 0, memory: ptr, len: 0x100 };
+        let lock = |mode| Lock { ptr, size: 0x100, mode, resource: Some(resource) };
+        locked(lock(2));
+        assert_eq!(open().get(&ptr).map(|e| e.openers), Some(1));
+        locked(lock(1));
+        unlocking(lock(1));
+        assert_eq!(open().get(&ptr).map(|e| e.openers), Some(1), "a read unlock closed the write lock");
+        unlocking(lock(2));
+        assert!(open().get(&ptr).is_none());
+    }
+
+    /// The write-combined heap's `XMemVirtualAlloc` arguments (`regions::WC_HEAP`).
+    const WC_HEAP_ARGS: (u32, u64, u32) = (0x2000_3000, 0x283, 0x2404);
 }
