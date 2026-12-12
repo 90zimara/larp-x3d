@@ -962,3 +962,6 @@ GPL-3.0-or-later; branch `cand/visual`), each read from the diff and ported by h
 - 7fef5b8 (RC11): light through thin surfaces (`alpha_transmission`) no higher than the title's own, Ultra having
   filled faces with green and magenta noise (an RTX 5080 report, reproduced on an RTX 5090) (`settings.rs` `held`,
   `LARP_THIN_LIGHT_ABOVE_RETAIL=1` lets it run).
+- `apps/larp/src/hair.rs` at 4c38f7e, taken whole (frontier issue #12): hair in the sun's hair tile shadows at the
+  title's own `rt_local_shadows` (bit 28 of the hair's draw flags set at +0x3b10a5, the title's bytes checked first),
+  so hair lit by the sun from behind no longer glows (`LARP_HAIR_TILE_SHADOWS=off` leaves it out).

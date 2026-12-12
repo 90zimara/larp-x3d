@@ -9,6 +9,7 @@ mod census;
 mod copyback;
 mod fov;
 mod graphics_menu;
+mod hair;
 mod heap_events;
 mod hooks;
 mod host_name;
