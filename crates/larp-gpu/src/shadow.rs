@@ -3425,9 +3425,9 @@ impl Shadow {
     }
 }
 
-struct Entry {
+struct Entry<S = Arc<Shadow>> {
     end: u64,
-    shadow: Option<Arc<Shadow>>,
+    shadow: Option<S>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
     taken: bool,
@@ -3676,6 +3676,8 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         };
         if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
             told = told.max(old.end);
+            // Its copy goes after the lock, with the others (larp #5470).
+            stale.extend(old.shadow);
         }
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
@@ -4228,13 +4230,56 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
+/// Its copy, if the table held one, is retired after `BUFFERS`'s write lock
+/// is let go: dropping the last reference releases card memory, which
+/// every recording thread's lookup would wait for under the lock (larp
+/// #5470).
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers_mut();
-    // Another buffer or a window answers for its range from now on (told
-    // under the lock).
-    if let Some(entry) = map.remove(&(start, resource)) {
-        crate::descriptor::stage::changed(start, entry.end);
+    unregister_from(buffers_mut, resource, start, crate::descriptor::stage::changed, crate::host::retire);
+}
+
+/// [`unregister`] over `lock`'s table: `changed` under the lock, `retire`
+/// with the entry's copy after it.
+fn unregister_from<'a, S: 'a>(
+    lock: impl FnOnce() -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), Entry<S>>>,
+    resource: usize,
+    start: u64,
+    changed: impl FnOnce(u64, u64),
+    retire: impl FnOnce(S),
+) {
+    let gone = {
+        let mut map = lock();
+        // Another buffer or a window answers for its range from now on (told
+        // under the lock).
+        map.remove(&(start, resource)).and_then(|entry| {
+            changed(start, entry.end);
+            entry.shadow
+        })
+    };
+    if let Some(shadow) = gone {
+        retire(shadow);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_unregistered_copy_is_retired_outside_the_lock() {
+    static TABLE: RwLock<BTreeMap<(u64, usize), Entry<u32>>> = RwLock::new(BTreeMap::new());
+    let entry = |shadow| Entry { end: 0x2000, shadow, taken: false, upload: false, object: None };
+    TABLE.write().unwrap().insert((0x1000, 7), entry(Some(5)));
+    TABLE.write().unwrap().insert((0x3000, 8), entry(None));
+    let lock = || TABLE.write().unwrap();
+    let mut told = Vec::new();
+    let mut retired = Vec::new();
+    unregister_from(lock, 7, 0x1000, |a, b| told.push((a, b)), |s| {
+        assert!(TABLE.try_write().is_ok(), "retired under the table's lock");
+        retired.push(s);
+    });
+    unregister_from(lock, 8, 0x3000, |a, b| told.push((a, b)), |s| retired.push(s));
+    unregister_from(lock, 9, 0x5000, |a, b| told.push((a, b)), |s| retired.push(s));
+    assert_eq!(told, [(0x1000, 0x2000), (0x3000, 0x2000)]);
+    assert_eq!(retired, [5]);
+    assert!(TABLE.read().unwrap().is_empty());
 }
 
 /// The title buffer holding `address`, as (start, length), without making
