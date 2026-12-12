@@ -956,3 +956,6 @@ GPL-3.0-or-later; branch `cand/visual`), each read from the diff and ported by h
   mode as RC11's auto does (`crates/larp-gpu/src/sampler.rs` `level_bias`, `auto_offset`, its registry of the
   upscaler's samplers made again when the render size changes; `LARP_TEXTURE_BIAS` = auto, off or 0-2; no F10 row
   here).
+- 7fef5b8's `floor` (and its earlier one): global illumination Ultra chosen runs as High, after sov87's larp-rt-ultra
+  guide (`crates/larp-hle/src/settings.rs` `held`, `LARP_RT_GI_ULTRA=1` lets it run; frontier's full-res Q3 check
+  is not here).

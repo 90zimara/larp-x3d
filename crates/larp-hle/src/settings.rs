@@ -1439,6 +1439,9 @@ fn taa_goes_off_only_when_left_at_default_under_an_upscaler() {
 /// those is the console's chosen, but for larp's own defaults (`ConsoleDefault::larp`: the ray-tracing
 /// structures and soft shadows Low, owner 1.3) and the sync interval's below.
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+    if let Some(held) = held(key, written, title) {
+        return Some(held);
+    }
     match key {
         // Sync interval left at default: 1 with variable refresh. The title's 2 is the console's 30
         // at 60 Hz; the layer presents without waiting for the refresh there, so 2 only halves the
@@ -1447,6 +1450,33 @@ fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
         // larp's default in place of the console's, left at default only.
         _ if written.is_none() => larp_game::settings::console_default(key).and_then(|d| d.over(title)),
         _ => written,
+    }
+}
+
+/// `LARP_<name>=1`, read once per switch.
+fn lifted(name: &'static str, cell: &'static std::sync::OnceLock<bool>) -> bool {
+    *cell.get_or_init(|| std::env::var(name).is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A value held lower than asked, from larp-frontier (cuddlyblanket, GPL-3.0-or-later; `floor` in its
+/// `crates/larp-hle/src/settings.rs`). It changes no value left at default (the consoles' own runs).
+/// - Global illumination Ultra (3) runs as High: the raw Ultra tier is broken under the layer (sov87's
+///   larp-rt-ultra guide: NaN in the reflections' constants, aliased tile lists with a double free at reset,
+///   64-lane shaders on 32-lane cards, indirect dispatches past 65,535: an 8 x 8 grid on cars and glass, PR #248).
+///   Frontier lets it run where its full-res Q3 is ready; there is none here. `LARP_RT_GI_ULTRA=1` lets it run.
+fn held(key: &str, written: Option<f64>, _title: f64) -> Option<f64> {
+    static GI_ULTRA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match key {
+        "global_illumination_quality" if written.is_some_and(|w| w >= 3.0) && !lifted("LARP_RT_GI_ULTRA", &GI_ULTRA) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                println!(
+                    "settings       global illumination Ultra runs as High (the raw Ultra tier is broken under the layer; LARP_RT_GI_ULTRA=1 lets it run)"
+                );
+            });
+            Some(2.0)
+        }
+        _ => None,
     }
 }
 
@@ -1508,8 +1538,10 @@ mod floor_tests {
             let values: Vec<f64> = def(d.key).choices.iter().map(|c| c.value).collect();
             for &title in &values {
                 for &w in &values {
-                    assert_eq!(floor_dev(false, d.key, Some(w), title), Some(w), "{} {w} over the title's {title}", d.key);
-                    assert_eq!(floor_dev(true, d.key, Some(w), title), Some(w), "{} {w} over the title's {title} (dev)", d.key);
+                    // (But global illumination Ultra, held at High: `held`.)
+                    let runs = if d.key == "global_illumination_quality" && w >= 3.0 { 2.0 } else { w };
+                    assert_eq!(floor_dev(false, d.key, Some(w), title), Some(runs), "{} {w} over the title's {title}", d.key);
+                    assert_eq!(floor_dev(true, d.key, Some(w), title), Some(runs), "{} {w} over the title's {title} (dev)", d.key);
                 }
             }
         }
@@ -1533,6 +1565,14 @@ mod floor_tests {
         assert_eq!(floor("shadow_soft_shadows", None, 2.0), Some(0.0), "the consoles' High: larp's Low");
         assert_eq!(floor("shadow_soft_shadows", Some(2.0), 0.0), Some(2.0), "High chosen: kept");
         assert_eq!(floor("bvh_quality", Some(2.0), 0.0), Some(2.0), "High chosen: kept");
+    }
+
+    #[test]
+    fn gi_ultra_is_held_at_high() {
+        // Global illumination Ultra chosen runs as High; High and below, and default, as they are.
+        assert_eq!(floor("global_illumination_quality", Some(3.0), 1.0), Some(2.0));
+        assert_eq!(floor("global_illumination_quality", Some(2.0), 1.0), Some(2.0));
+        assert_eq!(floor("global_illumination_quality", None, 1.0), None);
     }
 
     #[test]
