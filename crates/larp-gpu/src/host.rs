@@ -1364,6 +1364,32 @@ fn stood(since: std::time::Instant) {
     CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
+/// Whether the card's clock runs ([`Host::card_clock`]): set the first time
+/// it is wanted ([`card_clock_wanted`]), then for the rest of the run.
+static CARD_CLOCK_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_CARD_CLOCK=always`: the card's clock runs from the first send, as
+/// before (else only once it is wanted, [`card_clock_wanted`]; from
+/// dilih-stable 1.4).
+fn card_clock_always() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CARD_CLOCK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("always")))
+}
+
+/// Whether the card's clock is to run: its only readers are the performance
+/// panel's GPU row (once the panel has been shown this run), a debug line
+/// (debug logging) and the asynchronous compute's counts
+/// (`LARP_ASYNC_COMPUTE`); `LARP_CARD_TIMES` and the GPU profiler runs keep
+/// it too. Until then no send pays the clock's signal, lock and wake-ups.
+fn card_clock_wanted() -> bool {
+    card_clock_always()
+        || crate::overlay::perf::ever_shown()
+        || crate::cardzones::times()
+        || crate::cardzones::prof()
+        || crate::asynccompute::on()
+        || tracing::enabled!(tracing::Level::DEBUG)
+}
+
 /// What [`CARD_CLOCK_US`] is measured with.
 struct CardClock {
     /// A fence per host queue.
@@ -1591,6 +1617,11 @@ fn presents_ahead_line() {
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent.
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
+    if !CARD_CLOCK_RUNS.load(Ordering::Relaxed) {
+        // Not running: no share (the panel hides its GPU row on NaN).
+        CARD_CLOCK_US.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+        return f64::NAN;
+    }
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
@@ -6428,10 +6459,18 @@ impl Host {
         }
     }
 
-    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
+    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send once it
+    /// is wanted ([`card_clock_wanted`]; `LARP_CARD_CLOCK=always`: at the
+    /// first send). `None` until then.
     fn card_clock(&self) -> Option<&'static CardClock> {
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
+        if !CARD_CLOCK_RUNS.load(Ordering::Relaxed) {
+            if !card_clock_wanted() {
+                return None;
+            }
+            CARD_CLOCK_RUNS.store(true, Ordering::Relaxed);
+        }
         let clock = CLOCK
             .get_or_init(|| {
                 // SAFETY: plain fences on our device.
