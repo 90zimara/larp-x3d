@@ -946,3 +946,5 @@ GPL-3.0-or-later; branch `cand/larpcity131`), read from their pull requests and 
   the queued lane taken out of order past a shader another worker compiles first, with its test
   (`LARP_PIPELINE_SHADER_ONCE`; `pipeline/make.rs` `Queue::pop_queued`, `Pending::stage_keys`). Ours: only the
   queued lane (the chunks' lanes and the background one in order), the workers' marks cleared at their next ask.
+- SteamEngineAmur, larpcity #2335 (merged as ad2639f9eb): the ray-tracing counts buffer in the card's memory in builds
+  that never read it on the CPU (`LARP_RT_COUNTS_VRAM`; `rt.rs` `make_ready`, `counts_on_card`, with its test).

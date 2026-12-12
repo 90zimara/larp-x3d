@@ -1198,6 +1198,7 @@ None changes the translation or the picture. Each is read once; `=0` gives the b
 | Switch | What it does |
 |---|---|
 | `LARP_PIPELINE_SHADER_ONCE` (on; `=0` off) | The pipeline workers take the queued pipelines out of order, up to 256 places past the front, so that none starts a pipeline whose new shader another worker is compiling for the first time (the driver compiles a shader at the first pipeline it comes with; two at once compile it twice). With none to pass to, the front one as before. Only the order changes, never which pipelines are made (larpcity #4434: -14 % CPU in a cold world load). Totals in the line `queued ones taken out of order` when the workers run out. |
+| `LARP_RT_COUNTS_VRAM` (on; `=0` off) | Outside diagnostics builds, the ray-tracing counts buffer (`u252`: the instance misses of our instance pass, and the counters of any replacement that still counts) is a buffer in the card's memory instead of a CPU-mapped one in system memory, where each atomic crosses PCIe (larpcity #2335: a counting RT replacement 4.15 ms to 0.19 ms). Nothing reads it there; diagnostics builds keep the mapped one they read. Logged once at ray tracing's set-up. |
 
 ## Safe settings
 

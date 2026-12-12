@@ -334,11 +334,19 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let bytes = u64::from(COUNTS_DWORDS) * 4;
+    // `LARP_RT_COUNTS_VRAM`: on the card where nothing reads it on the CPU.
+    let on_card = counts_on_card(cfg!(feature = "diagnostics"), crate::switch_on("LARP_RT_COUNTS_VRAM"));
+    let (counts, _data) = if on_card {
+        tracing::info!("host ray tracing: the counters' buffer is in the card's memory (LARP_RT_COUNTS_VRAM)");
+        (host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes)?, None)
+    } else {
+        let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, bytes)?;
+        // SAFETY: the mapping of a buffer of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        (counts, Some(data))
+    };
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -352,9 +360,20 @@ fn make_ready() -> Option<Ready> {
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data: _data? as usize,
         copies,
     })
+}
+
+/// Whether the counts buffer (`u252`) is a buffer in the card's memory rather than one in
+/// system memory the CPU maps (`LARP_RT_COUNTS_VRAM`, on unless `=0`; larpcity/larp #2335,
+/// SteamEngineAmur): only a diagnostics build reads it on the CPU (`counts_data`, every
+/// 5 s). Elsewhere its only users are shaders: the instance misses of [`INSTANCES`] and any
+/// replacement that still counts (its atomics, over PCIe to system memory, made one of
+/// larpcity's ray-tracing replacements the frame's heaviest pass, 4.15 ms on an RTX 5070 Ti,
+/// 0.19 ms with it on the card). Nothing reads it in such a build: the picture is the same.
+fn counts_on_card(diagnostics: bool, asked: bool) -> bool {
+    !diagnostics && asked
 }
 
 /// The pool (in unordered access for good: it is written on some lists and read on others,
@@ -5596,6 +5615,17 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{before_builds_barrier, fast_trace_flags};
+
+    /// `LARP_RT_COUNTS_VRAM`: the counts on the card only where the CPU never reads them, and
+    /// only while the switch is on.
+    #[test]
+    fn rt_counts_on_the_card_unless_read_by_the_cpu() {
+        use super::counts_on_card;
+        assert!(counts_on_card(false, true));
+        assert!(!counts_on_card(false, false), "=0: system memory, as before");
+        assert!(!counts_on_card(true, true), "diagnostics read them on the CPU");
+        assert!(!counts_on_card(true, false));
+    }
 
     /// `LARP_RT_SANITIZE`'s guards (larpcity/larp #2004) are in the decode and positions
     /// passes, which still compile.
