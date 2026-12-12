@@ -1458,14 +1458,18 @@ fn lifted(name: &'static str, cell: &'static std::sync::OnceLock<bool>) -> bool 
     *cell.get_or_init(|| std::env::var(name).is_ok_and(|v| v.trim() == "1"))
 }
 
-/// A value held lower than asked, from larp-frontier (cuddlyblanket, GPL-3.0-or-later; `floor` in its
-/// `crates/larp-hle/src/settings.rs`). It changes no value left at default (the consoles' own runs).
+/// Two values held lower than asked, from larp-frontier (cuddlyblanket, GPL-3.0-or-later; `floor` in its
+/// `crates/larp-hle/src/settings.rs`). Neither changes a value left at default (the consoles' own runs).
 /// - Global illumination Ultra (3) runs as High: the raw Ultra tier is broken under the layer (sov87's
 ///   larp-rt-ultra guide: NaN in the reflections' constants, aliased tile lists with a double free at reset,
 ///   64-lane shaders on 32-lane cards, indirect dispatches past 65,535: an 8 x 8 grid on cars and glass, PR #248).
 ///   Frontier lets it run where its full-res Q3 is ready; there is none here. `LARP_RT_GI_ULTRA=1` lets it run.
-fn held(key: &str, written: Option<f64>, _title: f64) -> Option<f64> {
+/// - Light through thin surfaces (`alpha_transmission`: leaves, cloth, ears and skin) no higher than the title's
+///   own (High on the Series X): at Ultra faces fill with green and magenta noise (frontier 7fef5b8, RC11: an
+///   RTX 5080 report, reproduced on an RTX 5090). `LARP_THIN_LIGHT_ABOVE_RETAIL=1` lets it run.
+fn held(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     static GI_ULTRA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static THIN_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match key {
         "global_illumination_quality" if written.is_some_and(|w| w >= 3.0) && !lifted("LARP_RT_GI_ULTRA", &GI_ULTRA) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -1475,6 +1479,17 @@ fn held(key: &str, written: Option<f64>, _title: f64) -> Option<f64> {
                 );
             });
             Some(2.0)
+        }
+        "alpha_transmission"
+            if written.is_some_and(|w| w > title) && !lifted("LARP_THIN_LIGHT_ABOVE_RETAIL", &THIN_FREE) =>
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                println!(
+                    "settings       alpha_transmission held at the title's own ({title}): above it faces fill with coloured noise (LARP_THIN_LIGHT_ABOVE_RETAIL=1 lets it run)"
+                );
+            });
+            Some(title)
         }
         _ => None,
     }
@@ -1568,11 +1583,16 @@ mod floor_tests {
     }
 
     #[test]
-    fn gi_ultra_is_held_at_high() {
+    fn gi_ultra_and_thin_light_above_the_titles_are_held() {
         // Global illumination Ultra chosen runs as High; High and below, and default, as they are.
         assert_eq!(floor("global_illumination_quality", Some(3.0), 1.0), Some(2.0));
         assert_eq!(floor("global_illumination_quality", Some(2.0), 1.0), Some(2.0));
         assert_eq!(floor("global_illumination_quality", None, 1.0), None);
+        // Light through thin surfaces: no higher than the title's own; lower, or default, as asked.
+        assert_eq!(floor("alpha_transmission", Some(3.0), 2.0), Some(2.0));
+        assert_eq!(floor("alpha_transmission", Some(2.0), 2.0), Some(2.0));
+        assert_eq!(floor("alpha_transmission", Some(1.0), 2.0), Some(1.0));
+        assert_eq!(floor("alpha_transmission", None, 2.0), None);
     }
 
     #[test]

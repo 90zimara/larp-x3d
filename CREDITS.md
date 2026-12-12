@@ -959,3 +959,6 @@ GPL-3.0-or-later; branch `cand/visual`), each read from the diff and ported by h
 - 7fef5b8's `floor` (and its earlier one): global illumination Ultra chosen runs as High, after sov87's larp-rt-ultra
   guide (`crates/larp-hle/src/settings.rs` `held`, `LARP_RT_GI_ULTRA=1` lets it run; frontier's full-res Q3 check
   is not here).
+- 7fef5b8 (RC11): light through thin surfaces (`alpha_transmission`) no higher than the title's own, Ultra having
+  filled faces with green and magenta noise (an RTX 5080 report, reproduced on an RTX 5090) (`settings.rs` `held`,
+  `LARP_THIN_LIGHT_ABOVE_RETAIL=1` lets it run).
