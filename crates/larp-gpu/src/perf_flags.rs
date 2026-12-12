@@ -48,6 +48,15 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// `LARP_PRESENT_FAST` (on by default; `=0` or `off` turns it off): the present's own list,
+/// which holds none of the title's work, goes to the graphics queue the short way
+/// (`crate::host` `presentfast`; ExzoTikStyle, larpcity/larp #1448, as dilih-stable 1.4 has it).
+#[inline]
+pub(crate) fn present_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_PRESENT_FAST", "the present's own list sent the short way")
+}
+
 /// Whether an opt-in switch is on: `1`, `on` or `true` (trimmed).
 fn opt_in(value: Option<&std::ffi::OsStr>) -> bool {
     value

@@ -9438,6 +9438,11 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
+        // `LARP_PRESENT_FAST` (on by default): a list with none of the title's work goes
+        // its own short way (`presentfast`, larpcity/larp #1448).
+        if crate::perf_flags::present_fast() && presentfast::eligible(list) {
+            return self.execute_own_fast(list);
+        }
         let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2]) else {
             return 0;
         };
@@ -9487,6 +9492,35 @@ impl Host {
         RELAY_MOVED.notify_one();
         drop(submitted);
         number
+    }
+
+    /// Before a submission counts as started, under the submission lock
+    /// (`submitted`): what the sweep lets go of is named by no list, and
+    /// nothing runs now (behind flights the sweep waits for a submission that
+    /// finds none in the air: there is one at every present). `late`: the
+    /// submission is sent ahead ([`Host::submit`]'s).
+    fn sweep_before(&self, submitted: &mut [u64; 2], late: bool) {
+        tick();
+        let behind = late && flying();
+        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // (`LARP_SWEEP_BEHIND`) Or with flights in the air: what it lets go of is retired behind them.
+        if !behind || crate::perf_flags::sweep_behind() {
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
+            // With the present sent ahead nothing else brings a moment
+            // with nothing in the air: one is made for the sweep.
+            #[cfg(feature = "diagnostics")]
+            let waiting = std::time::Instant::now();
+            self.settle(submitted, WHY_SYNC);
+            #[cfg(feature = "diagnostics")]
+            {
+                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
+                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        }
     }
 
     /// Waits until the thread that lands flights ([`relay_worker`]) has
@@ -9566,31 +9600,7 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
-        tick();
-        let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        // (`LARP_SWEEP_BEHIND`) Or with flights in the air: what it lets go of is retired behind them.
-        if !behind || crate::perf_flags::sweep_behind() {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_SYNC);
-            #[cfg(feature = "diagnostics")]
-            {
-                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
-                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
-            }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        }
+        self.sweep_before(&mut submitted, late);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -13445,6 +13455,8 @@ mod mipstat;
 mod lean;
 /// `LARP_LAZY_TOUCH` (ExzoTikStyle, larpcity #1447).
 mod lazytouch;
+/// `LARP_PRESENT_FAST` (ExzoTikStyle, larpcity #1448): the present's own list sent the short way.
+mod presentfast;
 use lazytouch::FlightTouch;
 /// The grey stand-in for 2D texture views not made yet (larpcity #1818).
 mod neutral;
