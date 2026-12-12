@@ -43,7 +43,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::shadow::Shadow;
@@ -195,9 +195,55 @@ struct Note {
     end: u64,
     first: Instant,
     state: State,
+    /// The copy made or found for it (`LARP_COPYAHEAD_RW`'s pruning).
+    copy: Option<Weak<Shadow>>,
 }
 
-static NOTED: Mutex<BTreeMap<u64, Note>> = Mutex::new(BTreeMap::new());
+impl Note {
+    /// Still worth keeping when the table is full (`LARP_COPYAHEAD_RW=1`):
+    /// its copy is alive, or it was handed less than [`REHAND_MS`] ago.
+    fn alive(&self, now: Instant) -> bool {
+        self.copy.as_ref().is_some_and(|w| w.strong_count() > 0)
+            || now.saturating_duration_since(self.first).as_millis() < u128::from(REHAND_MS)
+    }
+}
+
+/// Read-write: with [`rw_on`] the title's view writes look under the read
+/// lock first.
+static NOTED: RwLock<BTreeMap<u64, Note>> = RwLock::new(BTreeMap::new());
+
+/// `LARP_COPYAHEAD_RW` (on by default since 1.3.3, `=0` turns it off;
+/// from Atlas v1.9, part of its C55,
+/// ciips/ATLAS 95d8677, GPL-3.0-or-later): a view write whose range was
+/// handed less than [`REHAND_MS`] ago is told so under the read lock (the
+/// recording threads do not wait for each other), and a full table lets go
+/// only of its dead notes ([`Note::alive`]) before it is cleared as before.
+/// Their rule that skips a range while its copy is alive is not taken: a
+/// range is handed again after [`REHAND_MS`] as before.
+///
+/// Live (`larp_core::live`): one table either way; asked at each write.
+fn rw_on() -> bool {
+    rw_env()
+}
+
+fn rw_env() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = rw_from(std::env::var_os("LARP_COPYAHEAD_RW").as_deref());
+        if on {
+            tracing::info!(
+                "LARP_COPYAHEAD_RW (on by default, =0 turns it off): buffer-ahead notes read under a read lock, dead \
+                 ones pruned when full (Atlas v1.9 C55)"
+            );
+        }
+        on
+    })
+}
+
+/// [`rw_on`] from the variable's value (`None`: unset).
+fn rw_from(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on_by_default("LARP_COPYAHEAD_RW", value)
+}
 
 /// A copy made ahead, until drawn or aged.
 struct Ahead {
@@ -251,8 +297,17 @@ pub(crate) fn written(address: u64, len: u64) {
         return;
     }
     let now = Instant::now();
+    let rw = rw_on();
+    // (`LARP_COPYAHEAD_RW=1`: handed lately, told under the read lock.)
+    if rw
+        && let Some(n) = NOTED.read().unwrap_or_else(|e| e.into_inner()).get(&address)
+        && n.end == address + len
+        && now.saturating_duration_since(n.first).as_millis() < u128::from(REHAND_MS)
     {
-        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        return;
+    }
+    {
+        let mut noted = NOTED.write().unwrap_or_else(|e| e.into_inner());
         if let Some(n) = noted.get(&address)
             && n.end == address + len
             && now.saturating_duration_since(n.first).as_millis() < u128::from(REHAND_MS)
@@ -260,10 +315,15 @@ pub(crate) fn written(address: u64, len: u64) {
             return;
         }
         if noted.len() >= MOST_NOTED {
-            noted.clear();
-            add(C::NotedCleared, 1);
+            if rw {
+                noted.retain(|_, n| n.alive(now));
+            }
+            if noted.len() >= MOST_NOTED {
+                noted.clear();
+                add(C::NotedCleared, 1);
+            }
         }
-        noted.insert(address, Note { end: address + len, first: now, state: State::Queued });
+        noted.insert(address, Note { end: address + len, first: now, state: State::Queued, copy: None });
     }
     add(C::Handed, 1);
     add(C::HandedMb, len);
@@ -282,8 +342,16 @@ pub(crate) fn written(address: u64, len: u64) {
 }
 
 fn set_state(address: u64, state: State) {
-    if let Some(n) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&address) {
+    set_state_with(address, state, None);
+}
+
+/// [`set_state`], and the copy made or found for it.
+fn set_state_with(address: u64, state: State, copy: Option<Weak<Shadow>>) {
+    if let Some(n) = NOTED.write().unwrap_or_else(|e| e.into_inner()).get_mut(&address) {
         n.state = state;
+        if copy.is_some() {
+            n.copy = copy;
+        }
     }
 }
 
@@ -363,11 +431,11 @@ fn worker() {
                 .unwrap_or_else(|e| e.into_inner())
                 .get_or_insert_with(HashMap::new)
                 .insert(id, Ahead { copy: Arc::downgrade(&copy), bytes: len, frame: now_frame });
-            set_state(address, State::Made(id));
+            set_state_with(address, State::Made(id), Some(Arc::downgrade(&copy)));
         } else {
             add(C::FoundMade, 1);
             add(C::FoundNs, ns);
-            set_state(address, State::Found(id));
+            set_state_with(address, State::Found(id), Some(Arc::downgrade(&copy)));
         }
     }
 }
@@ -416,7 +484,7 @@ pub(crate) fn fetch_end(began: Option<Instant>, address: u64, len: u64, copy: us
     add(C::SlowFetch, 1);
     add(C::SlowFetchNs, ns);
     let noted = NOTED
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .range(..=address)
         .next_back()
@@ -526,4 +594,31 @@ fn line(exit: bool) {
         g(C::OtherCopyAlive),
         g(C::SlowNotHanded),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Note, REHAND_MS, State, rw_from};
+    use std::sync::Weak;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn copyahead_rw_on_by_default_and_zero_turns_it_off() {
+        use std::ffi::OsStr;
+        assert!(rw_from(None));
+        assert!(rw_from(Some(OsStr::new("1"))));
+        assert!(!rw_from(Some(OsStr::new("0"))));
+        assert!(!rw_from(Some(OsStr::new("off"))));
+    }
+
+    #[test]
+    fn a_full_table_keeps_only_notes_with_a_live_copy_or_handed_lately() {
+        let now = Instant::now();
+        let old = now.checked_sub(Duration::from_millis(REHAND_MS + 1)).unwrap();
+        let note = |first, copy| Note { end: 1, first, state: State::Queued, copy };
+        assert!(!note(old, None).alive(now), "old, never made");
+        assert!(!note(old, Some(Weak::new())).alive(now), "old, its copy let go");
+        assert!(note(now, None).alive(now), "handed lately");
+        assert!(note(now, Some(Weak::new())).alive(now), "handed lately, its copy let go");
+    }
 }
