@@ -235,6 +235,7 @@ impl Meter {
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
+        super::uploadpool::second();
         crate::texlinks::second();
         crate::texplaces::second();
         crate::keptagain::second();

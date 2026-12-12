@@ -234,6 +234,10 @@ pub(crate) struct CopyUp {
     pub(crate) class: CopyClass,
     pub(crate) to: ID3D12Resource,
     pub(crate) from: ID3D12Resource,
+    /// The upload memory `from` is in, held with the copy so that it goes
+    /// back to the pool only once the copy is retired (`LARP_UPLOAD_POOL`;
+    /// none for memory of other kinds).
+    pub(crate) upload: Option<std::sync::Arc<uploadpool::PooledUpload>>,
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
@@ -3766,6 +3770,9 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
+    /// Uploads from the pool (`LARP_UPLOAD_POOL=1`), given back at the
+    /// list's reset; counted with `uploads`.
+    pooled: Vec<std::sync::Arc<uploadpool::PooledUpload>>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -3847,6 +3854,15 @@ impl Deferred {
         self.upload_bytes += size;
         self.uploads.push(buffer);
     }
+
+    /// As [`Self::hold_upload`], for upload memory from the pool: given
+    /// back at the list's reset (`LARP_UPLOAD_POOL=1`).
+    fn hold_pooled(&mut self, upload: std::sync::Arc<uploadpool::PooledUpload>) {
+        ALIVE[6].fetch_add(1, Ordering::Relaxed);
+        ALIVE[7].fetch_add(upload.bytes(), Ordering::Relaxed);
+        self.upload_bytes += upload.bytes();
+        self.pooled.push(upload);
+    }
 }
 
 impl Deferred {
@@ -3857,6 +3873,7 @@ impl Deferred {
         let Deferred {
             copies,
             uploads,
+            pooled,
             upload_bytes,
             kept,
             kept_ids,
@@ -3882,10 +3899,12 @@ impl Deferred {
             ends_at_write,
             structures,
         } = self;
-        ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub((uploads.len() + pooled.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
         uploads.reuse();
+        // Back to the pool: the list's last submission finished.
+        pooled.reuse();
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
@@ -3995,7 +4014,11 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        // Dropped without a reset: let go, not given back to the pool.
+        for upload in &self.pooled {
+            upload.let_go_at_drop();
+        }
+        ALIVE[6].fetch_sub((self.uploads.len() + self.pooled.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
@@ -6788,6 +6811,7 @@ impl Host {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
+                    upload: None,
                     offset: send.offset,
                     at: send.at,
                     len: send.len,
@@ -7168,6 +7192,10 @@ impl Host {
             for c in copies {
                 retire(c.from);
                 retire(c.to);
+                // After `from`: the pool takes the memory back at its drop.
+                if let Some(upload) = c.upload {
+                    retire(upload);
+                }
             }
         }
     }
@@ -7304,7 +7332,15 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
-        retire_all(0, drained.uploads.iter().filter_map(|u| u.buffer()).collect());
+        if uploadpool::on() {
+            // (`LARP_UPLOAD_POOL=1`: each arena once, in one retirement; Atlas v1.9 C60)
+            let once = uploadpool::once_each(drained.uploads.iter().filter_map(|u| u.buffer()));
+            if !once.is_empty() {
+                retire_one(0, once);
+            }
+        } else {
+            retire_all(0, drained.uploads.iter().filter_map(|u| u.buffer()).collect());
+        }
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -7382,6 +7418,7 @@ impl Host {
                             mipstat::add(mipstat::UPLOADS, 1);
                             mipstat::add(mipstat::UPLOAD_REGIONS, copies.len());
                             buffers.push(buffer.clone());
+                            let buffer = buffer.resource();
                             let Some(i) = find(&mut seen, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
@@ -7467,7 +7504,15 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        retire_all(0, buffers);
+        // (`LARP_UPLOAD_POOL=1`: each arena once, in one retirement; Atlas v1.9 C60)
+        if uploadpool::on() {
+            let once = uploadpool::once_each(buffers);
+            if !once.is_empty() {
+                retire_one(0, once);
+            }
+        } else {
+            retire_all(0, buffers);
+        }
         drop(seen);
         drop(ops);
         crate::submitzones::to(crate::submitzones::Place::MipsRemake);
@@ -7525,7 +7570,7 @@ impl Host {
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                         };
                         let from = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(&u.buffer),
+                            pResource: std::mem::transmute_copy(u.buffer.resource()),
                             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                         };
@@ -11584,8 +11629,16 @@ impl HostList {
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
     ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// One buffer per copy; with `LARP_UPLOAD_POOL=1` taken from the pool
+    /// and given back at the list's reset (Atlas v1.9 C54).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if uploadpool::on() {
+            let upload = uploadpool::PooledUpload::take(host, size, "")?;
+            name(upload.resource(), || format!("list upload {:#x}", upload.bytes()));
+            let taken = (upload.resource().clone(), upload.data());
+            self.deferred().hold_pooled(upload);
+            return Some(taken);
+        }
         let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
@@ -13442,6 +13495,8 @@ mod copyrec;
 /// `LARP_SUBMIT_TRIMS` (PR #272): retirements in batches, the reaper's budget.
 mod trims;
 pub(crate) use trims::{retire_all, retire_one};
+/// `LARP_UPLOAD_POOL` (Atlas v1.9 C54/C60, as dilih-stable 1.4 has it): upload buffers kept for reuse.
+pub(crate) mod uploadpool;
 use trims::reaper_budget;
 mod copykick;
 pub(crate) mod heapspans;
