@@ -1950,3 +1950,24 @@ mod no_live_quads_tests {
         assert!(said(Some("c10e7d95d8266d2a"), INTEL, false).contains("the 1 pixel programs LARP_NO_LIVE_QUADS names"));
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_SMEM_VEC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_SMEM_VEC` (on, as in dilih-stable 1.4 from sozialamt's PR #354; `0` turns it off): multi-dword
+/// `s_buffer_load_dwordx2/x4/x8/x16` (SRV, heap-picked buffer, table constants at offsets the code computes)
+/// and `global_load_dwordx2/x3/x4` emit vectorized `rawBufferLoad` calls (up to 4 dwords,
+/// `mask = (1 << len) - 1, align = 4`) instead of one 1-dword load (plus offset add, `shifted` wrap check,
+/// and `UMin` clamp) per dword. Exact: D3D12 `rawBufferLoad` bounds-checks per 32-bit component. The
+/// fixed-offset table constants keep `LARP_CONSTANTS_CACHED`'s path. Part of the translation: the shader
+/// cache keys on it.
+pub fn smem_vec() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SMEM_VEC.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SMEM_VEC").map_or(true, |v| v.trim() != "0"))
+}
