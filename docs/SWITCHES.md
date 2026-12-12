@@ -1190,6 +1190,15 @@ None changes the picture. Each is read once; `=0` gives the behaviour from befor
 | `LARP_DLSSG_VRAM_WARN_TAKEN` (on; `=0` off) | `slDLSSGSetOptions` returning `eWarnOutOfVRAM` (the card over its budget) is taken as done, as it is (a warning: the options were applied). Before, a full card had the options given again at every present (GIMZZY V4.6). |
 | `LARP_GEOMETRY_CHUNK_MB=1\|2` (off: 4) | The geometry pool's large reserved buffers get their memory in chunks of 1 or 2 MiB instead of 4: less of the card's memory held beyond the pieces alive (Nerr: 537 MB held for 471 MB of pieces at 4 MiB), at the cost of more tile mappings on the graphics queue, which the copy queue waits for. GIMZZY V4.7 makes 1 MiB its default; here off until measured. |
 
+## Pipeline and ray-tracing ports from larpcity v1.3.1 (cand/larpcity131)
+
+From larpcity/larp `v1.3.1` and `v1.3.1-rc.4` (github.com/larpcity/larp, GPL-3.0-or-later; credits in CREDITS.md).
+None changes the translation or the picture. Each is read once; `=0` gives the behaviour from before the port.
+
+| Switch | What it does |
+|---|---|
+| `LARP_PIPELINE_SHADER_ONCE` (on; `=0` off) | The pipeline workers take the queued pipelines out of order, up to 256 places past the front, so that none starts a pipeline whose new shader another worker is compiling for the first time (the driver compiles a shader at the first pipeline it comes with; two at once compile it twice). With none to pass to, the front one as before. Only the order changes, never which pipelines are made (larpcity #4434: -14 % CPU in a cold world load). Totals in the line `queued ones taken out of order` when the workers run out. |
+
 ## Safe settings
 
 The game never runs on a setting known to break it, or on one that makes no sense (owner, 2026-12-07),

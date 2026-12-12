@@ -939,3 +939,10 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
   GIMZZY's `Host::uav_piece` after Nerr 5.2 / koolaid); DLSS-G's out-of-memory warning taken as done
   (`LARP_DLSSG_VRAM_WARN_TAKEN`; `streamline.rs` `options_taken`, GIMZZY's `done`); the geometry pool's chunk size
   (`LARP_GEOMETRY_CHUNK_MB`, off here; `pieces.rs` `chunk`, GIMZZY's after Nerr's measure).
+
+From larpcity/larp `v1.3.1` (release of 2026-12-11) and `v1.3.1-rc.4` (2026-12-10) (github.com/larpcity/larp,
+GPL-3.0-or-later; branch `cand/larpcity131`), read from their pull requests and fitted by hand to larp-dilih:
+- aptenstudio, larpcity #4434 (merged as 1243a7b09f): the pipeline workers stop compiling the same new shader twice,
+  the queued lane taken out of order past a shader another worker compiles first, with its test
+  (`LARP_PIPELINE_SHADER_ONCE`; `pipeline/make.rs` `Queue::pop_queued`, `Pending::stage_keys`). Ours: only the
+  queued lane (the chunks' lanes and the background one in order), the workers' marks cleared at their next ask.

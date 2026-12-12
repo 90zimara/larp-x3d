@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -257,6 +257,17 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`],
+    /// `LARP_PIPELINE_SHADER_ONCE`): the shader's address (the title's shaders live as
+    /// long as the process), with the low bit set for a quad mask variant's pixel stage,
+    /// which runs a program of its own (`Shader::quad_translated`).
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
+        self.shaders
+            .iter()
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
     }
 
     /// Whether it is a compute pipeline.
@@ -1633,12 +1644,39 @@ fn note_deferred_drop(p: &Pending, frame: u64) {
     }
 }
 
+/// How far into the queued lane [`Queue::pop`] looks for a pipeline none of whose new
+/// shaders another worker is compiling (`LARP_PIPELINE_SHADER_ONCE`): the title creates a
+/// material's variants one after another, more than 64 of them in its world's load
+/// (larpcity's model of the queue over 22,882 pipelines: 441 starts beside a compile at
+/// 64, 4 at 256).
+const SHADER_ONCE_SCAN: usize = 256;
+
+/// `LARP_PIPELINE_SHADER_ONCE` (on unless `=0`; larpcity/larp #4434, aptenstudio): the
+/// queued lane is taken out of order so that no worker starts a pipeline whose new
+/// shader another worker is compiling ([`Queue::pop_queued`]). `=0`: strictly in order.
+fn shader_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch_on("LARP_PIPELINE_SHADER_ONCE"))
+}
+
+/// Pipelines taken from the queued lane past its front one, and those taken from its front
+/// with one of their new shaders being compiled by another worker all the same (none to
+/// pass to within [`SHADER_ONCE_SCAN`]): `LARP_PIPELINE_SHADER_ONCE`, said with the
+/// drained line ([`say_drained`]).
+static SHADER_ONCE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     near: VecDeque<Arc<Pending>>,
     far: VecDeque<Arc<Pending>>,
     background: VecDeque<Arc<Pending>>,
+    /// Every shader a taken pipeline had ([`Pending::stage_keys`]): the driver compiles
+    /// each at the first pipeline it comes with (`LARP_PIPELINE_SHADER_ONCE`).
+    started: BTreeSet<usize>,
+    /// Of those, the ones that first pipeline is still being made with, and by which
+    /// worker: until that worker asks again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
 }
 
 impl Queue {
@@ -1649,7 +1687,56 @@ impl Queue {
             near: VecDeque::new(),
             far: VecDeque::new(),
             background: VecDeque::new(),
+            started: BTreeSet::new(),
+            compiling: Vec::new(),
         }
+    }
+
+    /// Worker `worker` made what it took last (it asks again, [`next`]).
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
+    }
+
+    /// `p`, taken by worker `worker`: its shaders that no pipeline came with before are
+    /// compiled by it now (`LARP_PIPELINE_SHADER_ONCE`).
+    fn note_taken(&mut self, p: &Pending, worker: usize) {
+        if !shader_once() {
+            return;
+        }
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
+    }
+
+    /// The next queued one ([`QUEUED`]): the first, within [`SHADER_ONCE_SCAN`] of the
+    /// front, none of whose shaders another worker is compiling for the first time; else
+    /// the front one (`LARP_PIPELINE_SHADER_ONCE`; off, the front one). The host driver
+    /// compiles each new shader at the pipeline it first comes with and reuses it whatever
+    /// the partner or state (larpcity's measure, NVIDIA, cold cache: 5.0 s for a pipeline
+    /// with a new mesh and pixel shader, 37 ms with both compiled), and the title creates
+    /// a material's variants one after another: taken in order, 12 workers started 5,943 of
+    /// a world load's 22,882 pipelines while one of their shaders was compiled elsewhere,
+    /// and the driver compiled it again (8,354 s of process time; 7,164 s, -14 %, with
+    /// this). Only the order changes, never what is made.
+    fn pop_queued(&mut self) -> Option<Arc<Pending>> {
+        // A queued entry can have been asked for since, and claimed.
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let front = self.queued.front()?;
+        let busy = |p: &Pending| p.stage_keys().any(|k| self.compiling.iter().any(|&(_, c)| c == k));
+        if !shader_once() || self.compiling.is_empty() || !busy(front) {
+            return self.queued.pop_front();
+        }
+        let at = self
+            .queued
+            .iter()
+            .take(SHADER_ONCE_SCAN)
+            .position(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED && !busy(p));
+        SHADER_ONCE[usize::from(at.is_none())].fetch_add(1, Ordering::Relaxed);
+        self.queued.remove(at.unwrap_or(0))
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -1679,8 +1766,18 @@ impl Queue {
     /// (while fewer than [`background_makers`] make one; `MAKING_BACKGROUND`).
     /// Nothing ahead or in the background while the title waits for a make or
     /// one it asked for is being made: those share the driver (a 7.3 s title
-    /// make beside ahead work, 2026-12-08).
-    fn pop(&mut self) -> Option<(Arc<Pending>, bool, bool)> {
+    /// make beside ahead work, 2026-12-08). The queued are taken by
+    /// [`Queue::pop_queued`]; what worker `worker` takes is noted as compiled by it
+    /// ([`Queue::note_taken`]).
+    fn pop(&mut self, worker: usize) -> Option<(Arc<Pending>, bool, bool)> {
+        let found = self.pop_lanes();
+        if let Some((p, _, _)) = &found {
+            self.note_taken(p, worker);
+        }
+        found
+    }
+
+    fn pop_lanes(&mut self) -> Option<(Arc<Pending>, bool, bool)> {
         let take = |q: &mut VecDeque<Arc<Pending>>, state: u8| {
             std::iter::from_fn(|| q.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == state)
         };
@@ -1699,9 +1796,8 @@ impl Queue {
         if found.is_none() && !title && busy < chunked::AHEAD_FAR_WORKERS {
             found = take(&mut self.far, FAR).map(|p| (p, true));
         }
-        // A queued entry can have been asked for since, and claimed.
         if found.is_none() {
-            found = take(&mut self.queued, QUEUED).map(|p| (p, false));
+            found = self.pop_queued().map(|p| (p, false));
         }
         if found.is_none() && !title && BACKGROUND_NOW.load(Ordering::Relaxed) < background_makers() {
             let p = take(&mut self.background, BACKGROUND)?;
@@ -1795,11 +1891,14 @@ fn world_workers_asked(v: Option<&str>) -> u64 {
     v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (1..=32).contains(n)).unwrap_or(0)
 }
 
-fn next() -> (Arc<Pending>, bool, bool) {
+/// The next pipeline for worker `worker` to make; what it took before is made
+/// ([`Queue::done`]).
+fn next(worker: usize) -> (Arc<Pending>, bool, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue.done(worker);
     loop {
         if TAKEN.load(Ordering::Relaxed) < active_workers()
-            && let Some(p) = queue.pop()
+            && let Some(p) = queue.pop(worker)
         {
             TAKEN.fetch_add(1, Ordering::Relaxed);
             return p;
@@ -2007,7 +2106,7 @@ fn workers() -> bool {
                         // `LARP_PIPELINE_COMMIT_GUARD`: past the first two, none taken while memory is short at the menu.
                         wait_for_memory(i);
                         let asked = Instant::now();
-                        let (p, made_ahead, for_title) = next();
+                        let (p, made_ahead, for_title) = next(i);
                         crate::cpus::bulk_thread("pipeline makers");
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
@@ -2107,6 +2206,15 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+        let [passed, front] = [&SHADER_ONCE[0], &SHADER_ONCE[1]].map(|n| n.load(Ordering::Relaxed));
+        if passed + front > 0 {
+            tracing::info!(
+                taken_past_the_front = passed,
+                taken_beside_a_compile = front,
+                "host pipelines: queued ones taken out of order so that no new shader is compiled by two workers \
+                 at once (LARP_PIPELINE_SHADER_ONCE; totals since the start)"
+            );
+        }
     }
 }
 
@@ -2238,7 +2346,7 @@ mod tests {
         for (p, priority) in [(&b1, BACKGROUND), (&q, QUEUED), (&b2, BACKGROUND), (&asked, BACKGROUND)] {
             assert_eq!(queue.push(p, priority), Some(true));
         }
-        let next = |queue: &mut Queue| queue.pop().map(|(p, ahead, title)| (Arc::as_ptr(&p), ahead, title));
+        let next = |queue: &mut Queue| queue.pop(0).map(|(p, ahead, title)| (Arc::as_ptr(&p), ahead, title));
         assert_eq!(next(&mut queue), Some((Arc::as_ptr(&q), false, false)));
         assert_eq!(queue.push(&asked, REQUESTED), Some(true), "counted once asked for");
         assert_eq!(next(&mut queue), Some((Arc::as_ptr(&asked), false, true)));
@@ -2259,6 +2367,62 @@ mod tests {
         assert_eq!(queue.push(&b2, QUEUED), None);
         assert_eq!(queue.push(&b2, REQUESTED), None);
         BACKGROUND_NOW.store(0, Ordering::Relaxed);
+    }
+
+    /// `LARP_PIPELINE_SHADER_ONCE` (larpcity #4434's test, fitted): the queued lane
+    /// passes over a pipeline whose new shader another worker is compiling, takes the
+    /// front one when there is none to pass to, and a quad mask variant shares its base's
+    /// mesh program, not its pixel one.
+    #[test]
+    fn queued_lane_passes_over_a_shader_another_worker_compiles_first() {
+        if !shader_once() {
+            return;
+        }
+        let shader = |stage: &'static str, name: &str| {
+            super::super::shader(stage, format!("larp-test {stage} {name} (shader once)").as_bytes())
+        };
+        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| shader("mesh", n));
+        let [pa, pb, pc, pd, pf, pg] = ["pa", "pb", "pc", "pd", "pf", "pg"].map(|n| shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let names = |p: &Pending| {
+            let id = |s: &Arc<Shader>| {
+                [(&m1, "m1"), (&m2, "m2"), (&m3, "m3"), (&m4, "m4"), (&pa, "pa"), (&pb, "pb"), (&pc, "pc")]
+                    .into_iter()
+                    .chain([(&pd, "pd"), (&pf, "pf"), (&pg, "pg")])
+                    .find(|(k, _)| Arc::ptr_eq(k, s))
+                    .map_or("?", |(_, n)| n)
+            };
+            p.shaders.iter().map(id).collect::<Vec<_>>().join("+")
+        };
+        // (Nothing asked for here: `chunked::TITLE_WANTS` is another test's.)
+        let mut queue = Queue::new();
+        let took = |queue: &mut Queue, worker: usize| {
+            queue.done(worker);
+            let (p, _, _) = queue.pop(worker).expect("a pipeline queued");
+            names(&p)
+        };
+        let [a1, a2, b1, c1] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)];
+        for p in [&a1, &a2, &b1, &c1] {
+            queue.push(p, QUEUED);
+        }
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        // m1 is being compiled by worker 0: a2 waits, not compiled twice.
+        assert_eq!(took(&mut queue, 1), "m2+pc");
+        // Worker 0 made a1: m1 is compiled, a2 is next again, in order.
+        assert_eq!(took(&mut queue, 0), "m1+pb");
+        assert_eq!(took(&mut queue, 1), "m3+pd");
+        // With none to pass to, the front one is made anyway.
+        let [e1, e2] = [of(&m4, &pf), of(&m4, &pg)];
+        queue.push(&e1, QUEUED);
+        queue.push(&e2, QUEUED);
+        assert_eq!(took(&mut queue, 0), "m4+pf");
+        assert_eq!(took(&mut queue, 1), "m4+pg");
+        assert!(queue.pop(2).is_none());
+        // A quad mask variant shares its base's mesh program, not its pixel one.
+        let quad = Pending::quad_of(&a1);
+        let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
+        assert_eq!(base[0], variant[0]);
+        assert_ne!(base[1], variant[1]);
     }
 
     /// Off (the default), a compute pipeline is never put in the background.

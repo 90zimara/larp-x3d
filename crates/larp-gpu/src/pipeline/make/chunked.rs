@@ -607,7 +607,7 @@ mod tests {
         }
         q.push(&r, REQUESTED);
         AHEAD_BUSY.store(0, Ordering::Relaxed);
-        let mut next = || q.pop().map(|(p, ahead, _)| (Arc::as_ptr(&p), ahead));
+        let mut next = || q.pop(0).map(|(p, ahead, _)| (Arc::as_ptr(&p), ahead));
         assert_eq!(next(), Some((Arc::as_ptr(&r), false)));
         // (Its make ended: ahead work goes on.)
         TITLE_WANTS.store(0, Ordering::Relaxed);
@@ -647,7 +647,7 @@ mod tests {
         q.push(&r, REQUESTED);
         AHEAD_BUSY.store(0, Ordering::Relaxed);
         TITLE_WANTS.store(0, Ordering::Relaxed);
-        let mut next = || q.pop().map(|(p, ahead, title)| (Arc::as_ptr(&p), ahead, title));
+        let mut next = || q.pop(0).map(|(p, ahead, title)| (Arc::as_ptr(&p), ahead, title));
         assert_eq!(next(), Some((Arc::as_ptr(&r), false, true)), "asked for: counted as the title's");
         assert_eq!(TITLE_WANTS.load(Ordering::Relaxed), 1);
         assert_eq!(next(), Some((Arc::as_ptr(&queued), false, false)), "the near ring waits");
