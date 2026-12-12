@@ -2250,8 +2250,9 @@ pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
 }
 
-/// `LARP_TEX_AHEAD=1` (off by default: held back after the 1.3 playtest's water reports; speed series 2
-/// 2026-12-09: 1% low 29.4 vs 26.0-26.5 fps, standing still): a mip handle's texture is made where
+/// `LARP_TEX_AHEAD` (on by default, as dilih-stable 1.4 since 1.3.3; `=0` turns it off; held back after the 1.3
+/// playtest's water reports until then; speed series 2 2026-12-09: 1% low 29.4 vs 26.0-26.5 fps, standing still):
+/// a mip handle's texture is made where
 /// its read lands and is detiled ([`landed`], on the storage worker that
 /// served the read), before its upload is queued, in place of at the first
 /// submission that drains the upload (`Host::mips_send`, under the
@@ -2260,12 +2261,29 @@ pub(crate) fn submission() {
 fn tex_ahead() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_TEX_AHEAD").is_ok_and(|v| v.trim() == "1");
+        let on = tex_ahead_from(std::env::var_os("LARP_TEX_AHEAD").as_deref());
         if on {
-            tracing::info!("mip handles: textures are made where their reads land, ahead of the submission (LARP_TEX_AHEAD=1)");
+            tracing::info!(
+                "mip handles: textures are made where their reads land, ahead of the submission (LARP_TEX_AHEAD, on by \
+                 default, =0 turns it off)"
+            );
         }
         on
     })
+}
+
+/// `LARP_TEX_AHEAD` unset, `1` or anything but `0`/`off`: on (dilih-stable 1.4's default since 1.3.3).
+fn tex_ahead_from(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on_by_default("LARP_TEX_AHEAD", value)
+}
+
+#[cfg(test)]
+#[test]
+fn tex_ahead_on_by_default_and_zero_turns_it_off() {
+    use std::ffi::OsStr;
+    assert!(tex_ahead_from(None));
+    assert!(tex_ahead_from(Some(OsStr::new("1"))));
+    assert!(!tex_ahead_from(Some(OsStr::new("0"))));
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
