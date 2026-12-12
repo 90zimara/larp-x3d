@@ -64,25 +64,42 @@ impl Mode {
     }
 }
 
+/// What a task calls: a task-queue callback, or an async block's completion
+/// routine read from the block before its status was published (larp #5490).
+#[derive(Clone, Copy)]
+enum TaskCallback {
+    Queue(Callback),
+    Completion(CompletionRoutine),
+}
+
 /// A title callback and its context (addresses, so tasks can cross threads).
 #[derive(Clone, Copy)]
 struct Task {
     context: usize,
-    callback: usize,
+    callback: TaskCallback,
 }
 
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
             context: context as usize,
-            callback: callback as usize,
+            callback: TaskCallback::Queue(callback),
+        }
+    }
+
+    /// `routine` called with `block`; the block is not read again.
+    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
+        Task {
+            context: block as usize,
+            callback: TaskCallback::Completion(routine),
         }
     }
 
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        match self.callback {
+            TaskCallback::Queue(callback) => callback(self.context as *mut c_void, canceled),
+            TaskCallback::Completion(routine) => routine(self.context as *mut AsyncBlock),
+        }
     }
 }
 
@@ -590,13 +607,6 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
 /// Records the result (the first one wins), wakes waiters and queues the
 /// completion routine on the block's completion port.
 pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     let Some(call) = call(block) else { return };
     if result == E_PENDING {
         return;
@@ -605,10 +615,16 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     if *done {
         return;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
+    // Read the routine and take a reference to its queue before publishing:
+    // once the status is set (or the cleanup below runs) the title may free
+    // or reuse the block and close the queue's handle. Before, the routine
+    // was read from the block again when it ran, and the queue looked up
+    // after publishing (larp #5490).
     // SAFETY: a block in flight is valid.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let (completion_queue, routine) = unsafe {
+        let routine = (*block).callback;
+        (routine.and_then(|_| queue((*block).queue)), routine)
+    };
     let (status, size) = words(block);
     if result < 0 || required_size == 0 {
         release(block);
@@ -618,9 +634,9 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     *done = true;
     call.finished.notify_all();
     drop(done);
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
+    if let Some(routine) = routine {
+        let task = Task::completion(block, routine);
+        match completion_queue {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }
@@ -1031,3 +1047,48 @@ static VTABLE: Methods<31> = Methods([
     m_check_thread as *const (),       // 0xe8
     missing::<30> as *const (),        // 0xf0
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static RAN: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+        S_OK
+    }
+
+    extern "system" fn routine(_block: *mut AsyncBlock) {
+        RAN.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// larp #5490: the completion routine runs as read at completion, even
+    /// when the title reuses the block (clears its routine) and closes its
+    /// queue handle before the completion port is dispatched.
+    #[test]
+    fn completion_routine_and_queue_kept_past_publishing() {
+        let mut handle: *const Queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(Mode::Manual as u32, Mode::Manual as u32, &mut handle), S_OK);
+        let mut dispatcher: *const Queue = std::ptr::null();
+        assert_eq!(XTaskQueueDuplicateHandle(handle, &mut dispatcher), S_OK);
+        let mut block = AsyncBlock {
+            queue: handle,
+            context: std::ptr::null_mut(),
+            callback: Some(routine),
+            internal: [0; 4],
+        };
+        let block_ptr: *mut AsyncBlock = &mut block;
+        assert_eq!(XAsyncBegin(block_ptr, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(provider)), S_OK);
+        XAsyncComplete(block_ptr, S_OK, 0);
+        assert_eq!(XAsyncGetStatus(block_ptr, false), S_OK);
+        // The title reuses the block and closes the handle it gave.
+        // SAFETY: our block, not in flight any more.
+        unsafe { (*block_ptr).callback = None };
+        XTaskQueueCloseHandle(handle);
+        let before = RAN.load(Ordering::SeqCst);
+        assert!(XTaskQueueDispatch(dispatcher, COMPLETION, 0));
+        assert_eq!(RAN.load(Ordering::SeqCst), before + 1);
+        XTaskQueueCloseHandle(dispatcher);
+    }
+}
