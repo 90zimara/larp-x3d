@@ -77,6 +77,8 @@ pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
 pub use larp_gpu::nvprofile;
+pub use larp_gpu::background;
+pub use larp_gpu::frame::draws_per_frame as frame_draws;
 pub use larp_gpu::vendor;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
