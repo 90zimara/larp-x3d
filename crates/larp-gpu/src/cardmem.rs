@@ -485,7 +485,7 @@ const HOLD_MS: u64 = 60_000;
 pub(crate) fn spike_give_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_SPIKE_GIVE_BACK").is_ok_and(|v| v.trim() == "1");
+        let on = crate::memguard::switch("LARP_SPIKE_GIVE_BACK");
         if on {
             tracing::info!(
                 "LARP_SPIKE_GIVE_BACK=1: after a burst of card memory (past the budget, or up a tenth of it within {} s), \

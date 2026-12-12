@@ -54,7 +54,7 @@ const MOST_NAMES: usize = 65_536;
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_KEPT_AGAIN").is_ok_and(|v| v.trim() == "1");
+        let on = crate::memguard::switch("LARP_KEPT_AGAIN");
         if on {
             tracing::info!(
                 "LARP_KEPT_AGAIN=1: a kept texture asked for again within {} s of its drop is protected while it is used \

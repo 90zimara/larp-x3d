@@ -1449,7 +1449,7 @@ const FR_FLUSH_MS: u64 = 5_000;
 fn free_ranges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_HEAPS_FREE_RANGES").is_ok_and(|v| v.trim() == "1");
+        let on = crate::memguard::switch("LARP_HEAPS_FREE_RANGES");
         if on {
             tracing::info!(
                 "LARP_HEAPS_FREE_RANGES=1: at {FR_PCT}% of the card's budget or more (and {} s after the memory watch's \
@@ -1575,7 +1575,7 @@ const BUD_FLUSH_MS: u64 = 2_000;
 fn heaps_budget() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_HEAPS_BUDGET").is_ok_and(|v| v.trim() == "1");
+        let on = crate::memguard::switch("LARP_HEAPS_BUDGET");
         if on {
             tracing::info!(
                 "LARP_HEAPS_BUDGET=1: a card heap of placed buffers (geometry, ray tracing) made on demand past the card's \
