@@ -948,3 +948,11 @@ GPL-3.0-or-later; branch `cand/larpcity131`), read from their pull requests and 
   queued lane (the chunks' lanes and the background one in order), the workers' marks cleared at their next ask.
 - SteamEngineAmur, larpcity #2335 (merged as ad2639f9eb): the ray-tracing counts buffer in the card's memory in builds
   that never read it on the CPU (`LARP_RT_COUNTS_VRAM`; `rt.rs` `make_ready`, `counts_on_card`, with its test).
+
+From cuddlyblanket/larp-frontier v2026.12.12.RC11.2 (github.com/cuddlyblanket/larp-frontier, commit 4c38f7e,
+GPL-3.0-or-later; branch `cand/visual`), each read from the diff and ported by hand, one commit each:
+- 6d88d32 (mythical; itself from a fork of larp 6c72989 by way of larp-xmem 255065e) and 7fef5b8 (RC11): the console
+  sampler's secondary LOD bias, where the title puts its upscaler's bias, reaching the host, eased by the upscaler's
+  mode as RC11's auto does (`crates/larp-gpu/src/sampler.rs` `level_bias`, `auto_offset`, its registry of the
+  upscaler's samplers made again when the render size changes; `LARP_TEXTURE_BIAS` = auto, off or 0-2; no F10 row
+  here).

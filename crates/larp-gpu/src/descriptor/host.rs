@@ -439,6 +439,8 @@ impl HostHeap {
                                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step },
                             );
                         }
+                        // (Its upscaler samplers made again when the render size changes: `crate::sampler`.)
+                        crate::sampler::note_heap(&heap, start, size as usize * step);
                     }
                     (heap, count, size)
                 }
@@ -636,7 +638,9 @@ impl HostHeap {
     /// A plain point sampler at slot `index`, for sampler slots without a
     /// view.
     fn null_sampler(&self, index: u32) {
-        null_sampler(self.cpu(index));
+        let at = self.cpu(index);
+        null_sampler(at);
+        crate::sampler::written(at.ptr, None);
     }
 }
 
@@ -3781,12 +3785,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
+            crate::sampler::written(at.ptr, None);
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
+            crate::sampler::written(at.ptr, Some(words));
             Some((None, 0))
         }
         View::Placed(unordered, resource, desc) => {

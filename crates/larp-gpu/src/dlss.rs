@@ -268,7 +268,16 @@ pub fn missing(upscaler: u32, why: &str) {
 /// grid: [`render_size`]); from any thread, taken at the title's frame
 /// reset.
 pub fn ask_scale(scale: f64) {
-    ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    let was = ASKED_SCALE.swap((scale as f32).to_bits(), Relaxed);
+    if was != (scale as f32).to_bits() {
+        crate::sampler::render_scale_changed();
+    }
+}
+
+/// The render size asked for, as a part of the output size (`crate::sampler`'s auto texture bias; larp-frontier
+/// 7fef5b8).
+pub(crate) fn render_scale() -> f32 {
+    f32::from_bits(ASKED_SCALE.load(Relaxed))
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
