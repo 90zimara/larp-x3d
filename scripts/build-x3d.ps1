@@ -56,6 +56,9 @@ if ($Variant -eq 'pgo') {
     if (-not $Profdata -or -not (Test-Path -PathType Leaf $Profdata)) { throw "pgo: no profile at '$Profdata' (-Profdata or `$env:LARP_PGO_PROFDATA)" }
     $rust += @("-Cprofile-use=$Profdata")
 }
+# Source paths in the program's messages: the checkout's as '.', the user profile's (the cargo registry, rustup) as
+# '~', as scripts\package-testers.ps1 builds, so no path of this PC's user ends up in a shared exe.
+$rust += @("--remap-path-prefix=$($env:USERPROFILE)=~", "--remap-path-prefix=$repo=.")
 # RUSTFLAGS replaces any [build]/[target] rustflags of the configuration (there are none today).
 $env:RUSTFLAGS = $rust -join ' '
 Write-Host "build-x3d: $Variant; RUSTFLAGS=$env:RUSTFLAGS"
