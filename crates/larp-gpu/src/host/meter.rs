@@ -242,6 +242,7 @@ impl Meter {
         crate::keptagain::second();
         crate::drivercache::second();
         crate::barriers::loom_second(frames);
+        super::preludes::report(frames);
         crate::memwatch::start();
         super::objects_line();
         crate::heapfeed::line(frames);

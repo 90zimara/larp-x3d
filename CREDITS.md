@@ -999,3 +999,5 @@ each, with 1.4.1's switches and defaults (`docs/SWITCHES.md`, "dilih-stable 1.4.
 - 1.2's Loom C24 and C51C (the Atlas package), as 1.4.1 has them: `LARP_NARROW_INDIRECT` and
   `LARP_CLAMP_WAIT_NARROW` (`crates/larp-gpu/src/barriers/clampwait.rs`, without 1.4.1's `LARP_SYNC_AFTER_COPY`;
   `Wait::ClampBefore` in `barriers.rs` and its use in `indirect.rs` `clamp_into_at`).
+- The Atlas package's Loom C63, narrowed as in 1.4.1: `LARP_WDDM_BATCH` (`crates/larp-gpu/src/host/preludes.rs`
+  whole and its use in `host.rs` `texture_send`, `texture_drain`, `mips_send`).

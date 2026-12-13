@@ -7216,10 +7216,16 @@ impl Host {
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         crate::submitzones::to(crate::submitzones::Place::TexMips);
-        self.mips_send(number);
+        let mut held = preludes::Preludes::default();
+        self.mips_send(number, &mut held);
         crate::submitzones::to(crate::submitzones::Place::TexDrain);
         if let Some(drained) = crate::texevents::take() {
-            self.texture_drain(number, drained);
+            self.texture_drain(number, drained, &mut held);
+        }
+        // (`LARP_WDDM_BATCH`: both in one call)
+        // SAFETY: closed lists of ours for the graphics queue.
+        if crate::submitzones::host(|| unsafe { held.flush(&self.queues[crate::queues::GRAPHICS]) }) {
+            self.card_sent(crate::queues::GRAPHICS);
         }
         crate::submitzones::to(crate::submitzones::Place::TexDue);
         let due = crate::texevents::due();
@@ -7251,7 +7257,7 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, held: &mut preludes::Preludes) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -7289,7 +7295,7 @@ impl Host {
             // upload buffers (retired below, held by the drain until then),
             // footprints inside them.
             let sent = unsafe {
-                (|| -> windows::core::Result<()> {
+                (|| -> windows::core::Result<bool> {
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
@@ -7314,22 +7320,21 @@ impl Host {
                         list.ResourceBarrier(&to_read);
                     }
                     crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let now = crate::submitzones::host(|| -> windows::core::Result<bool> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        Ok(())
+                        Ok(held.send(&self.queues[crate::queues::GRAPHICS], list.cast()?))
                     })?;
-                    Ok(())
+                    Ok(now)
                 })()
             };
-            if let Err(e) = sent {
-                fail(format_args!("the texture events' uploads could not be sent ({e})"));
-            }
+            let now = sent.unwrap_or_else(|e| fail(format_args!("the texture events' uploads could not be sent ({e})")));
             for (h, _) in &textures {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
+            if now {
+                self.card_sent(crate::queues::GRAPHICS);
+            }
         }
         // Until this submission has finished (it is counted started).
         if uploadpool::on() {
@@ -7364,7 +7369,7 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    fn mips_send(&self, number: u64, held: &mut preludes::Preludes) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
@@ -7410,7 +7415,7 @@ impl Host {
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
-            (|| -> windows::core::Result<()> {
+            (|| -> windows::core::Result<bool> {
                 let mut barriers = Vec::new();
                 for op in &ops {
                     match op {
@@ -7477,17 +7482,14 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
+                let now = crate::submitzones::host(|| -> windows::core::Result<bool> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
+                    Ok(held.send(&self.queues[crate::queues::GRAPHICS], list.cast()?))
                 })?;
-                Ok(())
+                Ok(now)
             })()
         };
-        if let Err(e) = sent {
-            fail(format_args!("the mip handles' copies could not be sent ({e})"));
-        }
+        let now = sent.unwrap_or_else(|e| fail(format_args!("the mip handles' copies could not be sent ({e})")));
         for s in &seen {
             s.hosted.drained();
         }
@@ -7502,7 +7504,9 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if now {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         // (`LARP_UPLOAD_POOL=1`: each arena once, in one retirement; Atlas v1.9 C60)
         if uploadpool::on() {
@@ -13512,6 +13516,8 @@ mod lean;
 mod lazytouch;
 /// `LARP_PRESENT_FAST` (ExzoTikStyle, larpcity #1448): the present's own list sent the short way.
 mod presentfast;
+/// `LARP_WDDM_BATCH` (Atlas Loom C63, by way of dilih-stable 1.4.1): the texture events' graphics lists in one call.
+pub(crate) mod preludes;
 use lazytouch::FlightTouch;
 /// The grey stand-in for 2D texture views not made yet (larpcity #1818).
 mod neutral;
