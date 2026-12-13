@@ -1001,3 +1001,6 @@ each, with 1.4.1's switches and defaults (`docs/SWITCHES.md`, "dilih-stable 1.4.
   `Wait::ClampBefore` in `barriers.rs` and its use in `indirect.rs` `clamp_into_at`).
 - The Atlas package's Loom C63, narrowed as in 1.4.1: `LARP_WDDM_BATCH` (`crates/larp-gpu/src/host/preludes.rs`
   whole and its use in `host.rs` `texture_send`, `texture_drain`, `mips_send`).
+- LarpCeption 57fa115 (which names LarpCity #4270 and #4283), as written anew for 1.4.1:
+  `LARP_PIPELINE_BUDGET_FIX` (`crates/larp-gpu/src/pipeline/make.rs` `budget_take_newest`,
+  `run_with_newest_frame_budget`, `run_in_budget`), with 1.4.1's tests.

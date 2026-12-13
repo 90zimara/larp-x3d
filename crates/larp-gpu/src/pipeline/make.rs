@@ -1516,12 +1516,94 @@ fn run_with_frame_budget(
     );
 }
 
+/// `LARP_PIPELINE_BUDGET_FIX` (on by default since 1.4.1, `=0` turns it off; after LarpCeption
+/// 57fa115, from LarpCity #4270/#4283): the wait budget is the newest frame's
+/// ([`budget_take_newest`]). Without it a thread on frame N and one on
+/// N + 1 each find the other's frame in the budget and begin it anew, so
+/// one frame can be given more than the budget (1.4's run). Read once.
+fn budget_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = budget_fix_from(std::env::var_os("LARP_PIPELINE_BUDGET_FIX").as_deref());
+        if on {
+            tracing::info!(
+                "LARP_PIPELINE_BUDGET_FIX (on by default, =0 turns it off): the pipeline wait budget is the newest frame's; \
+                 a thread on an older frame gets none"
+            );
+        }
+        on
+    })
+}
+
+/// [`budget_fix`] from the switch's value (`None`: unset, on).
+fn budget_fix_from(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on_by_default("LARP_PIPELINE_BUDGET_FIX", value)
+}
+
+/// [`budget_fix`]'s share of the frame budget for a thread on `frame`, taken
+/// whole (given back in part by [`run_with_newest_frame_budget`]). `spent.0`
+/// is the newest frame a wait began in (`u64::MAX`: none yet): a newer frame
+/// begins its budget, the same frame takes what is left, an older one gets
+/// nothing and leaves the newest frame's count as it is.
+fn budget_take_newest(spent: &mut (u64, Duration), budget: Duration, frame: u64) -> Duration {
+    if spent.0 == u64::MAX || frame > spent.0 {
+        *spent = (frame, budget);
+        budget
+    } else if frame == spent.0 {
+        let left = budget.saturating_sub(spent.1);
+        spent.1 += left;
+        left
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// [`run_with_frame_budget`] with [`budget_take_newest`] (`LARP_PIPELINE_BUDGET_FIX`, on by default).
+fn run_with_newest_frame_budget(
+    spent_lock: &Mutex<(u64, Duration)>,
+    budget: Duration,
+    frame: u64,
+    f: impl FnOnce(Duration),
+) {
+    let left = {
+        let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
+        budget_take_newest(&mut spent, budget, frame)
+    };
+    if left.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    f(left);
+    let waited = started.elapsed().min(left);
+    {
+        let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // (a newer frame that began meanwhile has its own budget)
+        if spent.0 == frame {
+            spent.1 = spent.1.saturating_sub(left - waited);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        crate::copystat::C::PipelineWaitUs,
+        started.elapsed().as_micros() as u64,
+    );
+}
+
+/// The frame budget's run: the newest frame's with [`budget_fix`], else 1.4's.
+fn run_in_budget(spent_lock: &Mutex<(u64, Duration)>, budget: Duration, frame: u64, f: impl FnOnce(Duration)) {
+    if budget_fix() {
+        run_with_newest_frame_budget(spent_lock, budget, frame, f);
+    } else {
+        run_with_frame_budget(spent_lock, budget, frame, f);
+    }
+}
+
 fn wait(p: &Pending, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+    run_in_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         if !p.computes() && claim(p) {
@@ -1537,7 +1619,7 @@ fn wait(p: &Pending, frame: u64) {
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, budget, frame, |left| {
+    run_in_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
     });
 }
@@ -2473,5 +2555,107 @@ mod tests {
         std::panic::set_hook(hook);
         assert!(panicked);
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// `LARP_PIPELINE_BUDGET_FIX` (on by default): an older frame takes nothing and leaves the newest
+    /// frame's count; the newest frame takes what is left; a newer one begins anew.
+    #[test]
+    fn the_newest_frame_owns_the_budget() {
+        let budget = Duration::from_millis(500);
+        let mut spent = (u64::MAX, Duration::ZERO);
+        assert_eq!(budget_take_newest(&mut spent, budget, 11), budget);
+        spent.1 = Duration::from_millis(200);
+        assert_eq!(budget_take_newest(&mut spent, budget, 10), Duration::ZERO);
+        assert_eq!(spent, (11, Duration::from_millis(200)));
+        assert_eq!(budget_take_newest(&mut spent, budget, 11), Duration::from_millis(300));
+        assert_eq!(budget_take_newest(&mut spent, budget, 11), Duration::ZERO);
+        assert_eq!(budget_take_newest(&mut spent, budget, 12), budget);
+        assert_eq!(spent, (12, budget));
+    }
+
+    /// Two threads on frames N + 1 and N: with the fix the one on N gets no budget while
+    /// N + 1's is taken (and does not begin N's anew); 1.4's run (the switch off) gives it a
+    /// whole budget, the bug.
+    #[test]
+    fn threads_on_adjacent_frames_cannot_reset_each_others_budget() {
+        use std::sync::mpsc;
+        let budget = Duration::from_millis(500);
+        for fixed in [true, false] {
+            let spent: Arc<Mutex<(u64, Duration)>> = Arc::new(Mutex::new((u64::MAX, Duration::ZERO)));
+            let run = move |s: &Mutex<(u64, Duration)>, frame: u64, f: &mut dyn FnMut(Duration)| {
+                if fixed {
+                    run_with_newest_frame_budget(s, budget, frame, f);
+                } else {
+                    run_with_frame_budget(s, budget, frame, f);
+                }
+            };
+            let (taken_tx, taken_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let newer = {
+                let spent = spent.clone();
+                std::thread::spawn(move || {
+                    run(&spent, 8, &mut |left| {
+                        taken_tx.send(left).unwrap();
+                        go_rx.recv().unwrap();
+                    });
+                })
+            };
+            // Frame 8's thread holds the whole budget while it waits.
+            assert_eq!(taken_rx.recv().unwrap(), budget);
+            let mut older = None;
+            run(&spent, 7, &mut |left| older = Some(left));
+            let mut same = None;
+            run(&spent, 8, &mut |left| same = Some(left));
+            go_tx.send(()).unwrap();
+            newer.join().unwrap();
+            if fixed {
+                assert_eq!(older, None, "a thread on the older frame waited");
+                assert_eq!(same, None, "frame 8's budget was given twice");
+                assert_eq!(spent.lock().unwrap().0, 8);
+            } else {
+                // 1.4: frame 7 began its budget anew over frame 8's, and frame 8 again over 7's.
+                assert_eq!(older, Some(budget));
+                assert_eq!(same, Some(budget));
+            }
+        }
+    }
+
+    /// On by default since 1.4.1: unset, `1` or `on` is the fix; `0` or `off` is 1.4's run.
+    #[test]
+    fn budget_fix_is_on_unless_turned_off() {
+        use std::ffi::OsStr;
+        let on = |v: Option<&str>| budget_fix_from(v.map(OsStr::new));
+        assert!(on(None) && on(Some("1")) && on(Some(" on ")));
+        assert!(!on(Some("0")) && !on(Some(" 0 ")) && !on(Some("off")));
+    }
+
+    /// With the switch unset the budget is the newest frame's: a thread on an older frame,
+    /// between two of the newer one's, gets none.
+    #[test]
+    fn budget_switch_unset_is_the_fix() {
+        if std::env::var_os("LARP_PIPELINE_BUDGET_FIX").is_some() {
+            return;
+        }
+        assert!(budget_fix());
+        let budget = Duration::from_millis(2);
+        let spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let mut frames = Vec::new();
+        for frame in [5, 4, 5] {
+            run_in_budget(&spent, budget, frame, |_| frames.push(frame));
+        }
+        assert!(!frames.contains(&4), "the older frame waited: {frames:?}");
+        assert_eq!(spent.lock().unwrap().0, 5);
+    }
+
+    /// With `0`, 1.4's run: frames that alternate each begin the budget anew.
+    #[test]
+    fn budget_switch_off_is_the_old_run() {
+        let budget = Duration::from_millis(2);
+        let spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let mut given = Vec::new();
+        for frame in [5, 4, 5] {
+            run_with_frame_budget(&spent, budget, frame, |left| given.push(left));
+        }
+        assert_eq!(given, [budget; 3]);
     }
 }
