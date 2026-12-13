@@ -174,20 +174,14 @@ pub const DEFAULT: u32 = ALL & !DXIL_OPT & !EXACT & !TABLES_MET & !VODKA;
 mod vodka;
 
 // The D2 passes (`d2.rs`, Atlas Loom C47 from VIKit) run unless `LARP_SHADER_D2=0`, not by a
-// bit of `LARP_SHADER_OPT`; their tests name them by these bits, which are no real pass's
-// and outside `ALL`.
-#[cfg(test)]
+// bit of `LARP_SHADER_OPT`; these bits, which are no real pass's and outside `ALL`, name them in
+// the tests and in `LARP_SHADER_D2_PASSES` (this fork's, `super::super::shader_d2_passes`).
 pub const BARRIER: u32 = 1 << 24;
-#[cfg(test)]
 pub const LDSRANGE: u32 = 1 << 25;
-#[cfg(test)]
 pub const WAVESPLIT: u32 = 1 << 26;
-#[cfg(test)]
 pub const DESCHOIST: u32 = 1 << 27;
-#[cfg(test)]
 pub const MEMFENCE: u32 = 1 << 28;
-/// The D2 passes' test bits.
-#[cfg(test)]
+/// The D2 passes' bits.
 pub const D2_TEST: u32 = BARRIER | LDSRANGE | WAVESPLIT | DESCHOIST | MEMFENCE;
 
 /// What the shader is, for the D2 passes (`LARP_SHADER_D2`; from `Shader::finish`).
@@ -661,18 +655,28 @@ impl Module {
         if passes & (DIAMONDS | LINEAR) != 0 {
             self.vodka_blocks(passes);
         }
-        // (a test names the D2 passes by their bits; the switch, on by default, is not read)
+        // (a test names the D2 passes by their bits; the switches, on by default, are not read)
         #[cfg(test)]
-        let d2 = passes & D2_TEST != 0;
+        let d2 = passes & D2_TEST;
         #[cfg(not(test))]
-        let d2 = super::super::shader_d2();
-        if d2 {
+        let d2 = if super::super::shader_d2() { super::super::shader_d2_passes() } else { 0 };
+        if d2 != 0 {
             let mut d2_changed = false;
-            d2_changed |= self.pass_wavesplit(ctx);
-            d2_changed |= self.pass_ldsrange(ctx);
-            d2_changed |= self.pass_deschoist(ctx);
-            d2_changed |= self.pass_barrier(ctx);
-            d2_changed |= self.pass_memfence(ctx);
+            if d2 & WAVESPLIT != 0 {
+                d2_changed |= self.pass_wavesplit(ctx);
+            }
+            if d2 & LDSRANGE != 0 {
+                d2_changed |= self.pass_ldsrange(ctx);
+            }
+            if d2 & DESCHOIST != 0 {
+                d2_changed |= self.pass_deschoist(ctx);
+            }
+            if d2 & BARRIER != 0 {
+                d2_changed |= self.pass_barrier(ctx);
+            }
+            if d2 & MEMFENCE != 0 {
+                d2_changed |= self.pass_memfence(ctx);
+            }
             if d2_changed && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
                 for _ in 0..4 {
                     let mut changed = self.merge(passes);

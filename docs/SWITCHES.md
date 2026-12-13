@@ -1485,6 +1485,9 @@ against it); a run whose game gives another value than its console's warns once.
   hoisted out of loops (capped for occupancy) and adjacent scalar SRV loads merged, adjacent memory fences coalesced.
   Meant exact. Part of the shader cache's key: turning it on or off translates every shader again. With `=0` the
   translation is the one before it, byte for byte. Its `pass_guard_in_heap_shifts` is not wired (as in 1.4.1).
+  `LARP_SHADER_D2_PASSES=<names>` (this fork's; unset: all five) runs only the passes named, comma-separated:
+  `barrier`, `ldsrange`, `wavesplit`, `deschoist`, `memfence` (to tell which one a wrong picture comes from); also
+  part of the key.
 - `LARP_CONSTANTS_CACHED` (on; this fork's own, 11-dec-2026, after larpcity #3458 by egemego; `=0` off): a table's
   constant view that a program reads only at offsets fixed in its code (below 64 KiB less 256 bytes), from one fixed
   place in its table, is read through a root constant buffer view of its own (`b128` to `b143`, space 1;

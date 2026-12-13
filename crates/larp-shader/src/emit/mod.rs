@@ -477,6 +477,43 @@ pub(crate) fn shader_d2() -> bool {
     })
 }
 
+/// `LARP_SHADER_D2_PASSES` (this fork's): which of the D2 passes run with `LARP_SHADER_D2` on,
+/// by name (`barrier`, `ldsrange`, `wavesplit`, `deschoist`, `memfence`, comma-separated), to
+/// tell one from another; unset, empty or unreadable: all five. Part of the translation.
+#[cfg_attr(test, allow(dead_code))] // (a test names the passes by their bits)
+pub(crate) fn shader_d2_passes() -> u32 {
+    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PASSES.get_or_init(|| parse_d2_passes(std::env::var("LARP_SHADER_D2_PASSES").ok().as_deref()))
+}
+
+/// [`shader_d2_passes`]' reading of its value.
+fn parse_d2_passes(value: Option<&str>) -> u32 {
+    use bitcode::opt::{BARRIER, D2_TEST, DESCHOIST, LDSRANGE, MEMFENCE, WAVESPLIT};
+    let mut bits = 0;
+    for name in value.unwrap_or("").split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        bits |= match name.to_ascii_lowercase().as_str() {
+            "barrier" => BARRIER,
+            "ldsrange" => LDSRANGE,
+            "wavesplit" => WAVESPLIT,
+            "deschoist" => DESCHOIST,
+            "memfence" => MEMFENCE,
+            _ => return D2_TEST,
+        };
+    }
+    if bits == 0 { D2_TEST } else { bits }
+}
+
+#[cfg(test)]
+#[test]
+fn shader_d2_passes_by_name() {
+    use bitcode::opt::{BARRIER, D2_TEST, MEMFENCE};
+    assert_eq!(parse_d2_passes(None), D2_TEST);
+    assert_eq!(parse_d2_passes(Some("")), D2_TEST);
+    assert_eq!(parse_d2_passes(Some("barrier")), BARRIER);
+    assert_eq!(parse_d2_passes(Some(" Barrier , memfence")), BARRIER | MEMFENCE);
+    assert_eq!(parse_d2_passes(Some("barrier,nope")), D2_TEST);
+}
+
 #[cfg(test)]
 #[test]
 fn vodka_passes_are_on_unless_turned_off() {
