@@ -1200,6 +1200,16 @@ None changes the translation or the picture. Each is read once; `=0` gives the b
 | `LARP_PIPELINE_SHADER_ONCE` (on; `=0` off) | The pipeline workers take the queued pipelines out of order, up to 256 places past the front, so that none starts a pipeline whose new shader another worker is compiling for the first time (the driver compiles a shader at the first pipeline it comes with; two at once compile it twice). With none to pass to, the front one as before. Only the order changes, never which pipelines are made (larpcity #4434: -14 % CPU in a cold world load). Totals in the line `queued ones taken out of order` when the workers run out. |
 | `LARP_RT_COUNTS_VRAM` (on; `=0` off) | Outside diagnostics builds, the ray-tracing counts buffer (`u252`: the instance misses of our instance pass, and the counters of any replacement that still counts) is a buffer in the card's memory instead of a CPU-mapped one in system memory, where each atomic crosses PCIe (larpcity #2335: a counting RT replacement 4.15 ms to 0.19 ms). Nothing reads it there; diagnostics builds keep the mapped one they read. Logged once at ray tracing's set-up. |
 
+## This fork's defaults for 1.4.1's translation (noche141, 13-dic-2026)
+
+`larp` sets `LARP_FAST_FP`, `LARP_VODKA_SHADERS`, `LARP_MESH_EXACT`, `LARP_VODKA_PASSES` and `LARP_SHADER_D2` to `0`
+where the environment leaves them unset (`larp_core::sense::FORK_OFF`, at the start of every command, so a
+`precompile` and a run key the shader cache alike), one log line each; a value set wins (`=1` runs it). Measured on
+an RTX 5080 at 4K DLSS Quality, two rounds each: `LARP_FAST_FP` alone -7.2 % frame time (rounds agree) but it
+changes the picture's last bits by design; `LARP_SHADER_D2` alone -2.3 % (rounds disagree); `LARP_VODKA_PASSES`
+alone +0.3 %; with `LARP_MESH_EXACT` the clean-up passes were +2.7 %; `LARP_VODKA_SHADERS` -0.8 % (rounds disagree).
+With all five at `0` every translation is the same, byte for byte, as before the ports.
+
 ## VODKA's translation (dilih-stable 1.4.1 ports, cand/n141b)
 
 From dilih-stable 1.4.1 (github.com/RicerBoy/DropItLikeItsHot, tag `v1.4.1`, e8a552a), which ported them from

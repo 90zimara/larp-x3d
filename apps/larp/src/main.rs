@@ -220,6 +220,8 @@ fn main() -> Result<()> {
     larp_core::logging::init();
     // SAFETY: no other thread runs yet.
     unsafe { larp_core::sense::scrub_env() };
+    // SAFETY: no other thread runs yet.
+    unsafe { larp_core::sense::fork_defaults() };
     larp_core::sense::say_dev();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();

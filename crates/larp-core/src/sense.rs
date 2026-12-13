@@ -192,6 +192,43 @@ pub unsafe fn scrub_env() {
     }
 }
 
+/// Switches from dilih-stable 1.4.1 that are on by default there and that this fork keeps off unless
+/// asked (noche141, 13-dic-2026): `(name, why)`. Measured on an RTX 5080 at 4K DLSS Quality (the
+/// bench's scene, two rounds each, `larp-tools\notas\noche141.md`).
+pub const FORK_OFF: &[(&str, &str)] = &[
+    // The translation's fast float lowering: faster, but it changes bits by design (f16 rounded
+    // toward zero, NaN and infinity tests, a zero's sign); the picture must stay the title's.
+    ("LARP_FAST_FP", "changes the picture's last bits by design (vodka's fast float lowering)"),
+    // VODKA's compute replacements: no gain measured (-0.8 %, rounds disagree) and two leave
+    // material branches out.
+    ("LARP_VODKA_SHADERS", "no gain measured; two leave material branches out"),
+    // Mesh programs with their own counts: slower here (+2.7 % with the clean-up passes), the
+    // meshes leave the one-wave fold.
+    ("LARP_MESH_EXACT", "slower here: meshes leave the one-wave fold"),
+    // vodka's clean-up passes: no gain measured alone (+0.3 %).
+    ("LARP_VODKA_PASSES", "no gain measured"),
+    // The Atlas package's D2 passes: no verdict (-2.3 %, rounds disagree), and their analyses can
+    // leave out a group barrier a program needs.
+    ("LARP_SHADER_D2", "no verdict measured; its analyses can drop a needed group barrier"),
+];
+
+/// Sets each switch of [`FORK_OFF`] to `0` where the environment leaves it unset, one line each, so
+/// a run and a `precompile` of the same executable key the shader cache alike. A value set wins.
+///
+/// # Safety
+/// Call at the start, before any other thread runs (it changes the environment).
+pub unsafe fn fork_defaults() {
+    for (name, why) in unset_of(FORK_OFF, |n| std::env::var_os(n).is_some()) {
+        tracing::info!("{name}=0 (this fork's default; set {name}=1 to run it): {why}");
+        // SAFETY: the caller's: no other thread yet.
+        unsafe { std::env::set_var(name, "0") };
+    }
+}
+
+/// The entries of `list` whose switch `is_set` says is unset.
+fn unset_of<'a>(list: &'a [(&'a str, &'a str)], is_set: impl Fn(&str) -> bool) -> Vec<(&'a str, &'a str)> {
+    list.iter().copied().filter(|(n, _)| !is_set(n)).collect()
+}
 /// The least memory budget a launch may ask, in MB: below it the title's streaming starves
 /// (larpcity/larp #2136, the floor `LARP_STREAM_AUTO` keeps).
 pub const LEAST_BUDGET_MB: u64 = 1536;
@@ -216,6 +253,13 @@ pub fn budget_mb(option: &str, asked: Option<u64>) -> Option<u64> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn fork_defaults_leave_a_set_switch_alone() {
+        let set = |n: &str| n == "LARP_FAST_FP";
+        let off: Vec<&str> = unset_of(FORK_OFF, set).into_iter().map(|(n, _)| n).collect();
+        assert!(!off.contains(&"LARP_FAST_FP"), "set: its own value wins");
+        assert_eq!(off.len(), FORK_OFF.len() - 1);
+    }
     fn env<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| set.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned())
     }
