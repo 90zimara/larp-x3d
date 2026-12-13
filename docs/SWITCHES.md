@@ -1217,6 +1217,13 @@ shader cache's key: turning one on or off translates every shader again.
   checks each against an interpreter over random programs). Pass bits 8192 to 8388608 (`1 << 13` to `1 << 23`; in
   1.4.1 they are `1 << 12` to `1 << 22`, moved by one here because 2048 and 4096 are `LARP_TABLE_HOIST`'s); added to
   whatever `LARP_SHADER_OPT` gives.
+- `LARP_MESH_EXACT` (on; `=0` off): mesh programs give the host their own vertex and primitive counts (the console's
+  allocation request `s_sendmsg` 9, clamped to the declared maxima) instead of the declared maxima, where the counts
+  are made in the block before the request's branch and every lane runs it once before any output; a lane at or past
+  a count writes no vertex or primitive, and a primitive naming a vertex at or past the vertex count is culled
+  (`crates/larp-shader/src/emit/meshexact.rs`). Other mesh programs keep the maxima. A mesh program that takes its own
+  counts calls `setMeshOutputCounts` outside the entry block with counts that are no constants, so
+  `LARP_MESH_FOLD`'s fold to one wave of 32 leaves it as it is.
 
 ## Safe settings
 

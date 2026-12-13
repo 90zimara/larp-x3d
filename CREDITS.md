@@ -1014,3 +1014,5 @@ by hand to larp-dilih, one commit each:
   `vodka/scan.rs` and `vodka/tests.rs` taken from 1.4.1 (its pass bits moved by one, past this fork's table passes),
   with the hooks in `opt.rs` (`optimise_in`, the dominator tree's immediate dominators and depths), `mod.rs`
   (`shader_opt`, `on_by_default`) and `shader.rs`.
+- vodka's mesh counts (`LARP_MESH_EXACT`): `crates/larp-shader/src/emit/meshexact.rs` from 1.4.1, with its hooks in
+  `lower.rs` and its test in `buffer_tests.rs`.

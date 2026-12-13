@@ -37,6 +37,9 @@ pub(super) use levers::{fault_cold_on, fork_line, mesh_fold_on, shift_fold_on, t
 /// Analyses of lanes and waves made before lowering, a child module likewise.
 #[path = "lanes.rs"]
 mod lanes;
+/// `LARP_MESH_EXACT`: a mesh program's own counts (from vodka), a child module likewise.
+#[path = "meshexact.rs"]
+pub(super) mod meshexact;
 #[allow(clippy::wildcard_imports)]
 use lanes::*;
 pub(super) use lanes::wave_local;
@@ -478,6 +481,10 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh, `LARP_MESH_EXACT` on: where the program's own counts are ([`meshexact::plan`]),
+    /// while it holds, and the counts once made.
+    mesh_plan: Option<meshexact::Plan>,
+    mesh_counts: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -2115,7 +2122,12 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let mut mesh_plan = None;
         if let StageIo::Ms(ms) = &x.native.io {
+            if meshexact::mesh_exact_on() {
+                let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                mesh_plan = meshexact::plan(p, &blocks, GS_ALLOC_REQ).ok();
+            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -2267,6 +2279,8 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            mesh_plan,
+            mesh_counts: None,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -3090,6 +3104,9 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+                self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left = self.lds_left.exit.get(b).copied().unwrap_or(false) || lds_drop();
@@ -5682,6 +5699,11 @@ impl<'a> Lower<'a> {
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
+        }
+        // `LARP_MESH_EXACT` on (the default) with a plan: the call and the culls at the plan's
+        // block exit, with the program's own counts (`mesh_counts_at`).
+        if self.mesh_plan.is_some() && self.mesh_exact_live() {
+            return Ok(());
         }
         let e = self.s.entry;
         let void = self.s.t.void;
@@ -11844,6 +11866,8 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
+            // (`LARP_MESH_EXACT`: and below the program's own count)
+            let mesh_guard = self.mesh_count_guard(flat, primitive, mesh_guard);
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -11933,6 +11957,8 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        // (`LARP_MESH_EXACT`: and below the program's own primitive count)
+        let guard = self.mesh_count_guard(flat, true, guard);
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -11956,6 +11982,9 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
+        // (`LARP_MESH_EXACT`: also one naming a vertex at or past the program's own count)
+        let culled = self.mesh_count_cull(culled, indices);
+        let c = self.cur;
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));

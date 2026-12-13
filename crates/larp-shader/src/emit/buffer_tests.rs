@@ -1250,6 +1250,39 @@ mod gpu {
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
+    /// `LARP_MESH_EXACT` (`meshexact.rs`, on unless `0`): thread 0 of a mesh program asks for 2 vertices and
+    /// 1 primitive (`m0 = 2 | 1 << 12`, `s_sendmsg` 9 behind `v0 == 0`); with the switch the
+    /// counts are the program's own, without it the maxima; both validate.
+    #[test]
+    fn a_mesh_program_takes_its_own_counts_with_mesh_exact() {
+        use super::super::lower::meshexact::{TEST_MESH_EXACT, TEST_MESH_TOOK};
+        let body = [
+            s_mov_b32(20, 128 + 2),
+            s_mov_b32(21, 128 + 1),
+            // s_lshl_b32 s22, s21, 12
+            0x8000_0000 | 0x1E << 23 | 22 << 16 | (128 + 12) << 8 | 21,
+            // s_or_b32 s23, s20, s22
+            0x8000_0000 | 0x10 << 23 | 23 << 16 | 22 << 8 | 20,
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(24),
+            s_cbranch_execz(2),
+            // s_mov_b32 m0, s23
+            s_mov_b32(124, 23),
+            // s_sendmsg 9 (the allocation request)
+            0xBF90_0009,
+            s_or_exec(24),
+        ];
+        for on in [false, true] {
+            let was = TEST_MESH_EXACT.replace(Some(on));
+            TEST_MESH_TOOK.set(None);
+            let handles = mesh_handles_of(&body);
+            let took = TEST_MESH_TOOK.take();
+            TEST_MESH_EXACT.set(was);
+            assert!(all_uniform(&handles), "{handles:?}");
+            assert_eq!(took, on.then_some(true), "switch {on}");
+        }
+    }
+
     /// A wave64 program on a wave32 host, in a group of one console wave and of two: each
     /// console wave is two host waves, and such programs go through the forms of their own
     /// (`emit_forms`), so the skip is not taken wave-wide. Each lane keeps its own descriptor
