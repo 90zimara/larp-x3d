@@ -986,3 +986,6 @@ each, with 1.4.1's switches and defaults (`docs/SWITCHES.md`, "dilih-stable 1.4.
 - LarpCeption (github.com/larpalpatin/LarpCeption, by larpalpatin, GPL-3.0-or-later) a521335
   (`rt_post_global(is_compute_list)`), as written anew for 1.4.1: `LARP_RT_POST_BUILD_SYNC`, the post-build
   barrier's sync scopes (`crates/larp-gpu/src/rt.rs` `post_build_syncs`), with 1.4.1's tests.
+- LarpCeption 7dbdce8 (`LARP_OPT_RT_LIVE_LEAN`) and a521335 (`LARP_RT_TRANSIENT_POOL`), as written anew for 1.4.1:
+  `LARP_RT_LEAN`, the one-pass bottom-level table and the pool of the builds' transient buffers
+  (`crates/larp-gpu/src/rt.rs` `live_lean`, `transient`), with 1.4.1's tests.

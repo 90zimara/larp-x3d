@@ -1140,6 +1140,9 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if lean() {
+        return live_lean(&mut kept);
+    }
     #[allow(clippy::type_complexity)]
     let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>, Option<Arc<Span>>)>) = {
         let m = map_read();
@@ -1175,6 +1178,156 @@ fn live() -> Arc<Live> {
     TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
     live
+}
+
+/// `LARP_RT_LEAN` (on by default since 1.4.1, `=0` turns it off; after LarpCeption 7dbdce8's
+/// `LARP_OPT_RT_LIVE_LEAN` and a521335's `LARP_RT_TRANSIENT_POOL`): [`live`] makes its table in one pass under the map's lock, each
+/// buffer the bottom levels lie in taken once (not every entry's, then sorted and deduplicated)
+/// and each range, lease and span once (not twice); and the call's decoded inputs, instance
+/// arrays and build scratch come from a pool of buffers lists gave back ([`transient`]) instead
+/// of a new buffer each. Read once.
+fn lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = lean_from(std::env::var_os("LARP_RT_LEAN").as_deref());
+        if on {
+            tracing::info!(
+                "LARP_RT_LEAN (on by default, =0 turns it off): the bottom levels' table holds each buffer once, made in one pass; the builds' \
+                 decoded inputs, instance arrays and scratch reuse pooled buffers"
+            );
+        }
+        on
+    })
+}
+
+/// [`lean`] from the switch's value (`None`: unset, on).
+fn lean_from(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on_by_default("LARP_RT_LEAN", value)
+}
+
+#[test]
+fn lean_is_on_unless_turned_off() {
+    let on = |v: Option<&str>| lean_from(v.map(std::ffi::OsStr::new));
+    assert!(on(None) && on(Some("1")) && on(Some(" on ")));
+    assert!(!on(Some("0")) && !on(Some(" 0 ")) && !on(Some("off")));
+}
+
+/// [`live`] with [`lean`]: the same table, offsets, ranges and holds (the buffers sorted by
+/// address, each once), with no clone of an entry it does not keep.
+fn live_lean(kept: &mut Option<(u64, Arc<Live>)>) -> Arc<Live> {
+    use windows::core::Interface;
+    let m = map_read();
+    let at = BOTTOMS.load(Ordering::Relaxed);
+    if let Some((made_at, live)) = kept.as_ref()
+        && *made_at == at
+    {
+        return live.clone();
+    }
+    let n = kept.as_ref().map_or(0, |k| k.1.offsets.len() + 64);
+    let (mut table, mut offsets, mut ranges) = (Vec::with_capacity(2 * n), Vec::with_capacity(n), Vec::with_capacity(n));
+    let (mut leases, mut spans, mut buffers) = (Vec::new(), Vec::new(), Vec::<ID3D12Resource>::new());
+    let mut seen = std::collections::HashSet::new();
+    let mut last = 0usize;
+    for (&a, s) in m.iter().flat_map(|m| m.iter()).filter(|(_, s)| !s.top) {
+        table.extend([a, s.gpu]);
+        offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+        ranges.extend(s.range.clone());
+        leases.extend(s.lease.clone());
+        spans.extend(s.span.clone());
+        let raw = s.resource.as_raw() as usize;
+        if raw != last && seen.insert(raw) {
+            buffers.push(s.resource.clone());
+        }
+        last = raw;
+    }
+    drop(m);
+    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
+    let live = Arc::new(Live { table, offsets, ranges: Arc::new(ranges), holds: Arc::new(Holds { buffers, leases, spans }) });
+    TABLES.fetch_add(1, Ordering::Relaxed);
+    *kept = Some((at, live.clone()));
+    live
+}
+
+/// A buffer of [`transient`]'s pool, given back when the list holding it is reset.
+struct Pooled {
+    resource: Option<ID3D12Resource>,
+    bytes: u64,
+}
+// SAFETY: D3D12 objects are free-threaded; it goes back to the pool only once the list that
+// used it is reset (it has run, or never will).
+unsafe impl Send for Pooled {}
+
+/// [`transient`]'s spare buffers (all made in unordered access; a buffer's state decays to
+/// common once its list has run) and their bytes.
+static SPARES: Mutex<(Vec<(ID3D12Resource, u64)>, u64)> = Mutex::new((Vec::new(), 0));
+/// The most spares, and their most bytes, kept.
+const SPARES_MOST: usize = 32;
+const SPARES_MOST_BYTES: u64 = 64 << 20;
+/// The largest buffer pooled; a larger one is made and released as without [`lean`].
+const POOLED_MOST: u64 = 32 << 20;
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        let Some(resource) = self.resource.take() else { return };
+        let mut spares = SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        if spares.0.len() < SPARES_MOST && spares.1 + self.bytes <= SPARES_MOST_BYTES {
+            spares.1 += self.bytes;
+            spares.0.push((resource, self.bytes));
+        } else {
+            drop(spares);
+            drop(resource);
+        }
+    }
+}
+
+/// The smallest spare of [`SPARES`] of at least `need` bytes and at most four times that
+/// (at least 256 KiB), its index.
+fn spare_for<T>(spares: &[(T, u64)], need: u64) -> Option<usize> {
+    let most = need.saturating_mul(4).max(256 << 10);
+    spares.iter().enumerate().filter(|(_, s)| (need..=most).contains(&s.1)).min_by_key(|(_, s)| s.1).map(|(i, _)| i)
+}
+
+#[test]
+fn a_pooled_buffer_is_the_smallest_spare_that_fits_and_not_too_large() {
+    let spares = [((), 1 << 20), ((), 64 << 10), ((), 256 << 10), ((), 8 << 20)];
+    assert_eq!(spare_for(&spares, 60 << 10), Some(1));
+    assert_eq!(spare_for(&spares, 65 << 10), Some(2));
+    // (1 MiB fits 300 KiB within four times it; 8 MiB is too large for 1 MiB)
+    assert_eq!(spare_for(&spares, 300 << 10), Some(0));
+    assert_eq!(spare_for(&spares, 2 << 20), Some(3));
+    assert_eq!(spare_for(&spares, 9 << 20), None);
+    assert_eq!(spare_for(&spares[..1], 16 << 10), None);
+}
+
+/// A buffer shaders may write of at least `size` bytes, for a call's decoded inputs, instance
+/// arrays or build scratch recorded on `l` alone: without [`lean`] a new one in unordered access
+/// (`buffer`); with it one of the pool or a new one, which `l` holds and gives back to the pool
+/// when it is reset. A buffer taken again starts in the common state (it decays there when its
+/// list has run) and is promoted to unordered access by its first write, as buffers are.
+#[track_caller]
+fn transient(l: &HostList, size: u64, what: &'static str) -> Option<ID3D12Resource> {
+    if !lean() {
+        return buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what);
+    }
+    let need = size.max(256).next_multiple_of(256);
+    let reused = {
+        let mut spares = SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        spare_for(&spares.0, need).map(|i| {
+            let s = spares.0.swap_remove(i);
+            spares.1 -= s.1;
+            s
+        })
+    };
+    let (resource, bytes) = match reused {
+        Some(s) => s,
+        None if need > POOLED_MOST => return buffer(need, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what),
+        None => {
+            let bytes = need.next_power_of_two().max(64 << 10);
+            (buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?, bytes)
+        }
+    };
+    l.hold(Box::new(Pooled { resource: Some(resource.clone()), bytes }));
+    Some(resource)
 }
 
 /// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
@@ -3228,7 +3381,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
+        && let Some(out) = transient(l, decoded, "ray tracing decoded inputs")
     {
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
@@ -3302,7 +3455,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
+        let Some(out) = transient(l, u64::from(job.count) * 64, "ray tracing instances")
         else {
             continue;
         };
@@ -3707,7 +3860,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = transient(l, scratch_len, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, ..) in &descs {

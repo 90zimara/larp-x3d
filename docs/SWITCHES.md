@@ -2001,6 +2001,7 @@ own switch with 1.4.1's default: on unless `=0` (or `off`), except where the row
 | Switch | What it does |
 |---|---|
 | `LARP_RT_POST_BUILD_SYNC` (on; `=0` off) | With `LARP_RT_ENHANCED_BARRIERS` (on by default): the barrier after the ray-tracing builds also waits for the position copies' compute writes recorded beside them, and on graphics lists orders every shader stage after it (pixel and vertex shaders that read a structure), not compute alone (`rt.rs` `post_build_syncs`). Logged once at start. LarpCeption a521335 by way of 1.4.1. |
+| `LARP_RT_LEAN` (on; `=0` off) | The table of bottom-level ray-tracing structures that the top-level builds read is made in one pass, holding each buffer the structures lie in once; and a build call's decoded inputs, instance arrays and build scratch reuse buffers that earlier lists have finished with (up to 32 kept, 64 MB in all; at most 32 MB each) instead of making new ones each call (`rt.rs` `live_lean`, `transient`). Logged once at start. LarpCeption 7dbdce8 and a521335 by way of 1.4.1. |
 
 ## Shadow tile balance cap
 
