@@ -3790,16 +3790,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         // (`LARP_RT_NARROW_BARRIERS=1`: on what the builds, the position copies and the
         // post-build information wrote alone; `LARP_RT_ENHANCED_BARRIERS=1`: one global barrier
-        // from the builds to compute, builds and copies)
+        // from the builds to compute, builds and copies, [`post_build_syncs`])
         if enhanced_barriers() {
+            let compute_list = post_build_sync() && l.list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE;
             rt_global_barrier(
                 l,
-                [
-                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
-                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                        | D3D12_BARRIER_SYNC_COPY,
-                ],
+                post_build_syncs(post_build_sync(), compute_list),
                 [
                     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
@@ -3970,6 +3966,66 @@ fn enhanced_barriers() -> bool {
         }
         on
     })
+}
+
+/// `LARP_RT_POST_BUILD_SYNC` (on by default since 1.4.1, `=0` turns it off; after LarpCeption a521335's
+/// `rt_post_global(is_compute_list)`):
+/// with [`enhanced_barriers`], the global barrier after the builds ([`post_build_syncs`]) also
+/// waits for the position copies' compute writes, and on a direct list orders every shader
+/// stage after it (pixel and vertex shaders that read a structure or the positions pool), not
+/// compute alone. The legacy barrier it stands for waited for all. Read once.
+fn post_build_sync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = post_build_sync_from(std::env::var_os("LARP_RT_POST_BUILD_SYNC").as_deref());
+        if on {
+            tracing::info!(
+                "LARP_RT_POST_BUILD_SYNC (on by default, =0 turns it off): the barrier after the ray-tracing builds waits for the position copies too and \
+                 orders every shader stage after it on direct lists"
+            );
+        }
+        on
+    })
+}
+
+/// [`post_build_sync`] from the switch's value (`None`: unset, on).
+fn post_build_sync_from(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on_by_default("LARP_RT_POST_BUILD_SYNC", value)
+}
+
+#[test]
+fn post_build_sync_is_on_unless_turned_off() {
+    let on = |v: Option<&str>| post_build_sync_from(v.map(std::ffi::OsStr::new));
+    assert!(on(None) && on(Some("1")) && on(Some(" on ")));
+    assert!(!on(Some("0")) && !on(Some(" 0 ")) && !on(Some("off")));
+}
+
+/// The syncs (before, after) of the enhanced barrier after the builds: the builds' writes to
+/// compute, builds and copies; with `fixed` ([`post_build_sync`]) the position copies' compute
+/// writes before too, and after it every shader stage unless on a compute list.
+fn post_build_syncs(fixed: bool, compute_list: bool) -> [D3D12_BARRIER_SYNC; 2] {
+    let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+    let after = D3D12_BARRIER_SYNC_COMPUTE_SHADING | build | D3D12_BARRIER_SYNC_COPY;
+    if !fixed {
+        return [build, after];
+    }
+    let shading = if compute_list { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
+    [build | D3D12_BARRIER_SYNC_COMPUTE_SHADING, after | shading]
+}
+
+#[test]
+fn the_post_build_barrier_orders_graphics_shaders_with_the_fix_only() {
+    let compute = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+    let off = [build, compute | build | D3D12_BARRIER_SYNC_COPY];
+    // Off: 1.4's barrier, whatever the list.
+    assert_eq!(post_build_syncs(false, false), off);
+    assert_eq!(post_build_syncs(false, true), off);
+    let direct = post_build_syncs(true, false);
+    assert_eq!(direct[0], build | compute);
+    assert_eq!(direct[1], off[1] | D3D12_BARRIER_SYNC_ALL_SHADING);
+    // (no graphics stage on a compute list: D3D12 refuses one there)
+    assert_eq!(post_build_syncs(true, true), [build | compute, off[1]]);
 }
 
 /// One global enhanced barrier into `l`: syncs and accesses before and after.

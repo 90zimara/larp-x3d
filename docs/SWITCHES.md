@@ -1993,6 +1993,15 @@ column are the package's own runs (an RTX 4070 12 GB, Series S profile, 1080p).
 The log says each once at start (the default-on ones: "on by default (=0 turns it off)"); with any of the four barrier switches, `barriers: Loom per frame over the last 30 s`
 counts title calls, entries narrowed, calls merged and graphics waits owed.
 
+## dilih-stable 1.4.1 ports (ATLAS GPU pieces and LarpCeption)
+
+From dilih-stable 1.4.1 (RicerBoy/DropItLikeItsHot, tag v1.4.1, e8a552a; CREDITS.md), ported by hand, each behind its
+own switch with 1.4.1's default: on unless `=0` (or `off`), except where the row says otherwise.
+
+| Switch | What it does |
+|---|---|
+| `LARP_RT_POST_BUILD_SYNC` (on; `=0` off) | With `LARP_RT_ENHANCED_BARRIERS` (on by default): the barrier after the ray-tracing builds also waits for the position copies' compute writes recorded beside them, and on graphics lists orders every shader stage after it (pixel and vertex shaders that read a structure), not compute alone (`rt.rs` `post_build_syncs`). Logged once at start. LarpCeption a521335 by way of 1.4.1. |
+
 ## Shadow tile balance cap
 
 `LARP_TILE_ALLOC_PATCH=1` (off; 32-lane cards): a console compute program's two tile-list allocations

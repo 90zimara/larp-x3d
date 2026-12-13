@@ -1,4 +1,4 @@
-﻿# Credits
+# Credits
 
 This branch (`larp-base`) is **larp** by CNF, imported on 2026-12-05 from the
 source archive the owner provided (`src.zip`); updated the same day from a newer archive (SHA-256 `936c4c11afc04b820ba17ac63f12114678adad36cccf2d78339cf5ce776a193b`).
@@ -980,3 +980,9 @@ read from its diff against 1.4 and ported by hand, one commit each:
   `crates/larp-gpu/src/abplace.rs` and `docs/DRIVE-BENCH.md` taken whole (from the drive-bench patch, upstream larp
   67a25de, with the frame record, by WhoTookCiips), hooked in `apps/larp/src/run.rs`, `modules/gameinput.rs`,
   `host/meter.rs` and `larp-gpu`'s `lib.rs` as in 1.4.1. Its scorer `drive_score.py` is not taken.
+From dilih-stable 1.4.1 (github.com/RicerBoy/DropItLikeItsHot, tag v1.4.1, commit e8a552a, release of 2026-12-13,
+GPL-3.0-or-later; branch `cand/n141a`), read from the 1.4 -> 1.4.1 diff and fitted by hand to larp-dilih, one commit
+each, with 1.4.1's switches and defaults (`docs/SWITCHES.md`, "dilih-stable 1.4.1 ports"):
+- LarpCeption (github.com/larpalpatin/LarpCeption, by larpalpatin, GPL-3.0-or-later) a521335
+  (`rt_post_global(is_compute_list)`), as written anew for 1.4.1: `LARP_RT_POST_BUILD_SYNC`, the post-build
+  barrier's sync scopes (`crates/larp-gpu/src/rt.rs` `post_build_syncs`), with 1.4.1's tests.
