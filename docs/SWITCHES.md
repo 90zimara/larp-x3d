@@ -1235,6 +1235,16 @@ shader cache's key: turning one on or off translates every shader again.
   constant (vodka's water foam fix). Takes the place of `LARP_MINMAX_NONZERO`, `LARP_F16_NATIVE`,
   `LARP_LEGACY_NEUTRAL` and `LARP_LEGACY_MUL` at those sites. **Changes the picture** wherever a NaN, an infinity,
   the sign of a zero or a last bit matters: check water foam, skin, shadows and the sky against `=0`.
+- `LARP_VODKA_SHADERS` (on; `=0` off): the replacement folder's `<hash>.compute.vodka.dxil` files are read: VODKA's
+  own compute replacements as 1.4.1 ships them (nine: the screen-space GI probes `2dc364df5d3278b8` and their
+  subsurface/translucent tiles `940c2635dc1312f4`, the temporal GI resolve `34fb51b8a0312e82`, the cloud density
+  field `0908c3a85098c08c`, a fluid projection step `a25ed0e3d4d521ba`, the material masks `f0c91b4d2578f5bf`, the
+  water's tile lists `1aa247ed3653b616`, a radix sort `b1317a69b11072be`, the raster classification counts
+  `eae3498e6553afa8`). The files are not in the repository (`docs/asset-policy.md`): they come with 1.4.1's package.
+  Unlike 1.4.1, a `.vodka` file only stands for a program the folder has no replacement of ours for: ours of
+  `2dc364df` and `940c2635` are kept (the log says `VODKA's left out, ours for the program kept`). The material masks
+  and the subsurface tiles leave out material branches their author found unused (material ids 11/24/25 and 21/22/29):
+  **may change the picture**; check those surfaces against `=0`.
 
 ## Safe settings
 

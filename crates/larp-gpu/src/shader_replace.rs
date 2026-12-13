@@ -358,6 +358,13 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     // On by default since 1.3 RC3 (#257: a tester's game drew the PQ output with the rebuilt program, so
     // without it no tone mapper engaged); `LARP_HDR_PQ_REBUILD=0` leaves the copy out.
     let pq_rebuild = !std::env::var("LARP_HDR_PQ_REBUILD").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    // `<hash>.<stage>.vodka.dxil`: VODKA's own replacements (`LARP_VODKA_SHADERS`, on by default
+    // as in dilih-stable 1.4.1, `=0` turns it off and the files are not read at all). Sorted after
+    // the program's other files; unlike 1.4.1, a `.vodka` file only stands where the folder has no
+    // replacement of ours for the program ([`vodka_takes_place`]): ours were checked against the
+    // translation in this fork (2dc364df, 940c2635).
+    let vodka = vodka_on(std::env::var_os("LARP_VODKA_SHADERS").as_deref());
+    let mut vodka_kept_ours = 0u64;
     for path in paths {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let hdr = name.ends_with(".hdr.dxil");
@@ -385,8 +392,20 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         if unvignetted && !novig {
             continue;
         }
+        let from_vodka = name.ends_with(".vodka.dxil");
+        if from_vodka && !vodka {
+            continue;
+        }
         match load(&path) {
             Ok((key, file)) => {
+                if from_vodka {
+                    if !vodka_takes_place(files.contains_key(&key)) {
+                        vodka_kept_ours += 1;
+                        tracing::info!(file = %path.display(), "shader replacement: VODKA's left out, ours for the program kept (LARP_VODKA_SHADERS)");
+                        continue;
+                    }
+                    tracing::info!(file = %path.display(), "shader replacement: VODKA's (LARP_VODKA_SHADERS, on by default (=0 turns it off), skuza-oss/vodka via dilih-stable 1.4.1)");
+                }
                 if hdr {
                     tracing::info!(file = %path.display(), "shader replacement: the HDR tone mapping's (crate::tonemap)");
                 }
@@ -396,7 +415,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 if unvignetted {
                     tracing::info!(file = %path.display(), "shader replacement: Vignette Off's (LARP_NO_VIGNETTE=1)");
                 }
-                if variant || unvignetted || !(atlas && files.contains_key(&key)) {
+                if variant || unvignetted || from_vodka || !(atlas && files.contains_key(&key)) {
                     files.insert(key, file);
                 }
             }
@@ -405,6 +424,9 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
             }
         }
+    }
+    if vodka_kept_ours > 0 {
+        tracing::info!(kept = vodka_kept_ours, "shader replacements: VODKA's files left out where ours replace the program (LARP_VODKA_SHADERS)");
     }
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -642,6 +664,23 @@ const REBUILT_PQ_OUTPUT: [&str; 1] = ["76cf21306691cd0c."];
 
 /// Whether the replacement file `name` is read: anything but a [`REBUILT_PQ_OUTPUT`] HDR
 /// replacement, and that only where `LARP_HDR_PQ_REBUILD` is on (`switch`, the default).
+/// `LARP_VODKA_SHADERS`' value (on by default, as in dilih-stable 1.4.1; `0` or `off` turns it
+/// off).
+fn vodka_on(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on_by_default("LARP_VODKA_SHADERS", value)
+}
+
+/// Whether a `.vodka` file read for a program takes its place: only where no file of ours was
+/// read for it before (in 1.4.1 it always did). Our 2dc364df and 940c2635 stay ours.
+fn vodka_takes_place(ours_read_before: bool) -> bool {
+    !ours_read_before
+}
+
+/// The (hash, stage name, stage) of a replacement file `<hash>.<stage>[.<variant>].dxil`.
+fn file_key(name: &str) -> Option<(String, &'static str, ShaderKind)> {
+    [".hdr.dxil", ".atlas.dxil", ".novig.dxil", ".vodka.dxil", ".dxil"].iter().find_map(|v| key(name, v))
+}
+
 fn rebuilt_pq_taken(name: &str, switch: bool) -> bool {
     switch || !(name.ends_with(".hdr.dxil") && REBUILT_PQ_OUTPUT.iter().any(|h| name.starts_with(h)))
 }
@@ -650,9 +689,7 @@ fn rebuilt_pq_taken(name: &str, switch: bool) -> bool {
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) =
-        key(name, ".hdr.dxil").or_else(|| key(name, ".atlas.dxil")).or_else(|| key(name, ".novig.dxil")).or_else(|| key(name, ".dxil"))
-    else {
+    let Some((hash, stage, kind)) = file_key(name) else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
@@ -1321,5 +1358,30 @@ mod tests {
         let mut names = [PathBuf::from("07c93bfb77fecebb.compute.dxil"), PathBuf::from(variant)];
         names.sort();
         assert_eq!(names[0], PathBuf::from(variant));
+    }
+
+    #[test]
+    fn vodka_files_name_their_program_and_only_fill_programs_without_ours() {
+        let named = |n: &str| file_key(n).map(|(h, s, _)| (h, s));
+        assert_eq!(named("2dc364df5d3278b8.compute.vodka.dxil"), Some(("2dc364df5d3278b8".to_owned(), "compute")));
+        // The names the folder had before are named as before.
+        assert_eq!(named("43ce3255529b200a.compute.dxil"), Some(("43ce3255529b200a".to_owned(), "compute")));
+        assert_eq!(named("7c649c422f6208e4.pixel.hdr.dxil"), Some(("7c649c422f6208e4".to_owned(), "pixel")));
+        assert_eq!(named("07c93bfb77fecebb.compute.atlas.dxil"), Some(("07c93bfb77fecebb".to_owned(), "compute")));
+        assert_eq!(named("43ce3255529b200a.compute.other.dxil"), None);
+        // Sorted after the plain and `.atlas` files of its program, so ours is read first.
+        let mut names = [
+            PathBuf::from("2dc364df5d3278b8.compute.vodka.dxil"),
+            PathBuf::from("2dc364df5d3278b8.compute.dxil"),
+            PathBuf::from("2dc364df5d3278b8.compute.atlas.dxil"),
+        ];
+        names.sort();
+        assert_eq!(names[2], PathBuf::from("2dc364df5d3278b8.compute.vodka.dxil"));
+        assert!(vodka_takes_place(false));
+        assert!(!vodka_takes_place(true));
+        // `LARP_VODKA_SHADERS`: on unset and with `1` or `on`, off with `0` or `off`.
+        let on = |v: Option<&str>| vodka_on(v.map(std::ffi::OsStr::new));
+        assert!(on(None) && on(Some("1")) && on(Some(" 1 ")) && on(Some("on")));
+        assert!(!on(Some("0")) && !on(Some(" 0 ")) && !on(Some("off")));
     }
 }

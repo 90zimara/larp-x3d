@@ -1019,3 +1019,5 @@ by hand to larp-dilih, one commit each:
 - vodka's fast float lowering (`LARP_FAST_FP`): `crates/larp-shader/src/emit/bitcode/fastfp.rs` and
   `fastfp_tests.rs` from 1.4.1 (without 1.4's `LARP_FMA_SPLIT` pair, which this fork does not have), with the forms
   in `lower.rs`, the writer's flags in `bitcode.rs` and the strict outputs in `shader.rs`.
+- VODKA's compute replacements (`LARP_VODKA_SHADERS`): the reading of `<hash>.compute.vodka.dxil` in
+  `crates/larp-gpu/src/shader_replace.rs` after 1.4.1's, ours kept where the folder has a replacement of ours.
