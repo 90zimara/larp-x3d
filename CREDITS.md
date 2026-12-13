@@ -993,3 +993,6 @@ each, with 1.4.1's switches and defaults (`docs/SWITCHES.md`, "dilih-stable 1.4.
   GPL-3.0-or-later, its section 7(b) notice kept), ported onto 1.4 by WhoTookCiips (branch `1.4-atlas`) and merged
   onto 1.4.1: `LARP_DEEP_BARRIERS` (`crates/larp-gpu/src/barriers/deep.rs` whole, its hooks in `barriers/loom.rs`
   and `barriers.rs` `title_groups`).
+- The Atlas package's Loom C50A, C65A, C66 and C67A (`LARP_RT_PARALLEL_BLAS` there), by way of WhoTookCiips'
+  `1.4-atlas` and 1.4.1: `LARP_RT_PARALLEL_BUILDS` (`crates/larp-gpu/src/barriers/rtpar.rs` whole, its hooks in
+  `barriers/loom.rs` and `list.rs` `with_recording`, the call's choice and ranges in `rt.rs`).

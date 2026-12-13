@@ -2578,6 +2578,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+        // (`LARP_RT_PARALLEL_BUILDS`: a structure copy reads what held builds write)
+        crate::barriers::rt_settle(l);
         l.uses_structures();
         let mut m = map();
         let m = m.get_or_insert_with(BTreeMap::new);
@@ -3362,6 +3364,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let l4 = &l.list7;
     // (`LARP_RT_REHYDRATE_SLIM`: once a frame, the compactions of rehydrates built earlier)
     if slim::slim().compact {
+        // (`LARP_RT_PARALLEL_BUILDS`: the copies read what held builds write)
+        crate::barriers::rt_settle(l);
         slim::compact_waiting(l);
     }
     place_transforms(l, &mut jobs);
@@ -3558,6 +3562,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
     let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
+    // Each build's scratch bytes and structure bytes (`LARP_RT_PARALLEL_BUILDS`' ranges).
+    let mut extents: Vec<(u64, u64)> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3802,6 +3808,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 at,
                 kind,
             ));
+            extents.push((need.max(1).next_multiple_of(256), size.max(1)));
             if async_mode().is_some() && !job.top && !updating {
                 same_inputs(job);
             }
@@ -3878,7 +3885,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // top levels alone whose inputs the global barrier after the instance passes made ready.)
     let mut before = Vec::with_capacity(2);
     let bottoms = descs.iter().any(|(_, k, ..)| !jobs[*k].top);
-    if before_builds_barrier(fewer_barriers(), narrow_barriers(), !written.is_empty(), !writes.is_empty(), bottoms) {
+    // `LARP_RT_PARALLEL_BUILDS=1` (Loom C50A/C65A/C66/C67A): a call of one level whose sizes no
+    // copy reads on the card holds its barrier after the builds, and leaves out its barrier
+    // before them when it follows such a call of its level with disjoint ranges.
+    let parallel = parallel_builds(&jobs, &descs, post.is_some(), !tops.is_empty() && !bottoms, bottoms);
+    let ranges = parallel.map(|_| build_ranges(&descs, &scratch_at, &extents, base)).unwrap_or_default();
+    let overlap = parallel.is_some_and(|top| crate::barriers::rt_prepare(l, &ranges, top) == crate::barriers::RtPrep::Overlap);
+    if overlap {
+        // (the builds of the call before run beside these: no barrier between)
+    } else if before_builds_barrier(fewer_barriers(), narrow_barriers(), !written.is_empty(), !writes.is_empty(), bottoms) {
         if enhanced_barriers() {
             // (`LARP_RT_ENHANCED_BARRIERS=1`: compute and earlier builds before, the builds and
             // compute after; graphics work is not waited for)
@@ -3903,7 +3918,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             before.push(uav_barrier());
         }
     }
-    if let Some(p) = &post {
+    if let Some(p) = &post
+        && parallel.is_none()
+    {
+        // (`LARP_RT_PARALLEL_BUILDS`: none; the new buffer is promoted from the common state at
+        // the builds' write, and no copy reads it on the card)
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     if !before.is_empty() {
@@ -3943,8 +3962,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         // (`LARP_RT_NARROW_BARRIERS=1`: on what the builds, the position copies and the
         // post-build information wrote alone; `LARP_RT_ENHANCED_BARRIERS=1`: one global barrier
-        // from the builds to compute, builds and copies, [`post_build_syncs`])
-        if enhanced_barriers() {
+        // from the builds to compute, builds and copies, [`post_build_syncs`];
+        // `LARP_RT_PARALLEL_BUILDS=1`: that one held on the list until anything else is
+        // recorded, with the same syncs)
+        if let Some(top) = parallel {
+            let compute_list = post_build_sync() && l.list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let syncs = post_build_syncs(post_build_sync(), compute_list).map(|s| s.0 as u32);
+            crate::barriers::rt_defer(l, &ranges, top, syncs);
+        } else if enhanced_barriers() {
             let compute_list = post_build_sync() && l.list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE;
             rt_global_barrier(
                 l,
@@ -3979,7 +4004,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     let descs: Vec<_> = descs.into_iter().map(|(d, k, at, _)| (d, k, at)).collect();
-    give_sizes(l, post.as_ref(), &jobs, &descs);
+    give_sizes(l, post.as_ref(), &jobs, &descs, parallel.is_some());
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -4016,19 +4041,24 @@ fn give_sizes(
     post: Option<&Arc<PostBuild>>,
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+    held: bool,
 ) {
     let fewer = fewer_barriers() || enhanced_barriers();
     if let Some(post) = post {
-        let to_copy =
-            transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        // SAFETY: an open list; the buffer was written by this list's builds. (Under
-        // `LARP_RT_FEWER_BARRIERS=1` the transition alone: the barrier after the builds
-        // ([`record_jobs`]) ordered their writes already.)
-        unsafe {
-            if fewer {
-                l.list.ResourceBarrier(&[to_copy]);
-            } else {
-                l.list.ResourceBarrier(&[to_copy, uav_barrier()]);
+        // (`held`, `LARP_RT_PARALLEL_BUILDS`: the builds' barrier is held and no size is
+        // copied on the card, so the buffer stays as the builds left it: no transition)
+        if !held {
+            let to_copy =
+                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            // SAFETY: an open list; the buffer was written by this list's builds. (Under
+            // `LARP_RT_FEWER_BARRIERS=1` the transition alone: the barrier after the builds
+            // ([`record_jobs`]) ordered their writes already.)
+            unsafe {
+                if fewer {
+                    l.list.ResourceBarrier(&[to_copy]);
+                } else {
+                    l.list.ResourceBarrier(&[to_copy, uav_barrier()]);
+                }
             }
         }
         l.keep(&post.resource);
@@ -4068,6 +4098,15 @@ fn give_sizes(
                 C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
+            if held && !copied {
+                // (not expected: [`parallel_builds`] holds no call with a size copied on the
+                // card; should one come, the builds' barrier and the transition first)
+                crate::barriers::rt_settle(l);
+                let to_copy =
+                    transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                // SAFETY: an open list; the builds' writes are ordered by the barrier just recorded.
+                unsafe { l.list.ResourceBarrier(&[to_copy]) };
+            }
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
@@ -4218,6 +4257,51 @@ fn fewer_barriers() -> bool {
 /// level built again in place, and its scratch.
 fn before_builds_barrier(fewer: bool, narrow: bool, written: bool, writes: bool, bottoms: bool) -> bool {
     !fewer || narrow || !written || writes || bottoms
+}
+
+/// `LARP_RT_PARALLEL_BUILDS=1`: whether a call's barrier after its builds is held on the list
+/// (`crate::barriers` `rtpar`), and the level held (`true`: top levels). Only with
+/// [`enhanced_barriers`], for a call of one level (`tops_only` or `bottoms` alone), and not when
+/// a compacted size is copied on the card after the builds (`post`: the call has a post-build
+/// buffer; a size answered into the title's staging slot or a piece is read on the CPU).
+fn parallel_builds(
+    jobs: &[Job],
+    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>, crate::rtbuilds::Kind)],
+    post: bool,
+    tops_only: bool,
+    bottoms: bool,
+) -> Option<bool> {
+    if !crate::barriers::rt_parallel() || !enhanced_barriers() || tops_only == bottoms {
+        return None;
+    }
+    let copied_on_card = post
+        && descs.iter().any(|(_, k, slot, _)| {
+            slot.is_some()
+                && jobs[*k].posts.iter().any(|&d| !crate::pieces::holds(d, 8) && !crate::regions::owned(d as usize, 8))
+        });
+    (!copied_on_card).then_some(tops_only)
+}
+
+/// The GPU address ranges a call's builds write: each one's structure (`extents.1` bytes at its
+/// destination) and scratch (`extents.0` bytes at the title's address, or at `base` plus its
+/// offset in the layer's scratch).
+fn build_ranges(
+    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>, crate::rtbuilds::Kind)],
+    scratch_at: &[Result<u64, u64>],
+    extents: &[(u64, u64)],
+    base: u64,
+) -> Vec<(u64, u64)> {
+    let mut ranges = Vec::with_capacity(descs.len() * 2);
+    for (((desc, ..), at), &(scratch, size)) in descs.iter().zip(scratch_at).zip(extents) {
+        let s = match *at {
+            Ok(title) => title,
+            Err(offset) => base + offset,
+        };
+        ranges.push((s, s.saturating_add(scratch)));
+        let d = desc.DestAccelerationStructureData;
+        ranges.push((d, d.saturating_add(size)));
+    }
+    ranges
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads

@@ -326,8 +326,9 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
-    // (the layer's work in the middle of the list: Loom's buffer first, its chain ends)
-    crate::barriers::loom_work(host);
+    // (the layer's work in the middle of the list: Loom's buffer first, its chain ends; a
+    // barrier held after ray-tracing builds stays held for the next build call)
+    crate::barriers::loom_layer(host);
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(host, &mut state))
 }

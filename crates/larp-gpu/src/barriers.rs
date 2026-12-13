@@ -90,10 +90,13 @@ use crate::host::HostList;
 
 mod deep;
 mod loom;
+mod rtpar;
 pub(crate) use loom::ListState as LoomState;
 pub(crate) use loom::{
-    dispatch as loom_dispatch, flush as loom_flush, on as loom_on, opened as loom_opened, second as loom_second, work as loom_work,
+    dispatch as loom_dispatch, flush as loom_flush, layer as loom_layer, on as loom_on, opened as loom_opened,
+    second as loom_second, work as loom_work,
 };
+pub(crate) use rtpar::{Prep as RtPrep, defer as rt_defer, on as rt_parallel, prepare as rt_prepare, settle as rt_settle};
 
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;

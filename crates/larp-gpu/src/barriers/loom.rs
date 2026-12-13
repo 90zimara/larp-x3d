@@ -75,8 +75,10 @@ fn sync_after_compute() -> bool {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = compute_chain() || compute_chain_tex() || barrier_coalesce() || sync_after_compute();
-        if on {
+        let loom = compute_chain() || compute_chain_tex() || barrier_coalesce() || sync_after_compute();
+        // (`LARP_RT_PARALLEL_BUILDS` holds a barrier on the list: the same hooks record it)
+        let on = loom || super::rtpar::on();
+        if loom {
             tracing::info!(
                 compute_chain = compute_chain(),
                 compute_chain_tex = compute_chain_tex(),
@@ -107,6 +109,8 @@ pub(crate) struct ListState {
     has_pending: AtomicBool,
     /// A graphics-side wait is owed before the next work that is not a dispatch.
     has_deferred_gfx: AtomicBool,
+    /// `LARP_RT_PARALLEL_BUILDS`: the barrier after builds held on the list.
+    pub(super) rt: super::rtpar::RtState,
 }
 
 /// Title barrier entries buffered on a host list until its next command.
@@ -181,6 +185,7 @@ pub(crate) fn opened(list: &HostList) {
     if !on() {
         return;
     }
+    super::rtpar::opened(list);
     let s = &list.loom;
     s.chain.store(0, Relaxed);
     s.has_pending.store(false, Relaxed);
@@ -202,6 +207,23 @@ pub(crate) fn work(list: &HostList) {
     flush(list);
 }
 
+/// The layer's ray-tracing work is about to be recorded in the middle of
+/// `list` (`crate::list::with_recording`): as [`work`], but a barrier held
+/// after builds (`LARP_RT_PARALLEL_BUILDS`) stays held unless title barriers
+/// or an owed wait are recorded now (they come after it).
+#[inline]
+pub(crate) fn layer(list: &HostList) {
+    if !on() {
+        return;
+    }
+    let s = &list.loom;
+    s.chain.store(0, Relaxed);
+    if s.has_pending.load(Relaxed) || s.has_deferred_gfx.load(Relaxed) {
+        super::rtpar::settle(list);
+        flush_slow(list);
+    }
+}
+
 /// Buffered barriers and an owed graphics-side wait are recorded now (the
 /// chain stays): before a barrier of the layer's own in the same call.
 #[inline]
@@ -209,6 +231,7 @@ pub(crate) fn flush(list: &HostList) {
     if !on() {
         return;
     }
+    super::rtpar::settle(list);
     let s = &list.loom;
     if !s.has_pending.load(Relaxed) && !s.has_deferred_gfx.load(Relaxed) {
         return;
@@ -221,7 +244,11 @@ pub(crate) fn flush(list: &HostList) {
 /// `LARP_SYNC_AFTER_COMPUTE=1`.
 #[inline]
 pub(crate) fn dispatch(list: &HostList) {
-    if !on() || !list.loom.has_pending.load(Relaxed) {
+    if !on() {
+        return;
+    }
+    super::rtpar::settle(list);
+    if !list.loom.has_pending.load(Relaxed) {
         return;
     }
     flush_dispatch_slow(list);
@@ -287,6 +314,8 @@ pub(crate) fn title(list: &HostList, kept: &mut [Global], textures: &mut [Textur
     if !on() {
         return false;
     }
+    // (a title barrier comes after builds whose barrier is held)
+    super::rtpar::settle(list);
     C[C_TITLE_CALLS].fetch_add(1, Relaxed);
     if twins {
         // Copies are recorded around this call: ordered as they come.
@@ -448,6 +477,7 @@ pub(crate) fn second(frames: f64) {
         *t = std::time::Instant::now();
     }
     *FRAMES.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+    super::rtpar::report(total);
     let per = |i: usize| C[i].swap(0, Relaxed) as f64 / total.max(1.0);
     let [calls, chain_calls, chain_entries, coalesced, sync_after, deferred] =
         [C_TITLE_CALLS, C_CHAIN_CALLS, C_CHAIN_ENTRIES, C_COALESCED, C_SYNC_AFTER, C_DEFERRED].map(per);
