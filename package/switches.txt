@@ -1,0 +1,20 @@
+# larp-x3d switches, read by play.cmd at each start: NAME=value, one per line; '#' starts a comment.
+# Every switch is described in SWITCHES.md. A switch that changes the shader translation (LARP_FAST_FP and the other
+# translator switches) makes the next start prepare the shaders again (many minutes, once).
+
+# Exact shader math instead of the fast float lowering (about 6 % slower on the test PC; the picture's last bits
+# as the game has them):
+# LARP_FAST_FP=0
+
+# Picture choices of the test PC's player (off in the game by default):
+# LARP_NO_DOF=1                 # no depth-of-field blur
+# LARP_NO_VIGNETTE=1            # no dark screen corners
+# LARP_HAIR_TILE_SHADOWS=off    # the game's own (shiny) hair in sunlight
+# LARP_TEXTURE_BIAS=off         # textures as soft as before (auto: the upscaler's bias, sharper)
+
+# Keyboard and mouse:
+# LARP_PROMPTS=keys             # button prompts show keyboard keys (xbox, playstation)
+# LARP_MOUSE_THREAD=0           # mouse read on the game's thread (if the camera re-centres oddly)
+
+# Memory: give card memory back only on small cards, as upstream does
+# LARP_MEM_GUARD=0

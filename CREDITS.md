@@ -1028,3 +1028,23 @@ by hand to larp-dilih, one commit each:
   in `lower.rs`, the writer's flags in `bitcode.rs` and the strict outputs in `shader.rs`.
 - VODKA's compute replacements (`LARP_VODKA_SHADERS`): the reading of `<hash>.compute.vodka.dxil` in
   `crates/larp-gpu/src/shader_replace.rs` after 1.4.1's, ours kept where the folder has a replacement of ours.
+
+## larp-x3d (this fork's public release, 13-Dec-2026)
+
+larp-x3d is this branch published: larp-dilih 1.3.2 with the dilih-stable 1.4 and 1.4.1 ports above and this fork's
+own work (by 90zimara, with Claude as coding assistant). What its release zip carries besides `larp.exe`, and from
+whom (none of it is in this repository: `docs/asset-policy.md`):
+- `bin\shader-replace`: the compiled replacement shaders of the larp-dilih 1.3 tester package (larp's
+  translations of the title's programs, by CNF and larp's contributors, with the HDR, no-vignette and shadow atlas variants: eipastel, #3096); six
+  ray-tracing replacements rebuilt without their diagnostic counters after larpcity #5475 (xinsys); and four
+  compute programs this fork rewrote from its own translation (`be6ce5d849d51127`, `5dc3b25986622949`,
+  `2dc364df5d3278b8`, `940c2635dc1312f4`, each with its `.direct`), checked against the translation's outputs.
+- The runtime files of the upstream releases, unchanged: Agility SDK D3D12Core, DLSS, Streamline, FSR, SDL3, the
+  Visual C++ runtime and the overlay's fonts (their licences in `licenses\`).
+- `play.cmd` and `bin\play.ps1` are this fork's, after CNF's `bin\launch.ps1`; `configure.cmd` and
+  `bin\configure.ps1` are CNF's (`package/`).
+
+Studied and measured for this release but not in it: SFL-Larp 1.0.0 by Skodar (`LARP_ROOT_SIG_DEDUP`,
+`LARP_BYTEVIEW_PLAIN`, `LARP_TEX_BATCH`, `LARP_COPY_ON_GRAPHICS`: no measurable gain here), zeldapkmn's larp-RT lamp
+shadow fixes as dilih-stable 1.4 ships them (`LARP_LAMP_SHADOW_FIX`, on a branch of its own), sov87's larp-rt-ultra
+and larp-frontier RC11.2 as a whole (-30 % here).
