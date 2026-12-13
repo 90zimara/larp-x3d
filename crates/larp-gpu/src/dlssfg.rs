@@ -1797,6 +1797,9 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"DLSSG.InternalWidth", render[0]);
     map.set_u32(c"DLSSG.InternalHeight", render[1]);
     map.set_u32(c"DLSSG.DynamicResolution", 0);
+    // Its memory goes back to the system at its release, as DLSS's (`crate::dlss`), not kept by the core for a
+    // next feature (`LARP_FG_RELEASE_FIRST`'s release before a new render size's feature).
+    map.set_i32(c"FreeMemOnReleaseFeature", 1);
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
