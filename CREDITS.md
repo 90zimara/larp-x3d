@@ -1004,3 +1004,6 @@ each, with 1.4.1's switches and defaults (`docs/SWITCHES.md`, "dilih-stable 1.4.
 - LarpCeption 57fa115 (which names LarpCity #4270 and #4283), as written anew for 1.4.1:
   `LARP_PIPELINE_BUDGET_FIX` (`crates/larp-gpu/src/pipeline/make.rs` `budget_take_newest`,
   `run_with_newest_frame_budget`, `run_in_budget`), with 1.4.1's tests.
+- LarpCeption 35bfab6 and a521335 (`lpt_worker_lock_and_pick`, `LARP_LPT_HOIST_DEP=cap6`, `lpt_ema_*`), as written
+  anew for 1.4.1 with GIMZZY's window and chunk reserve: `LARP_LPT_DYNAMIC_POP` (off here unless `=1`) and
+  `LARP_SUBRENDER_GANTT` (`apps/larp/src/subrender/lpt.rs` as in 1.4.1, `lpt/dynpop.rs` and `lpt/gantt.rs` whole).

@@ -549,9 +549,10 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    if !lpt::installed() {
+    if !lpt::hooked() {
         return original(list, b, c, d);
     }
+    lpt::frame_start();
     let result = original(list, b, c, d);
     // Wakes `LARP_SUBRENDER_LPT` still holds (a batch that never reached the ring's lock).
     lpt::flush();
@@ -826,8 +827,9 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
-            // `LARP_SUBRENDER_LPT`, `LARP_LIGHTING_BOOST` (off): need the detour of `frame_run_render_phases` above.
-            lpt::install(s, base);
+            // `LARP_SUBRENDER_LPT`, `LARP_LIGHTING_BOOST`, `LARP_LPT_DYNAMIC_POP`, `LARP_SUBRENDER_GANTT`: need the
+            // detour of `frame_run_render_phases` above.
+            lpt::install(s, base, threads);
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
