@@ -420,6 +420,10 @@ pub fn resetting() {
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        // (Not the first reset, which takes what was asked at the start.)
+        if was != NOT_TAKEN {
+            crate::cardmem::title_reset();
+        }
         say_fallback();
         tracing::info!(
             upscaler = name(upscaler_of(asked)),

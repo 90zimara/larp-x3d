@@ -1314,6 +1314,12 @@ pub(crate) fn trim_for_watch() -> u64 {
     sweep(Kind::Card, keep_spares(old, true, true, grew_within(k, GRACE_MS)))
 }
 
+/// The title's frame reset for a new upscaler mode (`crate::cardmem::title_reset`): every empty card heap released
+/// now; how many.
+pub(crate) fn release_empty_card_heaps() -> u64 {
+    sweep(Kind::Card, 0)
+}
+
 /// Card heaps released by give-back since the start, for the memory watch.
 pub(crate) fn given_back() -> u64 {
     GB_COUNTS[1][GB_GIVEN].load(Ordering::Relaxed)

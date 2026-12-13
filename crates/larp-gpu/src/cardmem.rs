@@ -573,7 +573,67 @@ static SETTLING_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// one atomic load, for `crate::heaps` and the look.
 pub(crate) fn settling() -> bool {
     let until = SETTLING_UNTIL.load(Relaxed);
+    (until != 0 && now_ms() < until) || resetting()
+}
+
+// ------------------------------------------------------------ the title's frame reset for a new upscaler mode
+
+// `LARP_RESET_TRIM` (on; `=0` as before). An upscaler mode changed in play makes the title remake its render-size
+// targets at its frame reset, and the old ones stay on the card until no list in flight can name their view slots
+// (`crate::slotfree`, three frames): with DLSS and frame generation made again too, a 16 GB card at 4K went from 12.7
+// to 15.3 GB with a budget of 14.1 (13-dic, cambiomodo). With the switch, at the reset (`crate::dlss::resetting`, the
+// choice changed) the layer makes room first and keeps it for [`RESET_MS`]: the kept textures (a cache) go at the next
+// look, none protected (`crate::keptagain`); the card heaps left empty are released at once and by the heaps' worker
+// within 100 ms; the texture pools keep [`SPARES_TIGHT`] empty heaps; no card heap is made ahead; the reserved
+// buffers' idle chunks are short-held (all as [`settling`]).
+
+/// How long the room is kept after the reset, ms.
+const RESET_MS: u64 = 20_000;
+/// Until when (ms) the reset's room is kept; 0 none.
+static RESET_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// The kept textures are to go at the next look (`crate::mips`).
+static RESET_FLUSH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_RESET_TRIM` (on unless `0`), read once.
+pub(crate) fn reset_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RESET_TRIM").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "card memory: at the title's frame reset for a new upscaler mode the kept textures and the empty heaps go \
+             first and room is kept for {} s (LARP_RESET_TRIM, on by default; =0 as before)",
+            RESET_MS / 1000
+        );
+        on
+    })
+}
+
+/// The title's frame reset takes a new upscaler choice (`crate::dlss::resetting`): room first ([`reset_trim`]).
+pub(crate) fn title_reset() {
+    if !reset_trim() {
+        return;
+    }
+    RESET_UNTIL.store(now_ms() + RESET_MS, Relaxed);
+    RESET_FLUSH.store(true, Relaxed);
+    let released = crate::heaps::release_empty_card_heaps();
+    let (used, budget) = look().0.map_or((0, 0), |f| (f.used >> 20, f.budget >> 20));
+    tracing::info!(
+        "card memory: the title's frame reset for a new upscaler mode ({used} of a budget of {budget} MB): the kept \
+         textures go at the next look, {released} empty card heaps released, room kept for {} s (LARP_RESET_TRIM)",
+        RESET_MS / 1000
+    );
+}
+
+/// Whether the reset's room is kept now ([`title_reset`]).
+pub(crate) fn resetting() -> bool {
+    let until = RESET_UNTIL.load(Relaxed);
     until != 0 && now_ms() < until
+}
+
+/// Whether the kept textures are to go now (once a reset; `crate::mips`).
+pub(crate) fn take_reset_flush() -> bool {
+    RESET_FLUSH.swap(false, Relaxed)
 }
 
 fn note_spike(figures: Option<Figures>) {

@@ -1763,6 +1763,18 @@ impl Store {
         if crate::keptagain::on() {
             crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
         }
+        // `LARP_RESET_TRIM`: the title's frame reset for a new upscaler mode; every kept texture goes now.
+        if crate::cardmem::take_reset_flush() {
+            let (mut n, mut bytes) = (0u64, 0u64);
+            while let Some(b) = self.drop_oldest(frame) {
+                (n, bytes) = (n + 1, bytes + b);
+            }
+            DROPPED_BY[1].fetch_add(bytes, Relaxed);
+            tracing::info!(
+                "card memory: the kept textures dropped for the title's frame reset: {n} ({} MB) (LARP_RESET_TRIM)",
+                bytes >> 20
+            );
+        }
         if let Some(cap) = cap {
             while self.kept_bytes > cap {
                 let Some(bytes) = self.drop_next(frame) else { break };
@@ -1911,7 +1923,8 @@ impl Store {
         let name = *self.kept.get(&since)?;
         // `LARP_KEPT_AGAIN=1`: a protected texture is kept as if new, and
         // none of its bytes go (the trim's loop takes the next).
-        if crate::keptagain::on() && self.pass_over(name, since, frame) {
+        // (Not while the room is kept after the title's frame reset for a new upscaler mode, `LARP_RESET_TRIM`.)
+        if crate::keptagain::on() && !crate::cardmem::resetting() && self.pass_over(name, since, frame) {
             return Some(0);
         }
         let s = self.by_name.remove(&name)?;
