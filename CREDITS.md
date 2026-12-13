@@ -972,3 +972,7 @@ read from its diff against 1.4 and ported by hand, one commit each:
   `crates/larp-gpu/src/pipeline/chunks/cap.rs` taken whole, `make::held_for_draws`, and its hooks in
   `pipeline/chunks.rs` (the pass beside the pressure release, the memory watch's note, and a pipeline asked for
   again after five idle minutes not made general while the cap is on). `LARP_PIPELINES_REASK` is not taken.
+- The menu hover guards of 1.4.1's fix for the crash opening the pause menu, Options or F10 with
+  `LARP_MENU_POINTER=hover` (`crates/larp-hle/src/native_input.rs`: `obj_ok`, `hobj_calls`, `f10_quiet`,
+  `hover_sig`, `screen_shape`, the checks around the walk, and their tests). The launcher's part of the fix (no
+  longer turning hover on) does not apply here: nothing sets it.

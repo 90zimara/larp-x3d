@@ -4339,6 +4339,15 @@ fn cursor_in_client() -> Option<(f32, f32)> {
 //    screen was being built);
 //  - every structure read is a safe copy; the game's helpers are only called on
 //    objects whose vtable lies in the game image.
+// 1.4.1 (players crashed opening the pause menu, Options or F10 with keyboard and mouse;
+// the launcher no longer turns hover on, LARP_MENU_POINTER=hover opts in): no walk while
+// our F10 menu is open or for HOVER_F10_SETTLE_MS after it opens or closes; the screens'
+// signature covers each screen's top node and root widget (their children's arrays and
+// counts) and must hold for HOVER_STEADY_MS, and again after the walk before any focus
+// setter runs; an object is trusted only with an 8-aligned vtable in the image whose
+// first entry and the entry the game's helper calls are in the image too; the tree dump
+// at each new steady menu is LARP_NATIVE_DIAG=1 only (it called the game's helpers on
+// every node of every screen and wrote a file from the game's UI thread).
 // ---------------------------------------------------------------------------
 
 const HOVER_PAD_LOOP: usize = 0x583_fe50;
@@ -4365,7 +4374,13 @@ const HOVER_HELPERS: [(usize, [u8; 8]); 9] = [
     (FWUI_MGR_PROCESS_FOCUS, [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53]),
     (FWUI_MGR_SET_TARGET, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]),
 ];
-const HOVER_MIN_OPEN_MS: u64 = 150;
+const HOVER_MIN_OPEN_MS: u64 = 400;
+/// After our F10 menu opens or closes, the walk waits this long (1.4.1).
+const HOVER_F10_SETTLE_MS: u64 = 1000;
+/// When the F10 menu was last seen open or opening ([`f10_quiet`]); 0 never.
+static HOVER_F10_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+/// The span of the title's image the hover trusts vtables and code in.
+const HOVER_IMAGE_SPAN: u64 = 0x0c00_0000;
 static HOVER_FREE_SINCE: AtomicU64 = AtomicU64::new(0);
 static HOVER_WALKS: AtomicU64 = AtomicU64::new(0);
 
@@ -4439,9 +4454,86 @@ fn hptr(at: u64) -> bool {
 }
 /// An object the game's helpers may be called on: readable, vtable in the game image.
 fn hobj(base: u64, at: u64) -> bool {
-    hptr(at) && {
-        let vt = h64(at);
-        vt >= base && vt < base + 0x0c00_0000
+    obj_ok(base, at, 0, h64)
+}
+/// [`hobj`], and the vtable's entry at `slot` (the virtual a game helper calls on it) is code
+/// in the image too.
+fn hobj_calls(base: u64, at: u64, slot: u64) -> bool {
+    obj_ok(base, at, slot, h64)
+}
+/// Whether `at` looks like an object of the title (1.4.1): 8-aligned, its vtable 8-aligned in
+/// the image, the vtable's first entry and its entry at `slot` in the image. `read` is a safe
+/// read (0 where the memory is not there).
+fn obj_ok(base: u64, at: u64, slot: u64, read: impl Fn(u64) -> u64) -> bool {
+    if !hptr(at) || at % 8 != 0 {
+        return false;
+    }
+    let in_image = |v: u64| v >= base && v < base + HOVER_IMAGE_SPAN;
+    let vt = read(at);
+    in_image(vt) && vt % 8 == 0 && in_image(read(vt)) && (slot == 0 || in_image(read(vt + slot)))
+}
+/// Whether the walk waits for our F10 menu (1.4.1): it is open (or its key is down), or it
+/// opened or closed less than [`HOVER_F10_SETTLE_MS`] ago. `seen` keeps when it was last open.
+fn f10_quiet(open: bool, now: u64, seen: &AtomicU64) -> bool {
+    if open {
+        seen.store(now.max(1), Ordering::Relaxed);
+        return true;
+    }
+    let s = seen.load(Ordering::Relaxed);
+    s != 0 && now.saturating_sub(s) < HOVER_F10_SETTLE_MS
+}
+
+#[cfg(test)]
+mod hover_guard_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const BASE: u64 = 0x1_4000_0000;
+
+    fn reader(mem: &HashMap<u64, u64>) -> impl Fn(u64) -> u64 + '_ {
+        |at| mem.get(&at).copied().unwrap_or(0)
+    }
+
+    /// An object is trusted only with an aligned vtable in the image whose first entry, and the
+    /// entry a game helper calls, are in the image (1.4.1: the menu hover crash).
+    #[test]
+    fn an_object_needs_its_vtable_and_its_called_entry_in_the_image() {
+        let (obj, vt) = (0x2_0000_1000, BASE + 0x61a_0f90);
+        let mut mem = HashMap::from([(obj, vt), (vt, BASE + 0x108_abf0), (vt + 0x18, BASE + 0x232_f250)]);
+        assert!(obj_ok(BASE, obj, 0, reader(&mem)));
+        assert!(obj_ok(BASE, obj, 0x18, reader(&mem)));
+        // Not a pointer, or not 8-aligned.
+        assert!(!obj_ok(BASE, 0, 0, reader(&mem)));
+        assert!(!obj_ok(BASE, 0x8000, 0, reader(&mem)));
+        assert!(!obj_ok(BASE, obj + 4, 0, reader(&mem)));
+        // The called entry outside the image (a freed object's vtable reused as data).
+        mem.insert(vt + 0x18, 0x7ff0_dead_0000);
+        assert!(obj_ok(BASE, obj, 0, reader(&mem)));
+        assert!(!obj_ok(BASE, obj, 0x18, reader(&mem)));
+        // The first entry not code of the image.
+        mem.insert(vt, 0x1234);
+        assert!(!obj_ok(BASE, obj, 0, reader(&mem)));
+        // The vtable outside the image, past its end, or not aligned.
+        for bad in [0x2_0000_2000, BASE + HOVER_IMAGE_SPAN, BASE - 8, vt + 4] {
+            mem.insert(obj, bad);
+            mem.insert(bad, BASE + 0x1000);
+            assert!(!obj_ok(BASE, obj, 0, reader(&mem)), "{bad:#x}");
+        }
+        // Memory that is not there reads 0.
+        assert!(!obj_ok(BASE, 0x3_0000_0000, 0, reader(&mem)));
+    }
+
+    /// No walk while F10 is open or opening, nor for a second after it opens or closes.
+    #[test]
+    fn the_walk_waits_for_the_f10_menu() {
+        let seen = AtomicU64::new(0);
+        assert!(!f10_quiet(false, 5_000, &seen), "never opened");
+        assert!(f10_quiet(true, 10_000, &seen));
+        assert!(f10_quiet(true, 12_000, &seen));
+        assert!(f10_quiet(false, 12_000 + HOVER_F10_SETTLE_MS - 1, &seen), "just closed");
+        assert!(!f10_quiet(false, 12_000 + HOVER_F10_SETTLE_MS, &seen));
+        assert!(f10_quiet(true, 0, &seen), "open at the clock's start still counts");
+        assert!(f10_quiet(false, 1, &seen));
     }
 }
 
@@ -4488,7 +4580,7 @@ struct HoverTarget {
 /// chain (+0x70) calling each parent's vtable +0x18 (0x108ac70 -> 0x108acd0) until one
 /// answers; a parent with a garbage vtable crashed the 21f tree dump (0x108acf4).
 fn h_bounds_safe(base: u64, w: u64) -> bool {
-    if !hobj(base, w) {
+    if !hobj_calls(base, w, 0x18) {
         return false;
     }
     let mut p = h64(w + 0x70);
@@ -4496,7 +4588,7 @@ fn h_bounds_safe(base: u64, w: u64) -> bool {
         if p == 0 {
             return true;
         }
-        if !hobj(base, p) {
+        if !hobj_calls(base, p, 0x18) {
             return false;
         }
         let next = h64(p + 0x70);
@@ -4614,7 +4706,7 @@ fn h_focusable_safe(base: u64, node: u64) -> bool {
     }
     (0..count).all(|i| {
         let e = h64(entries + i * 8);
-        e == 0 || hobj(base, e)
+        e == 0 || hobj_calls(base, e, 0x18)
     })
 }
 
@@ -4898,31 +4990,68 @@ struct HoverUi {
     calls_since_ms: u64,
 }
 static HOVER_UIS: std::sync::Mutex<Vec<HoverUi>> = std::sync::Mutex::new(Vec::new());
-const HOVER_STEADY_MS: u64 = 120;
+const HOVER_STEADY_MS: u64 = 250;
 static HOVER_RATE_LOGS: AtomicU32 = AtomicU32::new(0);
 /// 22ak: true when the cursor is currently over a selectable menu widget; gates LMB clicks in menus
 /// so clicking empty space never accidentally activates a focused item.
 static HOVER_ON_ITEM: AtomicBool = AtomicBool::new(false);
 static HOVER_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// `LARP_NATIVE_DIAG=1` (1.4.1's research switch): the hover tree dump at each new steady menu.
+fn hover_diag() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_NATIVE_DIAG").is_some_and(|v| v == "1"))
+}
+
+/// The screens' signature: every stack entry's count, array, first wrapper and its object,
+/// and (1.4.1) each screen's shape ([`screen_shape`]).
+fn hover_sig(entries: &[(u64, u64)]) -> (u64, u64, u64, u64) {
+    entries.iter().fold((0u64, 0u64, 0u64, 0u64), |a, &(c, sc)| {
+        let first = if c > 0 && hptr(sc) { h64(sc) } else { 0 };
+        let obj = if hptr(first) { h64(first) } else { 0 };
+        let shape = if hptr(sc) { (0..c.min(64)).fold(0u64, |s, i| s.wrapping_mul(31) ^ screen_shape(h64(sc + i * 8))) } else { 0 };
+        (a.0.wrapping_mul(31) ^ c, a.1.wrapping_mul(31) ^ sc, a.2.wrapping_mul(31) ^ first, a.3.wrapping_mul(31) ^ obj ^ shape.rotate_left(17))
+    })
+}
+
+/// One screen's shape (1.4.1): its wrapper, kind and object, the object's children array and
+/// count, its root widget and the root widget's children array and count. A screen being built
+/// or torn down changes it.
+fn screen_shape(wrapper: u64) -> u64 {
+    if !hptr(wrapper) {
+        return 0;
+    }
+    let kind = h8(wrapper + 8);
+    let obj = h64(wrapper);
+    if !hptr(obj) {
+        return wrapper ^ u64::from(kind);
+    }
+    let (kids_at, count_at) = if kind == 1 { (0x58, 0x60) } else { (0x60, 0x68) };
+    let holder = h64(obj + 0x30);
+    let w = if hptr(holder) { h64(holder + 0x10) } else { 0 };
+    let (wc, wa) = if hptr(w) { (u64::from(h32(w + 0x16c)), h64(w + 0x170)) } else { (0, 0) };
+    [wrapper, u64::from(kind), obj, h64(obj + kids_at), u64::from(h16(obj + count_at)), holder, w, wc, wa]
+        .iter()
+        .fold(0u64, |s, v| s.rotate_left(9).wrapping_mul(0x100_0000_01b3) ^ v)
+}
+
 fn hover_walk(base: u64, ui: u64, entries: &[(u64, u64)]) {
     let count: u64 = entries.iter().map(|e| e.0).sum();
     let free = our_window_in_front() && !crate::native::mouse_captured();
-    if !free {
+    let now = sf_now_ms();
+    // 1.4.1: never while our F10 menu is open, opening (its key down) or just closed.
+    // SAFETY: a plain query.
+    let f10 = crate::modules::gameinput::f10_open() || unsafe { GetAsyncKeyState(0x79) } < 0;
+    if !free || f10_quiet(f10, now, &HOVER_F10_SEEN_MS) {
         HOVER_FREE_SINCE.store(0, Ordering::Relaxed);
         HOVER_ON_ITEM.store(false, Ordering::Relaxed);
         HOVER_MENU_ACTIVE.store(false, Ordering::Relaxed);
         return;
     }
-    let now = sf_now_ms();
     let _ = HOVER_FREE_SINCE.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
     // The screens must hold still (every stack entry: count, array, first wrapper, its
-    // object) for 500 ms.
-    let sig = entries.iter().fold((0u64, 0u64, 0u64, 0u64), |a, &(c, sc)| {
-        let first = if c > 0 && hptr(sc) { h64(sc) } else { 0 };
-        let obj = if hptr(first) { h64(first) } else { 0 };
-        (a.0.wrapping_mul(31) ^ c, a.1.wrapping_mul(31) ^ sc, a.2.wrapping_mul(31) ^ first, a.3.wrapping_mul(31) ^ obj)
-    });
+    // object, each screen's shape) for HOVER_STEADY_MS.
+    let sig = hover_sig(entries);
     let cursor = cursor_in_client();
     let key = cursor.map_or(u64::MAX, |(x, y)| (u64::from(x.to_bits()) << 32) | u64::from(y.to_bits()));
     let (steady, moved) = {
@@ -4997,7 +5126,8 @@ fn hover_walk(base: u64, ui: u64, entries: &[(u64, u64)]) {
                 true
             }
         };
-        if f7 || first_time {
+        // 1.4.1: the dump at each new steady menu is research (LARP_NATIVE_DIAG=1) only.
+        if f7 || (first_time && hover_diag()) {
             let (nx, ny) = cursor.unwrap_or((0.5, 0.5));
             hover_dump(base, ui, entries, nx, ny, if f7 { "F7" } else { "menu steady" });
         }
@@ -5044,6 +5174,14 @@ fn hover_walk(base: u64, ui: u64, entries: &[(u64, u64)]) {
         }
     }
     }
+    // 1.4.1: the screens changed while the walk ran: none of the game's setters on what it found.
+    if hover_sig(entries) != sig {
+        HOVER_ON_ITEM.store(false, Ordering::Relaxed);
+        if log_this {
+            tracing::info!(nx, ny, walk, "native input: menu hover: the screens changed during the walk; nothing focused");
+        }
+        return;
+    }
     let Some(HoverPick { act, clipped, .. }) = best else {
         HOVER_ON_ITEM.store(false, Ordering::Relaxed);
         if log_this {
@@ -5052,6 +5190,15 @@ fn hover_walk(base: u64, ui: u64, entries: &[(u64, u64)]) {
         timeline_line(format_args!("hover {nx:.3},{ny:.3}: nothing focusable"));
         return;
     };
+    // 1.4.1: what the setters are called on is still an object of the title.
+    let alive = match act {
+        HoverAct::Widget { root, widget, .. } => hobj(base, root) && hobj(base, widget),
+        HoverAct::Item { root, list, list_widget, .. } => hobj(base, root) && hobj(base, list) && hobj(base, list_widget),
+    };
+    if !alive {
+        HOVER_ON_ITEM.store(false, Ordering::Relaxed);
+        return;
+    }
     HOVER_ON_ITEM.store(true, Ordering::Relaxed);
     // 22al: if hovering a partially-clipped edge card (like ANIMALS [3] in Progress), lock hover
     // at (nx, ny) so the carousel smoothly brings it into view and STOPS instead of chaining to the end.

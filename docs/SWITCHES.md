@@ -2036,6 +2036,15 @@ need them are not run), GPU upload heaps and DLSS (FSR upscales instead, also wh
 asked for). Not tested on such a card. `LARP_PRETEND_GPU=pascal` hides those features of a
 newer card, and holds its memory budget to 10,496 MB, to try the same paths on it.
 
+## Menu hover guards (from dilih-stable 1.4.1)
+
+`LARP_MENU_POINTER=hover` (off; nothing here sets it) moves the focus in the game's menus under the mouse. 1.4.1's
+guards against the crash some players had opening the pause menu, Options or F10 with it on: no walk while the F10
+menu is open or its key is down, nor for a second after it opens or closes; the screens must hold still 250 ms
+(their signature now covers each screen's top node and root widget) and again after the walk before any focus
+setter runs; the game's helpers are called only on objects with an 8-aligned vtable in the image whose first entry
+and called entry are in the image too; the tree dump at each new steady menu only with `LARP_NATIVE_DIAG=1`.
+
 ## Tester package
 
 `scripts\package-testers.ps1` makes the package for testers in CNF's release
