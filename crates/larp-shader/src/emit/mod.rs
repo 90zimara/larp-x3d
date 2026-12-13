@@ -480,10 +480,18 @@ pub(crate) fn shader_d2() -> bool {
 /// `LARP_SHADER_D2_PASSES` (this fork's): which of the D2 passes run with `LARP_SHADER_D2` on,
 /// by name (`barrier`, `ldsrange`, `wavesplit`, `deschoist`, `memfence`, comma-separated), to
 /// tell one from another; unset, empty or unreadable: all five. Part of the translation.
-#[cfg_attr(test, allow(dead_code))] // (a test names the passes by their bits)
 pub(crate) fn shader_d2_passes() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_d2_passes(std::env::var("LARP_SHADER_D2_PASSES").ok().as_deref()))
+}
+
+/// In a test build: the D2 passes [`shader_d2_passes`] names where `LARP_SHADER_D2` is set to
+/// `1` or `on` (the book test, `levers.rs`, translating as a translation does), else none: the
+/// other tests name the passes they run by their bits.
+#[cfg(test)]
+pub(crate) fn shader_d2_in_tests() -> u32 {
+    let asked = std::env::var("LARP_SHADER_D2").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"));
+    if asked { shader_d2_passes() } else { 0 }
 }
 
 /// [`shader_d2_passes`]' reading of its value.

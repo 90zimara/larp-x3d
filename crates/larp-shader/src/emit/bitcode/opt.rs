@@ -656,8 +656,9 @@ impl Module {
             self.vodka_blocks(passes);
         }
         // (a test names the D2 passes by their bits; the switches, on by default, are not read)
+        // (the book test, `levers.rs`: `LARP_SHADER_D2=1` set runs them as a translation does)
         #[cfg(test)]
-        let d2 = passes & D2_TEST;
+        let d2 = passes & D2_TEST | super::super::shader_d2_in_tests();
         #[cfg(not(test))]
         let d2 = if super::super::shader_d2() { super::super::shader_d2_passes() } else { 0 };
         if d2 != 0 {
