@@ -30,6 +30,8 @@ macro_rules! assert_layout {
 
 /// The default sound output device in the log (1.3).
 pub mod audio_watch;
+/// `LARP_DRIVE_BENCH=1`: the unattended teleport + noclip benchmark route (off by default).
+pub mod benchfly;
 /// Which camera director the title renders through (`LARP_CAMERA_DIRECTOR`; after Delusion).
 pub mod camdirector;
 pub mod exitgame;

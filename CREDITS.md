@@ -976,3 +976,7 @@ read from its diff against 1.4 and ported by hand, one commit each:
   `LARP_MENU_POINTER=hover` (`crates/larp-hle/src/native_input.rs`: `obj_ok`, `hobj_calls`, `f10_quiet`,
   `hover_sig`, `screen_shape`, the checks around the walk, and their tests). The launcher's part of the fix (no
   longer turning hover on) does not apply here: nothing sets it.
+- The drive bench (`LARP_DRIVE_BENCH`, off): `crates/larp-hle/src/benchfly.rs`, `benchfly/titlecalls.rs`,
+  `crates/larp-gpu/src/abplace.rs` and `docs/DRIVE-BENCH.md` taken whole (from the drive-bench patch, upstream larp
+  67a25de, with the frame record, by WhoTookCiips), hooked in `apps/larp/src/run.rs`, `modules/gameinput.rs`,
+  `host/meter.rs` and `larp-gpu`'s `lib.rs` as in 1.4.1. Its scorer `drive_score.py` is not taken.

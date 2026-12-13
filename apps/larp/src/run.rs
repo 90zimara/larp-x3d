@@ -278,6 +278,9 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    // The moving benchmark (`LARP_DRIVE_BENCH=1`; unset: nothing installed or started).
+    // SAFETY: the image is mapped at its base and no title code runs yet.
+    unsafe { larp_hle::benchfly::install(image.base()) };
     // The host card and what the layer does on it (`larp_gpu::vendor`); the upscaler's checks make the device anyway.
     if let Some(line) = larp_hle::vendor::line() {
         println!("gpu            {line}");

@@ -1124,7 +1124,8 @@ impl Hub {
         }
         // The pad's View button held for first person (`pad_first_person_hold`), before the keys' stand-in presses.
         let (pad, view_hold) = viewhold::poll(merged(&pads));
-        let (pad, keys) = held_at_menu(menu_input(pad, perf_key(keys), view_hold));
+        let (mut pad, keys) = held_at_menu(menu_input(pad, perf_key(keys), view_hold));
+        crate::benchfly::pad_hold(&mut pad.buttons, &mut pad.left_y, A); // LARP_DRIVE_BENCH's presses (off: one load)
         let read = pads.iter().flatten().fold(0.0, |m: f32, p| m.max(stick_peak(p)));
         let host = (pads.iter().flatten().count(), read, lastused::playstation_used(&pads));
         let events = self.state().poll(&self.devices, pad, keys, host);

@@ -2036,6 +2036,28 @@ need them are not run), GPU upload heaps and DLSS (FSR upscales instead, also wh
 asked for). Not tested on such a card. `LARP_PRETEND_GPU=pascal` hides those features of a
 newer card, and holds its memory budget to 10,496 MB, to try the same paths on it.
 
+## Drive bench (LARP_DRIVE_BENCH, off; from dilih-stable 1.4.1)
+
+`LARP_DRIVE_BENCH=1` (off by default: nothing is installed) plays the game for you: Enter through the menus, the clock
+frozen at 12:00, a warp to a fixed start, then a noclip fly round a fixed 4,698.6 m loop at 20 m/s, with the lap
+times in `tp-log.txt` and every frame of the fly in `frames.csv`. `drive_score.py` (on dilih-stable's dev branch `1.4-atlas`, not here: the file policy takes no Python) scores one run or an A/B.
+One build of the game only: every address is checked first, and on another build it stops with a `STOP:` line and
+writes nothing. All of it, with the output files and how to score them: docs/DRIVE-BENCH.md.
+
+| Switch | What it does |
+|---|---|
+| `LARP_DRIVE_BENCH=1` | Turns the bench on. Read once at start. |
+| `LARP_DRIVE_LAPS=<n>` | Laps of the loop, 1-100 (default 2). |
+| `LARP_DRIVE_SPEED=<m/s>` | Speed in metres a second of real time (default 20). |
+| `LARP_DRIVE_STEP=<m>` | A fixed number of metres a frame instead of a speed (a frame-locked route). |
+| `LARP_DRIVE_UP=<m>` | Metres above the road during the fly (default 6). |
+| `LARP_DRIVE_SETTLE=<s>` | Seconds at the start point before the fly (default 60). |
+| `LARP_DRIVE_TAPS=0` | No short W/S taps every 5 s during the fly (they keep the player awake; on by default). |
+| `LARP_DRIVE_BOOT=<s>` | Seconds allowed to reach the world before giving up (default 600). |
+| `LARP_DRIVE_GOD=1` | Stop the fly at once if a death or respawn is seen (damage itself is not blocked). |
+| `LARP_DRIVE_DIR=<folder>` | Output folder (default: the folder of `LARP_DRIVE_DONE`). |
+| `LARP_DRIVE_DONE=<file>` | File written at the end, with the reason (finished, or a `STOP:` line). |
+
 ## Menu hover guards (from dilih-stable 1.4.1)
 
 `LARP_MENU_POINTER=hover` (off; nothing here sets it) moves the focus in the game's menus under the mouse. 1.4.1's

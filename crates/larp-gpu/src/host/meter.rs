@@ -67,6 +67,7 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
             crate::hitch::presented(now, now - before);
+            crate::abplace::presented(now, now - before); // `LARP_DRIVE_BENCH`: off the fly, one load
             crate::heartbeat::presented(now, now - before);
             crate::nancount::presented();
         }

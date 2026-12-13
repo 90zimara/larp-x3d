@@ -18,6 +18,8 @@
 mod submitahead;
 mod submitzones;
 mod hitch;
+/// The drive bench's place and frame record (`LARP_DRIVE_BENCH`, `larp_hle::benchfly`).
+pub mod abplace;
 /// The heartbeat line every 5 minutes and the shader cache's counts (1.3).
 pub mod heartbeat;
 pub mod framewaits;
@@ -221,6 +223,10 @@ mod writers;
 pub use stall::our_wait_open;
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, variable_refresh, window_input};
 pub use output_mode::set_present_size;
+/// Draws run on the host so far (the moving benchmark's "world reached" test, `larp_hle::benchfly`).
+pub fn draws_so_far() -> u64 {
+    draw::drawn()
+}
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
