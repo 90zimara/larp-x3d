@@ -118,7 +118,7 @@ impl Host {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
         };
-        tracing::debug!(
+        let text = format!(
             "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be \
              reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be \
              reserved, {} MB reserved",
@@ -132,6 +132,12 @@ impl Host {
             shared[2] >> 20,
             shared[3] >> 20
         );
+        // `LARP_VRAM_LINE=1` shows it in a release build too (info).
+        if crate::hostmem::vram_line() {
+            tracing::info!("{text}");
+        } else {
+            tracing::debug!("{text}");
+        }
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading

@@ -370,8 +370,14 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
     Some([88, 48, 128].map(|at| unsafe { ((allocator + at) as *const u64).read_volatile() }))
 }
 
-/// How often the line is written.
-const EVERY: Duration = Duration::from_secs(30);
+/// How often the line is written: every 30 s, or every `LARP_VRAM_LINE_S=<1-30>` seconds (bench).
+fn every() -> Duration {
+    static EVERY: OnceLock<Duration> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let s = std::env::var("LARP_VRAM_LINE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|s| (1..=30).contains(s));
+        Duration::from_secs(s.unwrap_or(30))
+    })
+}
 
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
@@ -380,7 +386,7 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// [`every`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
     // The line is debug, or info with `LARP_VRAM_LINE=1` ([`line`]): nothing to do without either.
     if !tracing::enabled!(tracing::Level::DEBUG) && !vram_line() { return; }
@@ -390,7 +396,7 @@ pub(crate) fn second() {
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    if !passed && now < WRITTEN.load(Ordering::Relaxed) + every().as_millis() as u64 {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
@@ -478,8 +484,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     }
 }
 
-/// `LARP_VRAM_LINE=1`: the account's line at info, in a release build too.
-fn vram_line() -> bool {
+/// `LARP_VRAM_LINE=1`: the account's line at info, in a release build too (and the system's figures around the
+/// making of an upscaler's or frame generation's feature, `crate::host` `log_video_memory`).
+pub(crate) fn vram_line() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_VRAM_LINE").is_ok_and(|v| v == "1"))
 }

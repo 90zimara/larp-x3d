@@ -2041,6 +2041,7 @@ one of these switches is on). With all of them unset nothing here runs and nothi
 | `LARP_MIDLAYER_KEEP` | off (today's cap) | `<MB>`: the kept textures' cap for the A/B, for example a larger kept store on a 12-16 GB card (today's: a 24th of the card's memory target, 128 MB to 1 GB). Same as a `LARP_KEPT_MAX_MB` number, which wins if both are set; the trim to the card's budget still holds |
 | `LARP_CHUNKS_LEAD` | on with `LARP_MIDLAYER_BUDGET` | `0`: the budget does not count the point 6 s ahead of a moving vehicle (at most 250 m) as near |
 | `LARP_VRAM_LINE` | off | `1`: the layer's card memory line (MB per pool on the card, free space in its heaps, the system's use and budget, what is on the card in no pool) every 30 s at info level, so a release build's log has it |
+| `LARP_VRAM_LINE_S` | 30 | `1`-`30`: that line every so many seconds instead (bench: the card's and the PC's shared memory around a change of the upscaler mode) |
 
 ## Atlas package ports (1.3 RC4: six on by default)
 
@@ -2145,6 +2146,14 @@ writes nothing. All of it, with the output files and how to score them: docs/DRI
 | `LARP_DRIVE_GOD=1` | Stop the fly at once if a death or respawn is seen (damage itself is not blocked). |
 | `LARP_DRIVE_DIR=<folder>` | Output folder (default: the folder of `LARP_DRIVE_DONE`). |
 | `LARP_DRIVE_DONE=<file>` | File written at the end, with the reason (finished, or a `STOP:` line). |
+
+## Upscaler mode changes in a bench run (LARP_BENCH_UPSCALER_SWITCH, unset)
+
+`LARP_BENCH_UPSCALER_SWITCH=<mode>@<seconds>,...` (for example `quality@90,balanced@180`) changes the upscaler mode to each
+`<mode>` that many seconds after the player is first in the game world, the way F10 changes it (the title's frame
+reset the layer asks for), without writing settings.ini. Each change is logged (`settings script: upscaler_mode = ...`
+and the menu's `menu: upscaler_mode a -> b`). Unset, it does nothing. For measuring what a change of mode in play does
+to the card's memory and speed.
 
 ## Menu hover guards (from dilih-stable 1.4.1)
 

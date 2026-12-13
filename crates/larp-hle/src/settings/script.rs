@@ -5,6 +5,13 @@
 //! F10 menu gives it, without writing the settings file, and logged with
 //! its time (`settings script:`), so a run can measure options against each
 //! other on the same pans. A bad line refuses the whole script.
+//!
+//! `LARP_BENCH_UPSCALER_SWITCH=<mode>@<seconds>,...` (bench only; unset: nothing): the upscaler
+//! mode changes to each `<mode>` (`quality`, `balanced`, `ultra_performance`, ...) `<seconds>` after
+//! the player is first in the game world (`larp_gpu::capture::in_world`), as F10 changes it (the
+//! title's frame reset the layer asks for), without writing the settings file. Each change is
+//! logged (`settings script: upscaler_mode = ... at ... s`, and the menu's line), so a run can
+//! measure what a change of mode does to the card in the middle of play (cambiomodo, 13-dic-2026).
 
 use std::time::{Duration, Instant};
 
@@ -37,9 +44,36 @@ fn steps(text: &str) -> Result<Vec<(Duration, String, String)>, String> {
     Ok(out)
 }
 
-/// Starts the script `LARP_SETTINGS_SCRIPT` names, if any. Call after
-/// [`super::load`].
+/// The steps of `LARP_BENCH_UPSCALER_SWITCH`'s `text` (`<mode>@<seconds>`, comma-separated): when,
+/// `upscaler_mode`, the mode (`_` or `-` for a space).
+fn upscaler_steps(text: &str) -> Result<Vec<(Duration, String, String)>, String> {
+    let mut out = Vec::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (mode, secs) = part.split_once('@').ok_or_else(|| format!("`{part}` is not `<mode>@<seconds>`"))?;
+        let secs = secs
+            .trim()
+            .trim_end_matches('s')
+            .parse::<f64>()
+            .ok()
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .ok_or_else(|| format!("`{part}`: `{secs}` is not a number of seconds"))?;
+        let mode = mode.trim().replace(['_', '-'], " ");
+        if mode.is_empty() {
+            return Err(format!("`{part}`: no mode"));
+        }
+        out.push((Duration::from_secs_f64(secs), "upscaler_mode".to_owned(), mode));
+    }
+    if out.is_empty() {
+        return Err("no step".to_owned());
+    }
+    out.sort_by_key(|s| s.0);
+    Ok(out)
+}
+
+/// Starts the script `LARP_SETTINGS_SCRIPT` names, if any, and the bench's
+/// `LARP_BENCH_UPSCALER_SWITCH`. Call after [`super::load`].
 pub(super) fn start() {
+    bench_upscaler_switch();
     let Some(path) = std::env::var_os("LARP_SETTINGS_SCRIPT").filter(|p| !p.is_empty()) else { return };
     let path = std::path::PathBuf::from(path);
     let steps = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| steps(&t)) {
@@ -58,24 +92,50 @@ pub(super) fn start() {
             }
             tracing::info!(flag = %flag.display(), "settings script: its clock starts");
         }
-        let started = Instant::now();
-        for (when, key, value) in steps {
-            std::thread::sleep(when.saturating_sub(started.elapsed()));
-            let mut guard = state();
-            let Some(s) = guard.as_mut() else { return };
-            let Some(o) = s.opts.iter().position(|o| o.def.key == key) else {
-                tracing::warn!("settings script: unknown key {key}");
-                continue;
-            };
-            let Some(pick) = parse(s.opts[o].def, &value) else {
-                tracing::warn!("settings script: `{value}` is not a value of {key}");
-                continue;
-            };
-            change(s, o, pick, false);
-            drop(guard);
-            tracing::info!("settings script: {key} = {value} at {:.1} s", started.elapsed().as_secs_f64());
-        }
+        play(steps);
     });
+}
+
+/// `LARP_BENCH_UPSCALER_SWITCH` (module comment): its steps, on a thread, from the player's first
+/// frame in the game world.
+fn bench_upscaler_switch() {
+    let Some(text) = std::env::var("LARP_BENCH_UPSCALER_SWITCH").ok().filter(|t| !t.trim().is_empty()) else { return };
+    let steps = match upscaler_steps(&text) {
+        Ok(steps) => steps,
+        Err(e) => {
+            tracing::warn!("LARP_BENCH_UPSCALER_SWITCH={text}: {e}; no change is played");
+            return;
+        }
+    };
+    tracing::info!(steps = steps.len(), "LARP_BENCH_UPSCALER_SWITCH={text}: played from the first frame in the game world");
+    let _ = std::thread::Builder::new().name("larp-bench-upscaler".into()).spawn(move || {
+        while !larp_gpu::capture::in_world() {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        tracing::info!("settings script: its clock starts (the player is in the game world; LARP_BENCH_UPSCALER_SWITCH)");
+        play(steps);
+    });
+}
+
+/// Gives each step as F10 does, at its time from now, without writing the settings file.
+fn play(steps: Vec<(Duration, String, String)>) {
+    let started = Instant::now();
+    for (when, key, value) in steps {
+        std::thread::sleep(when.saturating_sub(started.elapsed()));
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else { return };
+        let Some(o) = s.opts.iter().position(|o| o.def.key == key) else {
+            tracing::warn!("settings script: unknown key {key}");
+            continue;
+        };
+        let Some(pick) = parse(s.opts[o].def, &value) else {
+            tracing::warn!("settings script: `{value}` is not a value of {key}");
+            continue;
+        };
+        change(s, o, pick, false);
+        drop(guard);
+        tracing::info!("settings script: {key} = {value} at {:.1} s", started.elapsed().as_secs_f64());
+    }
 }
 
 #[cfg(test)]
@@ -89,5 +149,17 @@ mod tests {
         assert_eq!(s[1].1, "shadow_soft_shadows");
         assert!(steps("300 lod_scale 1").is_err());
         assert!(steps("300s lod_scale").is_err());
+    }
+
+    #[test]
+    fn bench_upscaler_steps_parse_sort_and_refuse() {
+        let s = upscaler_steps("balanced@180, quality@90 ,ultra_performance@200s").unwrap();
+        assert_eq!(s[0], (Duration::from_secs(90), "upscaler_mode".into(), "quality".into()));
+        assert_eq!(s[1].2, "balanced");
+        assert_eq!(s[2].2, "ultra performance");
+        assert!(upscaler_steps("quality").is_err());
+        assert!(upscaler_steps("quality@x").is_err());
+        assert!(upscaler_steps("@30").is_err());
+        assert!(upscaler_steps(" , ").is_err());
     }
 }
