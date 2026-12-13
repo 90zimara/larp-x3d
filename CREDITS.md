@@ -1007,3 +1007,10 @@ each, with 1.4.1's switches and defaults (`docs/SWITCHES.md`, "dilih-stable 1.4.
 - LarpCeption 35bfab6 and a521335 (`lpt_worker_lock_and_pick`, `LARP_LPT_HOIST_DEP=cap6`, `lpt_ema_*`), as written
   anew for 1.4.1 with GIMZZY's window and chunk reserve: `LARP_LPT_DYNAMIC_POP` (off here unless `=1`) and
   `LARP_SUBRENDER_GANTT` (`apps/larp/src/subrender/lpt.rs` as in 1.4.1, `lpt/dynpop.rs` and `lpt/gantt.rs` whole).
+From dilih-stable 1.4.1 (github.com/RicerBoy/DropItLikeItsHot, tag `v1.4.1`, e8a552a, GPL-3.0-or-later; branch
+`cand/n141b`), VODKA's translation as 1.4.1 ported it from skuza-oss/vodka 0.6.1 (a3afc7a, GPL-3.0-or-later), fitted
+by hand to larp-dilih, one commit each:
+- vodka's clean-up passes (`LARP_VODKA_PASSES`): `crates/larp-shader/src/emit/bitcode/opt/vodka.rs`, `vodka/lanes.rs`,
+  `vodka/scan.rs` and `vodka/tests.rs` taken from 1.4.1 (its pass bits moved by one, past this fork's table passes),
+  with the hooks in `opt.rs` (`optimise_in`, the dominator tree's immediate dominators and depths), `mod.rs`
+  (`shader_opt`, `on_by_default`) and `shader.rs`.

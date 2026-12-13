@@ -1200,6 +1200,24 @@ None changes the translation or the picture. Each is read once; `=0` gives the b
 | `LARP_PIPELINE_SHADER_ONCE` (on; `=0` off) | The pipeline workers take the queued pipelines out of order, up to 256 places past the front, so that none starts a pipeline whose new shader another worker is compiling for the first time (the driver compiles a shader at the first pipeline it comes with; two at once compile it twice). With none to pass to, the front one as before. Only the order changes, never which pipelines are made (larpcity #4434: -14 % CPU in a cold world load). Totals in the line `queued ones taken out of order` when the workers run out. |
 | `LARP_RT_COUNTS_VRAM` (on; `=0` off) | Outside diagnostics builds, the ray-tracing counts buffer (`u252`: the instance misses of our instance pass, and the counters of any replacement that still counts) is a buffer in the card's memory instead of a CPU-mapped one in system memory, where each atomic crosses PCIe (larpcity #2335: a counting RT replacement 4.15 ms to 0.19 ms). Nothing reads it there; diagnostics builds keep the mapped one they read. Logged once at ray tracing's set-up. |
 
+## VODKA's translation (dilih-stable 1.4.1 ports, cand/n141b)
+
+From dilih-stable 1.4.1 (github.com/RicerBoy/DropItLikeItsHot, tag `v1.4.1`, e8a552a), which ported them from
+skuza-oss/vodka 0.6.1 (a3afc7a, GPL-3.0-or-later). Each is on by default, as in 1.4.1, and `=0` (or `off`) turns it
+off; with every one at `0` the translation is byte for byte this fork's of before (`larp translate --list` with
+`LARP_TRANSLATE_DIGEST=1` lists each program's DXIL digest to compare). The translation switches are part of the
+shader cache's key: turning one on or off translates every shader again.
+
+- `LARP_VODKA_PASSES` (on; `=0` off): eleven more clean-up passes of the translator, ported from vodka by 1.4.1
+  (`crates/larp-shader/src/emit/bitcode/opt/vodka.rs`, `vodka/lanes.rs`, `vodka/scan.rs`): a first-lane loop whose
+  payload the loop does not make, reads of consecutive dwords as one, a lookup loop shared out over the lanes (compute
+  programs of waves of 32), heap handles made once above the blocks that make them, first-lane reads of values every
+  lane holds alike, raw reads of the dwords used only, branches and jumps through empty blocks, small two-armed
+  branches as selects, blocks reached by one jump joined, selects of selects, barriers in a row. Each is exact (1.4.1
+  checks each against an interpreter over random programs). Pass bits 8192 to 8388608 (`1 << 13` to `1 << 23`; in
+  1.4.1 they are `1 << 12` to `1 << 22`, moved by one here because 2048 and 4096 are `LARP_TABLE_HOIST`'s); added to
+  whatever `LARP_SHADER_OPT` gives.
+
 ## Safe settings
 
 The game never runs on a setting known to break it, or on one that makes no sense (owner, 2026-12-07),

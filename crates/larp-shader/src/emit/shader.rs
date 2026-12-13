@@ -1013,7 +1013,10 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            // (vodka's `SCAN`, `LARP_VODKA_PASSES`, asks for a compute program that requires
+            // waves of 32.)
+            let wave32 = self.threads.is_some() && self.mesh.is_none() && self.wave_size == Some(32);
+            self.m.optimise_in(passes, wave32);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -1034,6 +1037,10 @@ impl Shader {
                 if used.wave_ops {
                     self.flags |= flags::WAVE_OPS;
                 }
+            }
+            // vodka's `SCAN` lookup is made of wave operations.
+            if passes & super::bitcode::opt::SCAN != 0 && used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         // Native 16-bit types where a 16-bit float is left in the code (after the clean-up).

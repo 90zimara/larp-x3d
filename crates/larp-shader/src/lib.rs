@@ -54,6 +54,10 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/vodka.rs"),
+        include_str!("emit/bitcode/opt/vodka/lanes.rs"),
+        include_str!("emit/bitcode/opt/vodka/scan.rs"),
+        include_str!("emit/bitcode/opt/vodka/tests.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/by_hash.rs"),
@@ -153,5 +157,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_TILE_ALLOC_PATCH",
     "LARP_TILE_BALANCE_CAP",
     "LARP_UNSPILL_FALLBACK",
+    "LARP_VODKA_PASSES",
     "LARP_W32_DST_READS",
 ];

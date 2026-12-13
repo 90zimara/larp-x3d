@@ -113,12 +113,65 @@ pub const TABLES_UP: u32 = 2048;
 /// meets one of the reads before the program ends, so that no path runs a
 /// read it did not (`LARP_TABLE_HOIST=2`; fewer reads made one).
 pub const TABLES_MET: u32 = 4096;
+// The passes ported from vodka (skuza-oss/vodka 0.6.1 a3afc7a, [`vodka`]), via dilih-stable
+// 1.4.1 (e8a552a). In 1.4.1 they are bits 1 << 12 to 1 << 22; here 1 << 13 to 1 << 23, since
+// [`TABLES_UP`] (2048) and [`TABLES_MET`] (4096) are this fork's own.
+/// From vodka: a loop of one block that reads one lane's values at a time
+/// (`waveReadLaneFirst`) until its own match, the payload made of what the lane had before the
+/// loop, is that payload made once before it. Off by default.
+pub const WATERFALL: u32 = 1 << 13;
+/// From vodka: reads of consecutive dwords of one read-only raw buffer in one block, with no
+/// write between them, are one read of up to 4 dwords. Off by default.
+pub const WIDE: u32 = 1 << 14;
+/// From vodka: a loop that looks up the 176-byte record whose `[start, start + length)` holds
+/// the thread's number, one record at a time, in a compute program of waves of 32, is the
+/// same lookup with the records shared out over the wave's lanes. Off by default.
+pub const SCAN: u32 = 1 << 15;
+/// From vodka: one heap handle made the same way in two blocks beside each other is made once
+/// in the block above both. Off by default.
+pub const HEAP_HOIST: u32 = 1 << 16;
+/// From vodka: a first-lane read of a value every lane holds alike is the value; a heap
+/// handle whose index every lane holds alike is not marked non-uniform. Off by default.
+pub const WAVE_UNIFORM: u32 = 1 << 17;
+/// From vodka: a raw buffer read of more dwords than are used reads those up to the last
+/// used one. Off by default.
+pub const NARROW: u32 = 1 << 18;
+/// From vodka: a branch to one block both ways is a jump; blocks reached by one jump join
+/// the block before them; jumps through empty blocks go to where they lead. Off by default.
+pub const CFG: u32 = 1 << 19;
+/// From vodka: a two-armed branch whose arms hold a few instructions without an effect is
+/// the arms run in the block above, and selects at the join. Off by default.
+pub const DIAMONDS: u32 = 1 << 20;
+/// From vodka: a block reached by one jump alone joins the block before it. Off by default.
+pub const LINEAR: u32 = 1 << 21;
+/// From vodka: selects of selects under two conditions are one select under both; equal
+/// operations on both sides of a select are one operation of the select. Off by default.
+pub const SELECT_TREES: u32 = 1 << 22;
+/// From vodka: a barrier right after one that covers it, with no memory access between, is
+/// left out. Off by default.
+pub const BARRIERS: u32 = 1 << 23;
+/// The passes ported from vodka (`LARP_VODKA_PASSES`, on since 1.4.1 unless `0`, adds them all).
+pub const VODKA: u32 = WATERFALL
+    | WIDE
+    | SCAN
+    | HEAP_HOIST
+    | WAVE_UNIFORM
+    | NARROW
+    | CFG
+    | DIAMONDS
+    | LINEAR
+    | SELECT_TREES
+    | BARRIERS;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DXIL_OPT | EXACT | TABLES_UP | TABLES_MET;
+pub const MODULE: u32 =
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DXIL_OPT | EXACT | TABLES_UP | TABLES_MET | VODKA;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
-/// The passes when `LARP_SHADER_OPT` is unset: all but [`DXIL_OPT`]'s and [`EXACT`].
-pub const DEFAULT: u32 = ALL & !DXIL_OPT & !EXACT & !TABLES_MET;
+/// The passes when `LARP_SHADER_OPT` is unset: all but [`DXIL_OPT`]'s, [`EXACT`],
+/// [`TABLES_MET`] and [`VODKA`]'s (`LARP_VODKA_PASSES` adds those).
+pub const DEFAULT: u32 = ALL & !DXIL_OPT & !EXACT & !TABLES_MET & !VODKA;
+
+mod vodka;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -370,11 +423,15 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
+    /// Per block: its immediate dominator (the entry its own; `usize::MAX` not reached).
+    pub(super) idom: Vec<usize>,
+    /// Per block: its depth in the tree (the entry 0).
+    pub(super) depth: Vec<usize>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -417,7 +474,7 @@ impl Facts {
     }
 }
 
-fn mask(bits: u32) -> u64 {
+pub(super) fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
 }
 
@@ -431,7 +488,7 @@ fn signed(bits: u32, x: u64) -> i64 {
 }
 
 /// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
+pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
             Some(r) => v = r,
@@ -442,7 +499,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -501,9 +558,18 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_in(passes, false);
+    }
+
+    /// [`Self::optimise`] of a program: a compute program that requires waves of 32 lanes
+    /// (`wave32`), which [`SCAN`] asks for.
+    pub(crate) fn optimise_in(&mut self, passes: u32, wave32: bool) {
+        // vodka's passes that join the rounds below.
+        let in_rounds = passes & (SELECT_TREES | CFG | WIDE | HEAP_HOIST | WAVE_UNIFORM | WATERFALL | SCAN);
         let rounds = |m: &mut Self| {
-            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 || in_rounds != 0 {
                 // Values merged in one round can make two joins the same in
                 // the next (a loop's registers that only go round), and a
                 // branch that goes one way leaves blocks with one way in.
@@ -511,6 +577,9 @@ impl Module {
                     let mut changed = m.merge(passes);
                     if passes & FOLD != 0 {
                         changed |= m.prune();
+                    }
+                    if in_rounds != 0 {
+                        changed |= m.vodka_round(in_rounds, wave32);
                     }
                     if !changed {
                         break;
@@ -526,8 +595,19 @@ impl Module {
         if passes & LICM != 0 && self.hoist_loop_invariants() {
             rounds(self);
         }
+        if passes & (DIAMONDS | LINEAR) != 0 {
+            self.vodka_blocks(passes);
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
+        }
+        if passes & (NARROW | BARRIERS) != 0 {
+            self.vodka_last(passes);
+        }
+        // A pass of vodka's can take the last call of a function away; its declaration, left,
+        // is refused by the validator.
+        if passes & VODKA != 0 && passes & DEAD == 0 {
+            self.drop_unused_functions();
         }
     }
 
@@ -555,7 +635,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -624,13 +704,17 @@ impl Module {
             }
         }
         let mut children = vec![Vec::new(); n];
+        let mut depth = vec![0; n];
         for &b in &order[1..] {
             children[idom[b]].push(b);
+            depth[b] = depth[idom[b]] + 1;
         }
         Tree {
             order,
             children,
             preds,
+            idom,
+            depth,
         }
     }
 
@@ -677,7 +761,7 @@ impl Module {
         }
     }
 
-    fn int_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
             _ => None,

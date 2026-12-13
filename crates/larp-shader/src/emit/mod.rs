@@ -353,6 +353,10 @@ fn amd_switches_default_on_amd_windows_only() {
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.get() {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let all = *PASSES.get_or_init(|| {
         let more = std::env::var("LARP_DXIL_OPT").is_ok_and(|v| v.trim() == "1");
@@ -363,6 +367,11 @@ pub fn shader_opt() -> u32 {
             0 => asked & !(bitcode::opt::TABLES_UP | bitcode::opt::TABLES_MET),
             2 => asked | bitcode::opt::TABLES_MET,
             _ => asked,
+        };
+        let asked = if vodka_passes_on(std::env::var("LARP_VODKA_PASSES").ok().as_deref()) {
+            asked | bitcode::opt::VODKA
+        } else {
+            asked
         };
         if dxil_exact_on() { asked | bitcode::opt::EXACT } else { asked }
     });
@@ -411,6 +420,49 @@ fn dxil_exact_is_off_unless_one() {
     // Not in the passes an unset `LARP_SHADER_OPT` gives.
     assert_eq!(parse_shader_opt(None) & bitcode::opt::EXACT, 0);
     assert_eq!(bitcode::opt::DEFAULT & bitcode::opt::EXACT, 0);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The passes [`shader_opt`] gives on this thread, over the switches (tests).
+    pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// A translation switch's value where the switch is on by default (`LARP_VODKA_PASSES`,
+/// `LARP_MESH_EXACT`, `LARP_FAST_FP`, since dilih-stable 1.4.1): off with `0`, `off`, `false`,
+/// `no` or an empty value (trimmed, any case), else on; unset is on.
+pub(crate) fn on_by_default(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_VODKA_PASSES` (on, as in dilih-stable 1.4.1; `0` or `off` turns it off,
+/// [`on_by_default`]): [`shader_opt`] adds every pass ported from vodka (`bitcode::opt::VODKA`)
+/// to what `LARP_SHADER_OPT` gives. With `0`, the passes are those of before (or the number's),
+/// and every translation is the same, byte for byte. Part of the translation: in
+/// [`crate::SWITCHES`].
+fn vodka_passes_on(value: Option<&str>) -> bool {
+    on_by_default(value)
+}
+
+#[cfg(test)]
+#[test]
+fn vodka_passes_are_on_unless_turned_off() {
+    assert!(vodka_passes_on(None));
+    assert!(vodka_passes_on(Some(" 1 ")));
+    assert!(vodka_passes_on(Some("on")));
+    assert!(!vodka_passes_on(Some("0")));
+    assert!(!vodka_passes_on(Some(" 0 ")));
+    assert!(!vodka_passes_on(Some("off")));
+    assert!(!vodka_passes_on(Some("")));
+    // Not in the passes an unset `LARP_SHADER_OPT` gives: [`shader_opt`] adds them from
+    // `LARP_VODKA_PASSES`, not from `DEFAULT`, which is as before.
+    assert_eq!(parse_shader_opt(None) & bitcode::opt::VODKA, 0);
+    assert_eq!(bitcode::opt::DEFAULT & bitcode::opt::VODKA, 0);
+    // By number: each of them alone (this fork's bits: 1 << 13 to 1 << 23).
+    assert_eq!(parse_shader_opt(Some("8192")), bitcode::opt::WATERFALL);
+    assert_eq!(parse_shader_opt(Some("0x800000")), bitcode::opt::BARRIERS);
+    // None of them is one of the fork's own table passes (2048, 4096).
+    assert_eq!(bitcode::opt::VODKA & (bitcode::opt::TABLES_UP | bitcode::opt::TABLES_MET), 0);
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass but `LARP_DXIL_OPT`'s and
