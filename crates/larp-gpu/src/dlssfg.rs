@@ -1679,6 +1679,20 @@ impl Presenting {
     }
 }
 
+/// `LARP_FG_RELEASE_FIRST` (on unless `0`), read once: a feature replaced for another render size goes before the
+/// new one is made ([`present`]'s use).
+fn release_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_RELEASE_FIRST").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "frame generation: a feature replaced for another render size released before the new one is made (LARP_FG_RELEASE_FIRST, on by default; =0 as before)");
+        on
+    })
+}
+
+/// Features released before their replacement was made ([`release_first`]).
+static RELEASED_FIRST: AtomicU64 = AtomicU64::new(0);
+
 /// Makes the feature `made` names (NGX's on `list`).
 fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
     let _zone = larp_tracy::zone!("frame generation: make the feature");
@@ -2135,6 +2149,31 @@ pub(crate) fn present(
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    // `LARP_FG_RELEASE_FIRST` (on; `=0` as before): a feature of the same generator made for another render size
+    // (an upscaler mode changed in play, the title's frame reset) goes before the new one is made, once every list
+    // of ours has run, instead of after it: the two are not on the card at once.
+    if feature.is_none() && release_first() && p.feature.as_ref().is_some_and(|f| f.made_for.generator == generator) {
+        p.wait();
+        // SAFETY: our fence.
+        let finished = unsafe { p.fence.GetCompletedValue() };
+        p.retiring.retain(|(value, _)| *value > finished);
+        if let Some(old) = p.feature.take() {
+            let was = old.made_for.render;
+            if Arc::strong_count(&old) == 1 {
+                drop(old);
+                let released = RELEASED_FIRST.fetch_add(1, Relaxed) + 1;
+                tracing::info!(
+                    released,
+                    render = format_args!("{}x{} -> {}x{}", was[0], was[1], wanted.render[0], wanted.render[1]),
+                    "frame generation: the feature of the last render size released before the new one is made \
+                     (LARP_FG_RELEASE_FIRST)"
+                );
+            } else {
+                // Still named by a list that has not run (bounded wait): it goes as before, after the new one.
+                p.feature = Some(old);
+            }
+        }
+    }
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
