@@ -989,3 +989,7 @@ each, with 1.4.1's switches and defaults (`docs/SWITCHES.md`, "dilih-stable 1.4.
 - LarpCeption 7dbdce8 (`LARP_OPT_RT_LIVE_LEAN`) and a521335 (`LARP_RT_TRANSIENT_POOL`), as written anew for 1.4.1:
   `LARP_RT_LEAN`, the one-pass bottom-level table and the pool of the builds' transient buffers
   (`crates/larp-gpu/src/rt.rs` `live_lean`, `transient`), with 1.4.1's tests.
+- The Atlas package's Loom C46 (after VIKit d50d6df8 by jaylikesbunda, GPL-3.0) and C51A/C51B (ciips/ATLAS,
+  GPL-3.0-or-later, its section 7(b) notice kept), ported onto 1.4 by WhoTookCiips (branch `1.4-atlas`) and merged
+  onto 1.4.1: `LARP_DEEP_BARRIERS` (`crates/larp-gpu/src/barriers/deep.rs` whole, its hooks in `barriers/loom.rs`
+  and `barriers.rs` `title_groups`).

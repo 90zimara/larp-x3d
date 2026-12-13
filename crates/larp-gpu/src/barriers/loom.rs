@@ -139,8 +139,12 @@ impl PendingBarriers {
 
     /// Appends `globals` (identical ones once) and `textures`.
     fn push(&mut self, globals: &[Global], textures: &[Texture]) {
+        let deep = super::deep::on();
         for &g in globals {
-            if !self.globals.iter().any(|p| p.sync == g.sync && p.access == g.access) {
+            if deep {
+                // (`LARP_DEEP_BARRIERS`: covered ones left out)
+                super::deep::push(&mut self.globals, g);
+            } else if !self.globals.iter().any(|p| p.sync == g.sync && p.access == g.access) {
                 self.globals.push(g);
             }
         }
@@ -150,6 +154,10 @@ impl PendingBarriers {
 
     /// Records what is buffered into `list` (counted).
     fn record(&mut self, list: &HostList) {
+        if super::deep::on() {
+            // (`LARP_DEEP_BARRIERS`: after the owed wait or a narrowing, again)
+            super::deep::subsume(&mut self.globals);
+        }
         if !self.globals.is_empty() || !self.textures.is_empty() {
             super::record(&list.list7, &self.globals, &self.textures);
             if self.calls > 1 {
@@ -407,6 +415,12 @@ fn narrow_sync_after_for_dispatch(globals: &mut [Global], textures: &mut [Textur
             t.sync[1] = SYNC_COMPUTE_SHADING;
             deferred |= t.access[1];
             any |= t.access[1] == ACCESS_COMMON;
+            n += 1;
+        } else if super::deep::on()
+            && let Some(owed) = super::deep::narrow_generic_read(t, SYNC_SHADING, SYNC_HAS_COMPUTE, ACCESS_COMPUTE)
+        {
+            // (`LARP_DEEP_BARRIERS`: GENERIC_READ with the host's copy stage)
+            deferred |= owed;
             n += 1;
         }
     }

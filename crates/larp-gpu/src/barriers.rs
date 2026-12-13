@@ -88,6 +88,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod deep;
 mod loom;
 pub(crate) use loom::ListState as LoomState;
 pub(crate) use loom::{
@@ -1346,6 +1347,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
+        }
+        if deep::on() && !read.textures.is_empty() {
+            // (`LARP_DEEP_BARRIERS`: read-to-read left out, target and depth waits narrowed)
+            deep::refine_textures(&mut read.textures);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             list.noted_barrier();
