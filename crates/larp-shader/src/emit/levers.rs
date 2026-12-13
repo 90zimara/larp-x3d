@@ -63,6 +63,24 @@
 //!   signalling NaN), and `v_cvt_rpi_i32_f32` floors the exact `x + 0.5` (an f32 add first
 //!   rounds 0.49999997 up to 1.0 and moves odd integers in [2^23, 2^24) by one).
 //!
+//! From vodka (skuza-oss, a3afc7a; GPL-3.0-or-later; CREDITS.md) via dilih-stable 1.4.1, on
+//! unless `0`:
+//!
+//! - `LARP_FAST_FP`: vodka's `FAST_FP` and `FAST_MUL_LEGACY` lowering. LLVM `fast` on f32
+//!   adds, subtractions, products and quotients outside the strict cone (`bitcode::fastfp`:
+//!   what position, depth, render-target and viewport index, clip and cull outputs, NaN/infinity
+//!   tests and quotients read, and arithmetic on a possible infinity); a 16-bit narrowing as one
+//!   `legacyF32ToF16` (the host rounds as it likes: NVIDIA toward zero); `max`/`min` without
+//!   the two-zeros test; `med3` as a clamp by two finite constants (`saturate` for 0 and 1) or
+//!   a median without the NaN test; sine and cosine of turns without the zero and exact
+//!   half/quarter-turn tests; a legacy multiply as a plain product where the program has no
+//!   class test and neither operand comes from a quotient, `log2`, `exp2`, `rsqrt` or an
+//!   infinite constant (vodka's water foam fix), else as our other switches give it. Takes the
+//!   place of `LARP_MINMAX_NONZERO`, `LARP_F16_NATIVE`, `LARP_LEGACY_NEUTRAL` and
+//!   `LARP_LEGACY_MUL` at those sites. Changes the picture where a NaN, an infinity, a zero's
+//!   sign or a last bit matters. vodka's clean-up folds under fast math and its `FMad`
+//!   contraction are not ported (nor 1.4's `LARP_FMA_SPLIT`, which this fork does not have).
+//!
 //! From larpcity/larp PR #272 (uwutaube; GPL-3.0-or-later; CREDITS.md), off unless `1`:
 //!
 //! - `LARP_DXIL_EXACT`: integer `max`/`min`/`min3`/`max3`/`med3` (32- and 16-bit) as DXIL
@@ -113,6 +131,11 @@ pub(super) fn isa_exact() -> bool {
 pub(super) fn w32_dst_reads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on_unless_zero("LARP_W32_DST_READS"))
+}
+
+/// `LARP_FAST_FP` (on unless `=0`): see the module comment (vodka's `FAST_FP` and `FAST_MUL_LEGACY`).
+pub(super) fn fast_fp() -> bool {
+    crate::emit::fast_fp()
 }
 
 /// Whether the maximum or minimum of `a` and `b` needs no two-zeros test

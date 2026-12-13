@@ -655,6 +655,9 @@ struct Lower<'a> {
     /// being loaded ([`Self::user_at`]).
     user_zero: Option<V>,
     user_zero_loading: bool,
+    /// Whether the program tests a float's class (`v_cmp_class_*`, `v_cmpx_class_*`):
+    /// `LARP_FAST_FP` keeps its legacy multiplies ([`Self::legacy_mul`]).
+    has_class_check: bool,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1401,6 +1404,10 @@ mod lane_uniform_tests {
 mod user_zero_tests;
 
 #[cfg(test)]
+#[path = "fastfp_tests.rs"]
+mod fastfp_tests;
+
+#[cfg(test)]
 mod pin_tests {
     #[test]
     fn a_pin_is_droppable_only_where_every_host_wave_has_its_size() {
@@ -1911,6 +1918,10 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        let has_class_check = levers::fast_fp()
+            && insts().any(|i| {
+                matches!(i.name(), "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16")
+            });
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
@@ -2345,6 +2356,7 @@ impl<'a> Lower<'a> {
             ray_queries: HashMap::new(),
             user_zero: None,
             user_zero_loading: false,
+            has_class_check,
         }
     }
 
@@ -4420,7 +4432,8 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if levers::minmax_skips(&self.s.m, a, b) {
+        // (`LARP_FAST_FP`: of two zeros, whichever the host gives.)
+        if levers::fast_fp() || levers::minmax_skips(&self.s.m, a, b) {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -4467,6 +4480,9 @@ impl<'a> Lower<'a> {
     /// (GIMZZY's exact `f16_short`, by way of larpcity/larp PR #272).
     fn f16_narrow_exact(&mut self, f: V, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
+        if levers::fast_fp() {
+            return self.f16_legacy(f);
+        }
         if exact && levers::dxil_exact_on() && super::f16native::f16_form() == super::f16native::F16Form::Short {
             let x = self.as_int(f);
             return super::f16native::short(&mut self.s, self.cur, x, rtz, true);
@@ -4481,9 +4497,20 @@ impl<'a> Lower<'a> {
     /// bits, its short form, or the host's own conversion where a test on the card proved
     /// it gives the same bits for every f32.
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if levers::fast_fp() {
+            return self.f16_legacy(f);
+        }
         let x = self.as_int(f);
         let form = super::f16native::f16_form();
         super::f16native::narrow(&mut self.s, self.cur, x, rtz, form)
+    }
+
+    /// `LARP_FAST_FP` (vodka's `FAST_FP`): [`Self::f16_bits`] as one `legacyF32ToF16`
+    /// (`f32tof16`), rounded as the host likes (toward zero on NVIDIA, also where the console
+    /// rounds to nearest even), its own NaN and denormals.
+    fn f16_legacy(&mut self, f: V) -> V {
+        let c = self.cur;
+        self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f])
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -4539,6 +4566,9 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        if levers::fast_fp() {
+            return self.med3_fast(a, b, third);
+        }
         let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -4551,6 +4581,30 @@ impl<'a> Lower<'a> {
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
         self.s.m.select(c, nan, least, median)
+    }
+
+    /// `LARP_FAST_FP` (vodka's `FAST_FP`): [`Self::med3`] without the NaN test; with two
+    /// finite constants a clamp of the third (`saturate` for 0 and 1).
+    fn med3_fast(&mut self, a: V, b: V, third: V) -> V {
+        let k = |l: &Self, v: V| l.s.m.float_k(v).filter(|x| x.is_finite());
+        let clamp = match (k(self, a), k(self, b), k(self, third)) {
+            (Some(x), Some(y), _) => Some((third, (a, x), (b, y))),
+            (Some(x), _, Some(y)) => Some((b, (a, x), (third, y))),
+            (_, Some(x), Some(y)) => Some((a, (b, x), (third, y))),
+            _ => None,
+        };
+        if let Some((v, (v0, f0), (v1, f1))) = clamp {
+            let ((lo, lo_f), (hi, hi_f)) = if f0 <= f1 { ((v0, f0), (v1, f1)) } else { ((v1, f1), (v0, f0)) };
+            if lo_f == 0.0 && hi_f == 1.0 {
+                return self.unary(7, v);
+            }
+            let raised = self.binary(35, v, lo);
+            return self.binary(36, raised, hi);
+        }
+        let lo = self.binary(36, a, b);
+        let hi = self.binary(35, a, b);
+        let t = self.binary(36, hi, third);
+        self.binary(35, lo, t)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -4579,6 +4633,15 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
+        if levers::fast_fp() {
+            // (`LARP_FAST_FP`, vodka's `FAST_FP`: no zero passed through, no exact zero at a
+            // half or quarter turn.)
+            let whole = self.unary(26, x);
+            let part = self.s.m.bin(c, Bin::Sub, x, whole);
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
@@ -4620,6 +4683,16 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        // `LARP_FAST_FP` (vodka's `FAST_MUL_LEGACY`, with its water foam guard): a plain
+        // product where the program tests no float class and neither operand is made by an
+        // operation that gives infinities; elsewhere as below.
+        if levers::fast_fp()
+            && !self.has_class_check
+            && !self.s.m.may_be_non_finite(a, 3)
+            && !self.s.m.may_be_non_finite(b, 3)
+        {
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         if let Some(r) = self.legacy_mul_lever(a, b) {
             return r;

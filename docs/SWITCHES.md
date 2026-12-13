@@ -1224,6 +1224,17 @@ shader cache's key: turning one on or off translates every shader again.
   (`crates/larp-shader/src/emit/meshexact.rs`). Other mesh programs keep the maxima. A mesh program that takes its own
   counts calls `setMeshOutputCounts` outside the entry block with counts that are no constants, so
   `LARP_MESH_FOLD`'s fold to one wave of 32 leaves it as it is.
+- `LARP_FAST_FP` (on; `=0` off): vodka's fast float lowering (its `FAST_FP` and `FAST_MUL_LEGACY`;
+  `crates/larp-shader/src/emit/bitcode/fastfp.rs`, the forms in `lower.rs`). LLVM `fast` on 32-bit float adds,
+  subtractions, products and quotients, except in what position, depth, render-target or viewport index, clip and cull
+  outputs are computed from, what a NaN or infinity test reads, quotients, and arithmetic on a value that may be an
+  infinity; 16-bit narrowings as one `f32tof16` (rounded as the card likes: toward zero on NVIDIA); float `max`/`min`
+  without the two-zeros test; `med3` as a clamp by two finite constants or a median without the NaN rule; sine and
+  cosine of turns without the exact zero at a half or quarter turn; a legacy multiply as a plain product where the
+  program tests no float class and neither factor comes from a quotient, `log2`, `exp2`, `rsqrt` or an infinite
+  constant (vodka's water foam fix). Takes the place of `LARP_MINMAX_NONZERO`, `LARP_F16_NATIVE`,
+  `LARP_LEGACY_NEUTRAL` and `LARP_LEGACY_MUL` at those sites. **Changes the picture** wherever a NaN, an infinity,
+  the sign of a zero or a last bit matters: check water foam, skin, shadows and the sky against `=0`.
 
 ## Safe settings
 

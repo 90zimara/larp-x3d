@@ -1349,6 +1349,8 @@ fn every_pass_on_writes_dxil_the_validator_takes() {
 /// [`VODKA`]). Unset, the switch adds vodka's passes to the default ones.
 #[test]
 fn the_default_passes_write_what_they_wrote_before() {
+    // (`LARP_FAST_FP` off, on by default: the writer's flags are its own switch's.)
+    let was_fast = crate::emit::TEST_FAST_FP.replace(Some(false));
     let mut digest = blake3::Hasher::new();
     for seed in 1..=50u64 {
         let mut m = random_program(seed);
@@ -1374,6 +1376,7 @@ fn the_default_passes_write_what_they_wrote_before() {
     let default_and_vodka = finished(DEFAULT | VODKA);
     assert_eq!(default_and_vodka, unset, "the switches unset give the default passes and vodka's");
     assert_ne!(dxil, unset, "unset is no longer the output of before");
+    crate::emit::TEST_FAST_FP.set(was_fast);
     let hex = digest.finalize().to_hex().to_string();
     assert_eq!(hex, BASE_DIGEST, "default-pass output changed: {hex}");
 }

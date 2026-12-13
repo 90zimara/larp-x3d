@@ -424,6 +424,27 @@ fn dxil_exact_is_off_unless_one() {
 
 #[cfg(test)]
 thread_local! {
+    /// For tests on this thread: [`fast_fp`] as if `LARP_FAST_FP` were unset or `1`
+    /// (`Some(true)`) or `0` (`Some(false)`), whatever the environment says.
+    pub(crate) static TEST_FAST_FP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_FAST_FP` (on, as in dilih-stable 1.4.1; `0` or `off` turns it off, [`on_by_default`]):
+/// vodka's `FAST_FP` and `FAST_MUL_LEGACY` lowering (`levers.rs`'s module comment,
+/// `bitcode/fastfp.rs`). With `0`, every translation is the same, byte for byte, as before.
+/// Changes the picture where a NaN, an infinity, a zero's sign or a last bit matters. Part of
+/// the translation: the shader cache keys on it.
+pub(crate) fn fast_fp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FAST_FP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LARP_FAST_FP").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
     /// The passes [`shader_opt`] gives on this thread, over the switches (tests).
     pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }

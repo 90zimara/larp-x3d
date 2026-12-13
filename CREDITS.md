@@ -1016,3 +1016,6 @@ by hand to larp-dilih, one commit each:
   (`shader_opt`, `on_by_default`) and `shader.rs`.
 - vodka's mesh counts (`LARP_MESH_EXACT`): `crates/larp-shader/src/emit/meshexact.rs` from 1.4.1, with its hooks in
   `lower.rs` and its test in `buffer_tests.rs`.
+- vodka's fast float lowering (`LARP_FAST_FP`): `crates/larp-shader/src/emit/bitcode/fastfp.rs` and
+  `fastfp_tests.rs` from 1.4.1 (without 1.4's `LARP_FMA_SPLIT` pair, which this fork does not have), with the forms
+  in `lower.rs`, the writer's flags in `bitcode.rs` and the strict outputs in `shader.rs`.
