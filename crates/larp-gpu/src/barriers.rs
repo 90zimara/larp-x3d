@@ -88,7 +88,9 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod clampwait;
 mod deep;
+pub(crate) use clampwait::narrow_indirect;
 mod loom;
 mod rtpar;
 pub(crate) use loom::ListState as LoomState;
@@ -1059,6 +1061,9 @@ pub(crate) enum Wait {
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
+    /// Before the clamp's dispatch, with `LARP_NARROW_INDIRECT` (`clampwait`): its read of the record
+    /// after the work before.
+    ClampBefore,
     /// Before a copy on the card that involves a texture (`crate::list`
     /// `read_back`): everything before.
     CopyBefore,
@@ -1124,6 +1129,7 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
+            Wait::ClampBefore => clampwait::clamp_before(),
             Wait::BufferCopyBefore if scoped => Global {
                 sync: [buffer_sync, SYNC_COPY],
                 access: [buffer_access, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
@@ -1148,6 +1154,7 @@ impl Wait {
     fn name(self) -> &'static str {
         match self {
             Wait::ClampAfter => "after a clamp",
+            Wait::ClampBefore => "before a clamp",
             Wait::CopyBefore => "before a copy on the card",
             Wait::BufferCopyBefore => "before a buffer copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
@@ -1160,7 +1167,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
-            Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
+            Wait::ClampAfter | Wait::ClampBefore => stats::SITE_CLAMP_AFTER,
             Wait::CopyBefore | Wait::BufferCopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter | Wait::BufferCopyAfter => stats::SITE_COPY_AFTER,
@@ -1318,7 +1325,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
-        read.widen();
+        if !narrow_indirect() {
+            read.widen();
+        }
         read.host_access();
         let (same, subsumed) = (dedup_on(), subsume_on());
         if same || subsumed {

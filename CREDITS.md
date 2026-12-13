@@ -996,3 +996,6 @@ each, with 1.4.1's switches and defaults (`docs/SWITCHES.md`, "dilih-stable 1.4.
 - The Atlas package's Loom C50A, C65A, C66 and C67A (`LARP_RT_PARALLEL_BLAS` there), by way of WhoTookCiips'
   `1.4-atlas` and 1.4.1: `LARP_RT_PARALLEL_BUILDS` (`crates/larp-gpu/src/barriers/rtpar.rs` whole, its hooks in
   `barriers/loom.rs` and `list.rs` `with_recording`, the call's choice and ranges in `rt.rs`).
+- 1.2's Loom C24 and C51C (the Atlas package), as 1.4.1 has them: `LARP_NARROW_INDIRECT` and
+  `LARP_CLAMP_WAIT_NARROW` (`crates/larp-gpu/src/barriers/clampwait.rs`, without 1.4.1's `LARP_SYNC_AFTER_COPY`;
+  `Wait::ClampBefore` in `barriers.rs` and its use in `indirect.rs` `clamp_into_at`).
