@@ -1476,6 +1476,15 @@ against it); a run whose game gives another value than its console's warns once.
   `GetCachedBlob`) from 1,812,944 to 1,794,944 bytes (-1.0 %; one program +2.7 %). `=2` (pass bit 4096 as well) moves
   a read only where every path on meets one of them (no path runs a read it did not): 1,036 to 984. Part of the
   shader cache's key: changing it translates every shader again.
+- `LARP_SHADER_D2` (on; from dilih-stable 1.4.1, the Atlas package's C47/C64/C65B after VIKit; `=0` off): five more
+  clean-up passes over the translated DXIL (`crates/larp-shader/src/emit/bitcode/d2.rs`), after this fork's own
+  (`LARP_TABLE_HOIST`, loop hoisting) and before dead code goes: group barriers a compute or mesh program does not need
+  left out or narrowed (a single-wave group's sync kept as a fence of group shared memory, which DXIL needs), LDS
+  bounds checks a proven index range makes true left out, wave operations on wave-uniform values folded (a first-lane
+  read a heap handle's index is made of is kept: it tells the driver the index is uniform), descriptor and address work
+  hoisted out of loops (capped for occupancy) and adjacent scalar SRV loads merged, adjacent memory fences coalesced.
+  Meant exact. Part of the shader cache's key: turning it on or off translates every shader again. With `=0` the
+  translation is the one before it, byte for byte. Its `pass_guard_in_heap_shifts` is not wired (as in 1.4.1).
 - `LARP_CONSTANTS_CACHED` (on; this fork's own, 11-dec-2026, after larpcity #3458 by egemego; `=0` off): a table's
   constant view that a program reads only at offsets fixed in its code (below 64 KiB less 256 bytes), from one fixed
   place in its table, is read through a root constant buffer view of its own (`b128` to `b143`, space 1;

@@ -465,6 +465,18 @@ fn vodka_passes_on(value: Option<&str>) -> bool {
     on_by_default(value)
 }
 
+/// `LARP_SHADER_D2` (Atlas Loom C47/C64/C65B, adapted from jaylikesbunda/VIKit; dilih-stable
+/// 1.4.1): the D2 DXIL passes (`BARRIER`, `LDSRANGE`, `WAVESPLIT`, `DESCHOIST`, `MEMFENCE`) in
+/// `bitcode::d2`, after the passes `LARP_SHADER_OPT` gives. On by default; `0`, `off` or `false`
+/// turn it off, and then every translation is the same as without the passes, byte for byte.
+/// Part of the translation: in [`crate::SWITCHES`], so the shader cache keys on it.
+pub(crate) fn shader_d2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_SHADER_D2").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
 #[cfg(test)]
 #[test]
 fn vodka_passes_are_on_unless_turned_off() {
@@ -484,6 +496,16 @@ fn vodka_passes_are_on_unless_turned_off() {
     assert_eq!(parse_shader_opt(Some("0x800000")), bitcode::opt::BARRIERS);
     // None of them is one of the fork's own table passes (2048, 4096).
     assert_eq!(bitcode::opt::VODKA & (bitcode::opt::TABLES_UP | bitcode::opt::TABLES_MET), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn shader_d2_bits_are_their_own() {
+    // The D2 passes' test bits (`bitcode::opt::D2_TEST`) are no bit of a real pass: a test
+    // that asks for `ALL` does not run D2.
+    assert_eq!(bitcode::opt::D2_TEST & bitcode::opt::ALL, 0);
+    assert_eq!(parse_shader_opt(Some("0x7FFFFFFF")) & bitcode::opt::D2_TEST, 0);
+    assert_eq!(bitcode::opt::D2_TEST & bitcode::opt::VODKA, 0);
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass but `LARP_DXIL_OPT`'s and

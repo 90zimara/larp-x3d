@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod d2;
 mod fastfp;
 pub mod opt;
 mod pairs;

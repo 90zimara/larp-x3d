@@ -84,6 +84,13 @@ Third-party code shipped by larp:
   ported: its tools (Python, C#), launcher and tables (the tables, made from a player's own copy of the game, stay
   outside the repository and are built into larp.exe from `LARP_ATLAS_DIR`).
 
+- `LARP_SHADER_D2` from dilih-stable 1.4.1 (RicerBoy/DropItLikeItsHot, tag v1.4.1, e8a552a, GPL-3.0): the Atlas
+  package's C47, C64 and C65B (ciips/ATLAS, GPL-3.0-or-later, after VIKit by jaylikesbunda, GPL-3.0), ported onto 1.4
+  by WhoTookCiips with two fixes (a sync-only group barrier keeps group shared memory's fence; a heap index's
+  first-lane read is kept): `crates/larp-shader/src/emit/bitcode/d2.rs` as 1.4.1 has it, its hooks in
+  `bitcode/opt.rs` (the dominator tree's `idom`/`rpo`, `OptContext`) and `emit/shader.rs`, fitted here after this
+  fork's table hoisting; 1.4.1's vodka passes are not part of it.
+
 - Pipeline chunks (`LARP_CHUNKS`, branch `feat/pipeline-chunks`: `crates/larp-gpu/src/pipeline/chunks.rs`,
   `pipeline/make/chunked.rs`, the hooks in `pipeline/make.rs`, `larp_game::hooks::PlayerPosition`): from the
   pipeline chunks package (larp v2.1.3 based, 2026-12-07), given by the owner; the package names no author or

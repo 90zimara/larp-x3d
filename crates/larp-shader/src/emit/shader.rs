@@ -1028,7 +1028,21 @@ impl Shader {
             // (vodka's `SCAN`, `LARP_VODKA_PASSES`, asks for a compute program that requires
             // waves of 32.)
             let wave32 = self.threads.is_some() && self.mesh.is_none() && self.wave_size == Some(32);
-            self.m.optimise_in(passes, wave32);
+            // What the shader is, for the D2 passes (`LARP_SHADER_D2`; with it off not read).
+            let ctx = if super::shader_d2() {
+                super::bitcode::opt::OptContext {
+                    is_compute: self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none(),
+                    is_mesh: self.mesh.is_some(),
+                    threads: self.threads,
+                    wave_size: self.wave_size,
+                    host_wave: if super::host_uses_wave32() { 32 } else { 64 },
+                    title_lds_dwords: self.lds_dwords,
+                    total_lds_dwords: self.lds_dwords,
+                }
+            } else {
+                super::bitcode::opt::OptContext::default()
+            };
+            self.m.optimise_full(passes, wave32, &ctx);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

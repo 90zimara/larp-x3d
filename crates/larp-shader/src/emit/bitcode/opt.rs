@@ -173,6 +173,35 @@ pub const DEFAULT: u32 = ALL & !DXIL_OPT & !EXACT & !TABLES_MET & !VODKA;
 
 mod vodka;
 
+// The D2 passes (`d2.rs`, Atlas Loom C47 from VIKit) run unless `LARP_SHADER_D2=0`, not by a
+// bit of `LARP_SHADER_OPT`; their tests name them by these bits, which are no real pass's
+// and outside `ALL`.
+#[cfg(test)]
+pub const BARRIER: u32 = 1 << 24;
+#[cfg(test)]
+pub const LDSRANGE: u32 = 1 << 25;
+#[cfg(test)]
+pub const WAVESPLIT: u32 = 1 << 26;
+#[cfg(test)]
+pub const DESCHOIST: u32 = 1 << 27;
+#[cfg(test)]
+pub const MEMFENCE: u32 = 1 << 28;
+/// The D2 passes' test bits.
+#[cfg(test)]
+pub const D2_TEST: u32 = BARRIER | LDSRANGE | WAVESPLIT | DESCHOIST | MEMFENCE;
+
+/// What the shader is, for the D2 passes (`LARP_SHADER_D2`; from `Shader::finish`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OptContext {
+    pub is_compute: bool,
+    pub is_mesh: bool,
+    pub threads: Option<[u32; 3]>,
+    pub wave_size: Option<u32>,
+    pub host_wave: u32,
+    pub title_lds_dwords: u32,
+    pub total_lds_dwords: u32,
+}
+
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -432,6 +461,25 @@ pub(super) struct Tree {
     pub(super) idom: Vec<usize>,
     /// Per block: its depth in the tree (the entry 0).
     pub(super) depth: Vec<usize>,
+    /// Per block: its place in `order` (`usize::MAX` not reached; the D2 passes).
+    pub(super) rpo: Vec<usize>,
+}
+
+impl Tree {
+    /// Whether block `a` dominates block `b` (both reachable).
+    pub(super) fn dominates(&self, a: usize, mut b: usize) -> bool {
+        if self.rpo[a] == usize::MAX || self.rpo[b] == usize::MAX {
+            return false;
+        }
+        while self.rpo[b] > self.rpo[a] {
+            let parent = self.idom[b];
+            if parent == b || parent == usize::MAX {
+                break;
+            }
+            b = parent;
+        }
+        b == a
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -563,9 +611,24 @@ impl Module {
         self.optimise_in(passes, false);
     }
 
-    /// [`Self::optimise`] of a program: a compute program that requires waves of 32 lanes
-    /// (`wave32`), which [`SCAN`] asks for.
+    /// [`Self::optimise`] of a compute program that requires waves of 32 lanes (`wave32`),
+    /// which [`SCAN`] asks for.
+    #[cfg(test)]
     pub(crate) fn optimise_in(&mut self, passes: u32, wave32: bool) {
+        self.optimise_full(passes, wave32, &OptContext::default());
+    }
+
+    /// [`Self::optimise`] with what the shader is, for the D2 passes (their tests).
+    #[cfg(test)]
+    pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) {
+        self.optimise_full(passes, false, ctx);
+    }
+
+    /// [`Self::optimise`] of a program: a compute program that requires waves of 32 lanes
+    /// (`wave32`), which [`SCAN`] asks for, and what the shader is (`ctx`), which the D2 passes
+    /// (`LARP_SHADER_D2`, on by default, after the others) read; in a test the D2 passes run
+    /// when `passes` names them ([`D2_TEST`]).
+    pub(crate) fn optimise_full(&mut self, passes: u32, wave32: bool, ctx: &OptContext) {
         // vodka's passes that join the rounds below.
         let in_rounds = passes & (SELECT_TREES | CFG | WIDE | HEAP_HOIST | WAVE_UNIFORM | WATERFALL | SCAN);
         let rounds = |m: &mut Self| {
@@ -597,6 +660,30 @@ impl Module {
         }
         if passes & (DIAMONDS | LINEAR) != 0 {
             self.vodka_blocks(passes);
+        }
+        // (a test names the D2 passes by their bits; the switch, on by default, is not read)
+        #[cfg(test)]
+        let d2 = passes & D2_TEST != 0;
+        #[cfg(not(test))]
+        let d2 = super::super::shader_d2();
+        if d2 {
+            let mut d2_changed = false;
+            d2_changed |= self.pass_wavesplit(ctx);
+            d2_changed |= self.pass_ldsrange(ctx);
+            d2_changed |= self.pass_deschoist(ctx);
+            d2_changed |= self.pass_barrier(ctx);
+            d2_changed |= self.pass_memfence(ctx);
+            if d2_changed && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                for _ in 0..4 {
+                    let mut changed = self.merge(passes);
+                    if passes & FOLD != 0 {
+                        changed |= self.prune();
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -715,6 +802,7 @@ impl Module {
             preds,
             idom,
             depth,
+            rpo: number,
         }
     }
 
