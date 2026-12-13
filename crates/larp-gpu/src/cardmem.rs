@@ -582,16 +582,18 @@ pub(crate) fn settling() -> bool {
 // targets at its frame reset, and the old ones stay on the card until no list in flight can name their view slots
 // (`crate::slotfree`, three frames): with DLSS and frame generation made again too, a 16 GB card at 4K went from 12.7
 // to 15.3 GB with a budget of 14.1 (13-dic, cambiomodo). With the switch, at the reset (`crate::dlss::resetting`, the
-// choice changed) the layer makes room first and keeps it for [`RESET_MS`]: the kept textures (a cache) go at the next
-// look, none protected (`crate::keptagain`); the card heaps left empty are released at once and by the heaps' worker
-// within 100 ms; the texture pools keep [`SPARES_TIGHT`] empty heaps; no card heap is made ahead; the reserved
-// buffers' idle chunks are short-held (all as [`settling`]).
+// choice changed) the layer makes room first and keeps it for [`RESET_MS`]: the card heaps left empty are released at
+// once and by the heaps' worker within 100 ms; the texture pools keep [`SPARES_TIGHT`] empty heaps; no card heap is
+// made ahead; the reserved buffers' idle chunks are short-held (all as [`settling`]). The kept textures (a cache) stay:
+// dropped at the reset (`LARP_RESET_TRIM_KEPT=1`, for A/B) they freed nothing at once, as they share their heaps with
+// the textures in use and leave holes there, and were asked for again (3,494 in the next 30 s in play, 13-dic), with
+// the card waited on at 4-8 ms for minutes instead of 0-3.
 
 /// How long the room is kept after the reset, ms.
 const RESET_MS: u64 = 20_000;
 /// Until when (ms) the reset's room is kept; 0 none.
 static RESET_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// The kept textures are to go at the next look (`crate::mips`).
+/// The kept textures are to go at the next look (`crate::mips`; `LARP_RESET_TRIM_KEPT=1`).
 static RESET_FLUSH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `LARP_RESET_TRIM` (on unless `0`), read once.
@@ -601,12 +603,20 @@ pub(crate) fn reset_trim() -> bool {
         let on = std::env::var("LARP_RESET_TRIM").map_or(true, |v| v.trim() != "0");
         tracing::info!(
             on,
-            "card memory: at the title's frame reset for a new upscaler mode the kept textures and the empty heaps go \
-             first and room is kept for {} s (LARP_RESET_TRIM, on by default; =0 as before)",
+            kept = reset_trim_kept(),
+            "card memory: at the title's frame reset for a new upscaler mode the empty heaps go first and room is kept \
+             for {} s (LARP_RESET_TRIM, on by default; =0 as before); the kept textures too with LARP_RESET_TRIM_KEPT=1",
             RESET_MS / 1000
         );
         on
     })
+}
+
+/// `LARP_RESET_TRIM_KEPT=1` (off): at that reset the kept textures go too, none protected by `LARP_KEPT_AGAIN` while
+/// the room is kept (A/B; [`reset_trim`]'s note).
+fn reset_trim_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RESET_TRIM_KEPT").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The title's frame reset takes a new upscaler choice (`crate::dlss::resetting`): room first ([`reset_trim`]).
@@ -615,13 +625,14 @@ pub(crate) fn title_reset() {
         return;
     }
     RESET_UNTIL.store(now_ms() + RESET_MS, Relaxed);
-    RESET_FLUSH.store(true, Relaxed);
+    RESET_FLUSH.store(reset_trim_kept(), Relaxed);
     let released = crate::heaps::release_empty_card_heaps();
     let (used, budget) = look().0.map_or((0, 0), |f| (f.used >> 20, f.budget >> 20));
     tracing::info!(
-        "card memory: the title's frame reset for a new upscaler mode ({used} of a budget of {budget} MB): the kept \
-         textures go at the next look, {released} empty card heaps released, room kept for {} s (LARP_RESET_TRIM)",
-        RESET_MS / 1000
+        "card memory: the title's frame reset for a new upscaler mode ({used} of a budget of {budget} MB): {released} \
+         empty card heaps released, room kept for {} s{} (LARP_RESET_TRIM)",
+        RESET_MS / 1000,
+        if reset_trim_kept() { ", the kept textures go at the next look (LARP_RESET_TRIM_KEPT=1)" } else { "" }
     );
 }
 
@@ -629,6 +640,11 @@ pub(crate) fn title_reset() {
 pub(crate) fn resetting() -> bool {
     let until = RESET_UNTIL.load(Relaxed);
     until != 0 && now_ms() < until
+}
+
+/// Whether `LARP_KEPT_AGAIN` protects no kept texture now (the reset's room with `LARP_RESET_TRIM_KEPT=1`).
+pub(crate) fn kept_unprotected() -> bool {
+    reset_trim_kept() && resetting()
 }
 
 /// Whether the kept textures are to go now (once a reset; `crate::mips`).
