@@ -48,8 +48,8 @@ use std::time::{Duration, Instant};
 const IDLE_SECS: f64 = 300.0;
 /// Kept while one of its cells is this near (past the far ring: 100 m on
 /// foot, 150 m in a vehicle).
-const KEEP_FOOT_M: f32 = 150.0;
-const KEEP_CAR_M: f32 = 250.0;
+pub(super) const KEEP_FOOT_M: f32 = 150.0;
+pub(super) const KEEP_CAR_M: f32 = 250.0;
 /// Most released per pass, and the passes' spacing.
 const BATCH: usize = 256;
 const EVERY_SECS: u64 = 30;

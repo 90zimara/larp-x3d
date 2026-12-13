@@ -965,3 +965,10 @@ GPL-3.0-or-later; branch `cand/visual`), each read from the diff and ported by h
 - `apps/larp/src/hair.rs` at 4c38f7e, taken whole (frontier issue #12): hair in the sun's hair tile shadows at the
   title's own `rt_local_shadows` (bit 28 of the hair's draw flags set at +0x3b10a5, the title's bytes checked first),
   so hair lit by the sun from behind no longer glows (`LARP_HAIR_TILE_SHADOWS=off` leaves it out).
+
+From dilih-stable 1.4.1 (RicerBoy/DropItLikeItsHot, tag v1.4.1, e8a552a; GPL-3.0-or-later; branch `cand/n141c`),
+read from its diff against 1.4 and ported by hand, one commit each:
+- `LARP_PIPELINES_CAP` (off; Nipeno's, from dilih-stable's 1.4 shader cache and pipelines work):
+  `crates/larp-gpu/src/pipeline/chunks/cap.rs` taken whole, `make::held_for_draws`, and its hooks in
+  `pipeline/chunks.rs` (the pass beside the pressure release, the memory watch's note, and a pipeline asked for
+  again after five idle minutes not made general while the cap is on). `LARP_PIPELINES_REASK` is not taken.

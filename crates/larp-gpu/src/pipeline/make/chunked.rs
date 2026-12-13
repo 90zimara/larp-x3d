@@ -567,6 +567,13 @@ pub(crate) fn release_oldest(keep: &mut dyn FnMut(&str) -> bool, cutoff: u64, ma
     released
 }
 
+/// Graphics pipelines a draw asked for whose host pipeline is held made now
+/// (`chunks::cap`, `LARP_PIPELINES_CAP`): what the cap bounds.
+pub(crate) fn held_for_draws() -> usize {
+    let asked: Vec<Arc<Pending>> = ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    asked.iter().filter(|p| !p.computes() && matches!(p.made.get(), Some(Some(_)))).count()
+}
+
 /// Drops the released host pipelines [`GRAVE_FRAMES`] old (frame `now`).
 fn bury(now: u64) {
     let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());

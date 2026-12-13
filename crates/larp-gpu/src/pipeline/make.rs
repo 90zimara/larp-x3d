@@ -43,7 +43,7 @@ mod chunked;
 /// `LARP_MESH_WARM`: mesh pipelines made in play drawn with once on their worker.
 mod meshwarm;
 pub(super) use chunked::{
-    Ahead, ahead, chunks_take_over, drop_ahead, graved, holding, listed_queued, release_idle, release_oldest,
+    Ahead, ahead, chunks_take_over, drop_ahead, graved, held_for_draws, holding, listed_queued, release_idle, release_oldest,
     title_waited, title_wants, usage, window,
 };
 

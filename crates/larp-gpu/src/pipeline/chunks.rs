@@ -83,6 +83,8 @@ const FILE: &str = "chunk-pipelines.txt";
 mod atlas;
 /// `LARP_PIPELINES_RELEASE`: idle host pipelines given back under memory pressure.
 pub(super) mod pressure;
+/// `LARP_PIPELINES_CAP` (off): host pipelines held for draws bounded by count, least recently used released.
+mod cap;
 
 /// Whether the running exe is the one the built-in Atlas tables fit (`crate::texatlas`).
 pub(super) fn atlas_title_fits() -> bool {
@@ -485,8 +487,11 @@ pub(crate) fn note_back(key: &str, made: bool, waits: bool) {
         BACK_READY.fetch_add(1, Relaxed);
         "back_ready"
     } else if waits {
-        // Wanted again here after five idle minutes: kept from now on.
-        general_add(key, 3);
+        // Wanted again here after five idle minutes: kept from now on; with
+        // `LARP_PIPELINES_CAP` it is not (it may be released again).
+        if !cap::on() {
+            general_add(key, 3);
+        }
         "back_wait"
     } else {
         BACK_LATE.fetch_add(1, Relaxed);
@@ -781,8 +786,9 @@ fn release(p: [f32; 3], car: bool) {
 /// memory pressure ([`pressure`]) and those out of range ([`release`]).
 pub(crate) fn release_note() -> String {
     format!(
-        "{}; out of range: released {}, asked again {} ({} made ahead, {} late: draws skipped)",
+        "{}{}; out of range: released {}, asked again {} ({} made ahead, {} late: draws skipped)",
         pressure::note(),
+        cap::note(),
         RELEASED.load(Relaxed),
         BACK_READY.load(Relaxed) + BACK_LATE.load(Relaxed),
         BACK_READY.load(Relaxed),
@@ -1152,6 +1158,8 @@ fn run(a: Addresses) {
             }
             // (`LARP_PIPELINES_RELEASE`, on its own switch; acts every 30 s at most.)
             pressure::pass(p, car);
+            // (`LARP_PIPELINES_CAP`, off unless set; acts every 30 s at most.)
+            cap::pass(p, car);
         }
         let c = (cell_of(p), car);
         // A new cell, or a while in one (pipelines noted since, by this run).
