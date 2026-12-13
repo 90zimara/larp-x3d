@@ -1,9 +1,11 @@
 <#
 The release build for the owner's machine only (Ryzen 7 7800X3D: Zen 4, AVX2, AVX-512, BMI2). The exe it makes
-runs on no other CPU family and is not the project's portable build.
+runs on no other CPU family and is not the project's portable build. -Cpu x86-64-v3 makes the generic build of the
+public release instead: any CPU with AVX2 (x86-64-v3: AVX2, FMA, BMI1/2, F16C, LZCNT, MOVBE; /arch:AVX2 for C and
+C++), with the same LTO and the same PGO profile (a profile is matched by function, not by CPU).
 
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-x3d.ps1 [-Variant cpu|fat|pgo-gen|pgo] [-Profdata <file>]
-      [-TargetDir <dir>]
+      [-TargetDir <dir>] [-Cpu znver4|x86-64-v3]
 
 Variants (each adds to the previous one):
   cpu      -Ctarget-cpu=znver4 for Rust; /arch:AVX512 for the C and C++ that cc builds (D3D12MA, libdeflate).
@@ -31,16 +33,18 @@ param(
     # The owner's merged profile lives outside the repository (larp-tools\pgo); $env:LARP_PGO_PROFDATA names another.
     [string]$Profdata = $(if ($env:LARP_PGO_PROFDATA) { $env:LARP_PGO_PROFDATA } else { 'E:\GTA\larp-tools\pgo\larp-s1s2.profdata' }),
     [string]$RawDir = $env:LARP_PGO_RAW_DIR,
-    [string]$TargetDir = ''
+    [string]$TargetDir = '',
+    [ValidateSet('znver4', 'x86-64-v3')][string]$Cpu = 'znver4'
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 
-$rust = @('-Ctarget-cpu=znver4')
-# MSVC: /arch:AVX512 = AVX-512 F/CD/BW/DQ/VL, all in Zen 4. CFLAGS keeps .cargo\config.toml's /std:c11 (an
-# environment value replaces the [env] one).
-$env:CFLAGS_x86_64_pc_windows_msvc = '/std:c11 /arch:AVX512'
-$env:CXXFLAGS_x86_64_pc_windows_msvc = '/arch:AVX512'
+$rust = @("-Ctarget-cpu=$Cpu")
+# MSVC: /arch:AVX512 = AVX-512 F/CD/BW/DQ/VL, all in Zen 4; /arch:AVX2 for x86-64-v3. CFLAGS keeps
+# .cargo\config.toml's /std:c11 (an environment value replaces the [env] one).
+$arch = if ($Cpu -eq 'znver4') { '/arch:AVX512' } else { '/arch:AVX2' }
+$env:CFLAGS_x86_64_pc_windows_msvc = "/std:c11 $arch"
+$env:CXXFLAGS_x86_64_pc_windows_msvc = $arch
 if ($Variant -ne 'cpu') {
     $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
     $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'

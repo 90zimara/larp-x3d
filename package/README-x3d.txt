@@ -5,8 +5,9 @@ This package contains NO game files. You need your own legal copy of the game (t
 
 REQUIREMENTS
 - Windows 10/11 64-bit, 32 GB RAM recommended, the game on an SSD.
-- CPU: AMD Ryzen 7000/9000 (Zen 4 or newer). bin\larp.exe is built for the Ryzen 7 7800X3D (AVX-512) and does not
-  start on other CPUs.
+- CPU: any x86-64 CPU with AVX2 (Intel Haswell / AMD Excavator or newer). Two builds, chosen by play.cmd:
+  bin\larp-zen4.exe for AMD Ryzen 7000/9000 (Zen 4 / Zen 5, AVX-512: the tested and fastest one) and
+  bin\larp.exe for every other AVX2 CPU. Without AVX2 play.cmd says so and stops.
 - GPU: tested only on an NVIDIA RTX 5080 with a current driver. Other cards: untested.
 
 INSTALL AND PLAY
@@ -19,6 +20,7 @@ INSTALL AND PLAY
    play.cmd -SeriesS        run as an Xbox Series S (cards with little memory)
    play.cmd -Intro          keep the intro video
    play.cmd -NoPrecompile   start at once (stutter while shaders are made in game)
+   play.cmd -Exe generic    force the generic build (-Exe zen4: the Zen 4 build)
    configure.cmd            choose another game folder / set the NVIDIA shader heap again
 
 Switches (LARP_FAST_FP=0 for exact shader math, picture and control options): switches.txt, described in

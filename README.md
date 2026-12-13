@@ -14,9 +14,11 @@ The upstream README (settings, controls, troubleshooting, every switch) is kept 
 ## Requirements
 
 - Windows 10 or 11, 64-bit; 32 GB of RAM recommended; the game on an SSD.
-- **CPU: AMD Zen 4 or newer (Ryzen 7000 / 9000).** The release exe is built for the 7800X3D (`-Ctarget-cpu=znver4`,
-  AVX-512, fat LTO, PGO; `scripts/build-x3d.ps1`) and will not start on CPUs without those instructions (most Intel
-  desktop CPUs, Ryzen 5000 and older). On other CPUs build from source without `build-x3d.ps1`, or use upstream.
+- **CPU: any x86-64 CPU with AVX2** (x86-64-v3: Intel Haswell / AMD Excavator or newer). The release has two builds
+  of the same source and `play.cmd` picks one by reading the CPU: `bin\larp-zen4.exe` for **AMD Zen 4 / Zen 5**
+  (Ryzen 7000/9000: `-Ctarget-cpu=znver4`, AVX-512, fat LTO, PGO; the build every number below was measured with) and
+  `bin\larp.exe` for every other AVX2 CPU (`x86-64-v3`, same LTO and PGO profile; not measured). Without AVX2 it
+  says so and stops: use upstream. `play.cmd -Exe generic` / `-Exe zen4` overrides the choice.
 - **GPU: tested only on an NVIDIA RTX 5080** (current driver). Other RTX cards should work as with upstream; AMD and
   Intel cards are untested here.
 
@@ -78,8 +80,9 @@ Saves, settings, the shader cache and logs stay in the release folder (`data\`, 
 ## Building
 
 `cargo build --release -p larp` builds a portable exe (Rust toolchain from `rust-toolchain.toml`).
-`scripts/build-x3d.ps1` makes this release's exe: Zen 4 only, fat LTO and a PGO profile trained in the game (the
-profile is not in the repository; without one use `-Variant fat`). The replacement shaders are compiled from HLSL that
+`scripts/build-x3d.ps1` makes this release's exes: `-Cpu znver4` (the default, Zen 4 only) or `-Cpu x86-64-v3` (any
+AVX2 CPU), fat LTO and a PGO profile trained in the game on the Zen 4 build (the profile is not in the repository;
+without one use `-Variant fat`). The replacement shaders are compiled from HLSL that
 is derived from the game's own shaders, so their sources are not in this repository (`docs/asset-policy.md`); the
 release ships them compiled in `bin\shader-replace`.
 
