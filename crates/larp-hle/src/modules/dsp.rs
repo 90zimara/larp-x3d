@@ -183,124 +183,6 @@ pub mod conv {
         }
     }
 
-    /// `LARP_DSP_REAL_FFT=1` (off): a block's two transforms as half-size (1024-point) complex
-    /// transforms of the real signal packed in pairs, with a pack or unpack of the spectrum
-    /// (gamingwithhomie #1824 by way of uwutaube's PR #272): about half the transform work. The
-    /// same spectra and output up to float rounding; off, the 2048-point transforms as before.
-    fn real_fft_on() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = std::env::var("LARP_DSP_REAL_FFT").is_ok_and(|v| v.trim() == "1");
-            if on {
-                tracing::info!("audio DSP: reverb transforms as half-size real transforms (LARP_DSP_REAL_FFT=1)");
-            }
-            on
-        })
-    }
-
-    /// Half-size complex transform length for the `N`-point real transform.
-    const M: usize = BLOCK;
-
-    struct RealFft {
-        /// `(cos, sin)` of 2πk/M for k in 0..M/2 (the M-point complex transform).
-        twiddles: Vec<C>,
-        /// Bit-reversal permutation for M.
-        reversed: Vec<u16>,
-        /// `(cos, sin)` of 2πk/N for k in 0..=M/2 (the real pack and unpack).
-        real_twiddles: Vec<C>,
-    }
-
-    fn real_fft() -> &'static RealFft {
-        static FFT: OnceLock<RealFft> = OnceLock::new();
-        FFT.get_or_init(|| {
-            let bits = M.trailing_zeros();
-            let turn = |k: usize, n: usize| {
-                let a = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
-                (a.cos() as f32, a.sin() as f32)
-            };
-            RealFft {
-                twiddles: (0..M / 2).map(|k| turn(k, M)).collect(),
-                reversed: (0..M as u32).map(|i| (i.reverse_bits() >> (32 - bits)) as u16).collect(),
-                real_twiddles: (0..=M / 2).map(|k| turn(k, N)).collect(),
-            }
-        })
-    }
-
-    impl RealFft {
-        /// In place, unnormalized, `M` points.
-        fn run(&self, buf: &mut [C], inverse: bool) {
-            for i in 0..M {
-                let j = self.reversed[i] as usize;
-                if i < j {
-                    buf.swap(i, j);
-                }
-            }
-            let mut len = 2;
-            while len <= M {
-                let half = len / 2;
-                let step = M / len;
-                for start in (0..M).step_by(len) {
-                    for j in 0..half {
-                        let (c, s) = self.twiddles[j * step];
-                        let (wr, wi) = if inverse { (c, s) } else { (c, -s) };
-                        let (br, bi) = buf[start + j + half];
-                        let t = (br * wr - bi * wi, br * wi + bi * wr);
-                        let a = buf[start + j];
-                        buf[start + j] = (a.0 + t.0, a.1 + t.1);
-                        buf[start + j + half] = (a.0 - t.0, a.1 - t.1);
-                    }
-                }
-                len *= 2;
-            }
-        }
-
-        /// Bins 0..BLOCK of the `N`-point transform of `input` followed by `BLOCK` zeros, into
-        /// `slot` (interleaved re/im, as [`Fft::run`]'s first `BLOCK` bins). `work`: `M` long.
-        fn forward(&self, input: &[f32; BLOCK], work: &mut [C], slot: &mut [f32]) {
-            let x = |v: f32| if v.is_finite() { v } else { 0.0 };
-            for i in 0..BLOCK / 2 {
-                work[i] = (x(input[2 * i]), x(input[2 * i + 1]));
-            }
-            work[BLOCK / 2..M].fill((0.0, 0.0));
-            self.run(work, false);
-            slot[0] = work[0].0 + work[0].1;
-            slot[1] = 0.0;
-            slot[M] = work[M / 2].0;
-            slot[M + 1] = -work[M / 2].1;
-            for k in 1..M / 2 {
-                let (ar, ai) = work[k];
-                let (br, bi) = work[M - k];
-                let (er, ei) = (0.5 * (ar + br), 0.5 * (ai - bi));
-                let (or, oi) = (0.5 * (ai + bi), 0.5 * (br - ar));
-                let (c, s) = self.real_twiddles[k];
-                let (tr, ti) = (or * c + oi * s, oi * c - or * s);
-                slot[2 * k] = er + tr;
-                slot[2 * k + 1] = ei + ti;
-                slot[2 * (M - k)] = er - tr;
-                slot[2 * (M - k) + 1] = ti - ei;
-            }
-        }
-
-        /// The real `N`-point inverse of the Hermitian spectrum whose bins 0..BLOCK are `acc`
-        /// (bin `BLOCK` zero; bin 0's imaginary part left out, as the real part of the full
-        /// inverse leaves it), unnormalized: `work[n]` is samples `2n` and `2n + 1`.
-        fn inverse(&self, acc: &[C], work: &mut [C]) {
-            work[0] = (acc[0].0, acc[0].0);
-            work[M / 2] = (2.0 * acc[M / 2].0, -2.0 * acc[M / 2].1);
-            for k in 1..M / 2 {
-                let (yr, yi) = acc[k];
-                let (zr, zi) = acc[M - k];
-                let (er, ei) = (yr + zr, yi - zi);
-                let (dr, di) = (yr - zr, yi + zi);
-                let (c, s) = self.real_twiddles[k];
-                let (or, oi) = (dr * c - di * s, dr * s + di * c);
-                work[k] = (er - oi, ei + or);
-                work[M - k] = (er + oi, or - ei);
-            }
-            self.run(work, true);
-        }
-    }
-
     /// Which half of its `N`-sample transform a partition's response sits in, read off the
     /// response at activation. A block's input fills the first half (the second is zeros), so
     /// each block's convolution is `N` samples long: one half is this block's output, the other
@@ -312,8 +194,8 @@ pub mod conv {
         Late,
         /// Response in the first half: the first half is this block's, the second spills.
         Early,
-        /// Neither half clearly, or `LARP_AUDIO_REVERB_OVERLAP=0`: the second half alone, as up
-        /// to 1.2.4 (the spill dropped, a jump at every block edge).
+        /// Neither half clearly: the second half alone, as up to 1.2.4 (the spill dropped, a
+        /// jump at every block edge).
         Second,
     }
 
@@ -358,14 +240,12 @@ pub mod conv {
         late_share: f32,
         /// The last block's spill into this one, unscaled.
         spill: Vec<f32>,
-        /// [`real_fft_on`] at activation.
-        real: bool,
     }
 
     impl Convolver {
         /// From the title's impulse response; `None` if it holds no whole
-        /// partition of response. `overlap`: `LARP_AUDIO_REVERB_OVERLAP`.
-        pub fn new(ir: &[f32], overlap: bool) -> Option<Self> {
+        /// partition of response.
+        pub fn new(ir: &[f32]) -> Option<Self> {
             let mut partitions = ir.len() / N;
             if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
                 partitions -= 1;
@@ -379,7 +259,7 @@ pub mod conv {
                 return None;
             }
             let ir = ir[..partitions * N].to_vec();
-            let (found, late_share) = layout(&ir, partitions);
+            let (layout, late_share) = layout(&ir, partitions);
             Some(Self {
                 ir,
                 ring: vec![0.0; partitions * N],
@@ -387,18 +267,10 @@ pub mod conv {
                 partitions,
                 work: vec![(0.0, 0.0); N],
                 acc: vec![(0.0, 0.0); BLOCK],
-                layout: if overlap { found } else { Layout::Second },
+                layout,
                 late_share,
                 spill: vec![0.0; BLOCK],
-                real: real_fft_on(),
             })
-        }
-
-        /// The same with the half-size real transforms on or off (`LARP_DSP_REAL_FFT`), for tests.
-        #[cfg(test)]
-        pub fn with_real_fft(mut self, real: bool) -> Self {
-            self.real = real;
-            self
         }
 
         pub fn partitions(&self) -> usize {
@@ -418,21 +290,16 @@ pub mod conv {
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
             let fft = fft();
             let work = &mut self.work;
-            if self.real {
-                // (non-finite input samples are silence there too)
-                real_fft().forward(input, &mut work[..M], &mut self.ring[self.pos * N..][..N]);
-            } else {
-                // A non-finite input sample is silence: it would stay in the ring for `partitions` blocks.
-                for (w, &x) in work[..BLOCK].iter_mut().zip(input) {
-                    *w = (if x.is_finite() { x } else { 0.0 }, 0.0);
-                }
-                work[BLOCK..].fill((0.0, 0.0));
-                fft.run(work, false);
-                let slot = &mut self.ring[self.pos * N..][..N];
-                for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
-                    slot[2 * b] = re;
-                    slot[2 * b + 1] = im;
-                }
+            // A non-finite input sample is silence: it would stay in the ring for `partitions` blocks.
+            for (w, &x) in work[..BLOCK].iter_mut().zip(input) {
+                *w = (if x.is_finite() { x } else { 0.0 }, 0.0);
+            }
+            work[BLOCK..].fill((0.0, 0.0));
+            fft.run(work, false);
+            let slot = &mut self.ring[self.pos * N..][..N];
+            for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
+                slot[2 * b] = re;
+                slot[2 * b + 1] = im;
             }
 
             self.acc.fill((0.0, 0.0));
@@ -448,28 +315,14 @@ pub mod conv {
                 }
             }
 
-            // Sample `i` of the inverse: `work[i].0`, or with the real transforms `work[i / 2]`'s
-            // half `i % 2`.
-            let real = self.real;
-            if real {
-                real_fft().inverse(&self.acc, &mut work[..M]);
-            } else {
-                work[..BLOCK].copy_from_slice(&self.acc);
-                work[BLOCK] = (0.0, 0.0);
-                for b in 1..BLOCK {
-                    let (re, im) = self.acc[b];
-                    work[N - b] = (re, -im);
-                }
-                fft.run(work, true);
+            // Sample `i` of the inverse: `work[i].0`.
+            work[..BLOCK].copy_from_slice(&self.acc);
+            work[BLOCK] = (0.0, 0.0);
+            for b in 1..BLOCK {
+                let (re, im) = self.acc[b];
+                work[N - b] = (re, -im);
             }
-            let sample = |work: &[C], i: usize| {
-                if real {
-                    let pair = work[i / 2];
-                    if i.is_multiple_of(2) { pair.0 } else { pair.1 }
-                } else {
-                    work[i].0
-                }
-            };
+            fft.run(work, true);
 
             let scale = 2.0 / N as f32;
             let [g0, g1] = gains;
@@ -480,10 +333,10 @@ pub mod conv {
             };
             for (i, out) in output[..BLOCK].iter_mut().enumerate() {
                 let g = g0 + (g1 - g0) * i as f32 / BLOCK as f32;
-                let mut y = sample(work, own + i);
+                let mut y = work[own + i].0;
                 if let Some(at) = spills {
                     y += self.spill[i];
-                    self.spill[i] = sample(work, at + i);
+                    self.spill[i] = work[at + i].0;
                 }
                 *out = y * scale * g;
             }
@@ -599,14 +452,13 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
-    // `LARP_AUDIO_REVERB=0`: the convolutions are wet only, so silence takes the reverb out.
-    let conv = if super::audio::reverb() && kind == CONVOLUTION && channels == 1 && frames == conv::BLOCK as u32 {
+    let conv = if kind == CONVOLUTION && channels == 1 && frames == conv::BLOCK as u32 {
         let (ir, ir_floats) = (desc.ir, desc.ir_floats);
         // SAFETY: the title's impulse response, `ir_floats` floats, read
         // (copied) here at activation as the hardware takes it.
         let ir = (!ir.is_null() && ir_floats != 0)
             .then(|| unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) });
-        ir.and_then(|ir| conv::Convolver::new(ir, super::audio::reverb_overlap()))
+        ir.and_then(conv::Convolver::new)
     } else {
         None
     };
@@ -749,12 +601,9 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
-    /// A mono 1024-frame convolution is computed while `LARP_AUDIO_REVERB` is on (the
-    /// default); off, the stream has no convolver and its output is silence (the branch every
-    /// other stream takes).
+    /// A mono 1024-frame convolution (the title's reverb) is computed.
     #[test]
-    fn a_convolution_is_computed_while_the_reverb_is_on() {
-        assert!(super::super::audio::reverb(), "default");
+    fn a_mono_convolution_is_computed() {
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -907,9 +756,8 @@ mod tests {
     /// each partition's taps in the transform's second half (`late`) or its first: the output is
     /// the input convolved with it across block edges (a tap 700 samples in reaches 700 samples
     /// back into the block before), at twice the level (the title's scale, 2/N on half a
-    /// spectrum). Without the overlap (`LARP_AUDIO_REVERB_OVERLAP=0`, 1.2.4) the part reaching
-    /// back is missing (#233's crackle with the reverb on).
-    fn convolve_taps(late: bool, overlap: bool) -> f32 {
+    /// spectrum). (1.2.4 dropped the part reaching back: #233's crackle with the reverb on.)
+    fn convolve_taps(late: bool) -> f32 {
         const B: usize = conv::BLOCK;
         let taps = [(3, 1.0), (700, -0.6), (B + 5, 0.5), (2 * B + 1000, 0.25)];
         let spectrum = |at: usize, gain: f64| {
@@ -926,12 +774,8 @@ mod tests {
             }
         }
         let ir: Vec<f32> = ir.into_iter().map(|v| v as f32).collect();
-        let mut c = conv::Convolver::new(&ir, overlap).unwrap();
-        let want_layout = match (overlap, late) {
-            (false, _) => conv::Layout::Second,
-            (true, true) => conv::Layout::Late,
-            (true, false) => conv::Layout::Early,
-        };
+        let mut c = conv::Convolver::new(&ir).unwrap();
+        let want_layout = if late { conv::Layout::Late } else { conv::Layout::Early };
         assert_eq!(c.layout(), want_layout);
         let signal: Vec<f32> = (0..5 * B).map(|i| (i as f32 * 0.003).sin() + 0.3 * (i as f32 * 0.071).cos()).collect();
         let mut out = vec![0f32; B];
@@ -947,62 +791,10 @@ mod tests {
         worst
     }
 
-    /// `LARP_DSP_REAL_FFT=1`'s half-size real transforms give the 2048-point transforms' output
-    /// (float rounding apart) for every layout, a random response and input with a non-finite sample.
-    #[test]
-    fn the_real_transforms_give_the_full_transforms_output() {
-        const B: usize = conv::BLOCK;
-        let mut x = 0x2545_f491u32;
-        let mut rand = move || {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            x as f32 / u32::MAX as f32 - 0.5
-        };
-        let ir: Vec<f32> = (0..3 * 2 * B).map(|_| rand() * 0.05).collect();
-        let mut signal: Vec<f32> = (0..6 * B).map(|_| rand()).collect();
-        signal[B + 17] = f32::NAN;
-        for overlap in [false, true] {
-            let mut old = conv::Convolver::new(&ir, overlap).unwrap().with_real_fft(false);
-            let mut new = conv::Convolver::new(&ir, overlap).unwrap().with_real_fft(true);
-            let (mut a, mut b) = (vec![0f32; B], vec![0f32; B]);
-            let mut worst = 0f32;
-            for block in signal.chunks_exact(B) {
-                old.process(block.try_into().unwrap(), [0.7, 1.1], &mut a);
-                new.process(block.try_into().unwrap(), [0.7, 1.1], &mut b);
-                let peak = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-3);
-                worst = worst.max(a.iter().zip(&b).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max) / peak);
-            }
-            assert!(worst < 1e-4, "overlap {overlap}: worst relative difference {worst}");
-        }
-        for late in [false, true] {
-            let mut ir = vec![0f64; 2 * B];
-            for k in 0..B {
-                let at = 5 + if late { B } else { 0 };
-                let a = -2.0 * std::f64::consts::PI * (k * at) as f64 / (2 * B) as f64;
-                ir[2 * k] = a.cos();
-                ir[2 * k + 1] = a.sin();
-            }
-            let ir: Vec<f32> = ir.into_iter().map(|v| v as f32).collect();
-            let mut c = conv::Convolver::new(&ir, true).unwrap().with_real_fft(true);
-            let mut out = vec![0f32; B];
-            let blocks: Vec<f32> = (0..2 * B).map(|i| (i as f32 * 0.01).sin()).collect();
-            for (j, block) in blocks.chunks_exact(B).enumerate() {
-                c.process(block.try_into().unwrap(), [1.0, 1.0], &mut out);
-                for (i, &got) in out.iter().enumerate() {
-                    let t = j * B + i;
-                    let want = if t >= 5 { 2.0 * blocks[t - 5] } else { 0.0 };
-                    assert!((got - want).abs() < 2e-3, "late {late} sample {t}: {got} against {want}");
-                }
-            }
-        }
-    }
-
     #[test]
     fn a_partitioned_response_convolves_across_block_edges() {
-        assert!(convolve_taps(true, true) < 2e-3, "late layout");
-        assert!(convolve_taps(false, true) < 2e-3, "early layout");
-        assert!(convolve_taps(true, false) > 0.1, "1.2.4's output drops what reaches into the block before");
+        assert!(convolve_taps(true) < 2e-3, "late layout");
+        assert!(convolve_taps(false) < 2e-3, "early layout");
     }
 
     #[test]
@@ -1012,11 +804,11 @@ mod tests {
         ir[0] = 1.0;
         let mut bad = ir.clone();
         bad[5] = f32::NAN;
-        assert!(conv::Convolver::new(&bad, true).is_none(), "a NaN response is refused");
+        assert!(conv::Convolver::new(&bad).is_none(), "a NaN response is refused");
         bad[5] = f32::INFINITY;
-        assert!(conv::Convolver::new(&bad, true).is_none(), "an infinite response is refused");
+        assert!(conv::Convolver::new(&bad).is_none(), "an infinite response is refused");
 
-        let mut c = conv::Convolver::new(&ir, true).unwrap();
+        let mut c = conv::Convolver::new(&ir).unwrap();
         let mut input = [0.5f32; conv::BLOCK];
         input[10] = f32::NAN;
         input[11] = f32::NEG_INFINITY;
@@ -1036,7 +828,7 @@ mod tests {
     #[ignore]
     fn time_a_long_convolution() {
         let ir: Vec<f32> = (0..100 * 2 * conv::BLOCK).map(|i| ((i * 7919) % 1000) as f32 / 1e4).collect();
-        let mut c = conv::Convolver::new(&ir, true).unwrap();
+        let mut c = conv::Convolver::new(&ir).unwrap();
         let input: [f32; conv::BLOCK] = std::array::from_fn(|i| (i as f32 * 0.01).sin());
         let mut output = vec![0f32; conv::BLOCK];
         let at = std::time::Instant::now();

@@ -534,12 +534,7 @@ impl Stream {
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
-        let gain = super::audio::output_gain();
-        let out: Vec<f32> = converter
-            .output
-            .drain(..give * channels)
-            .map(|v| gain.map_or(v, |g| super::audio::apply_gain(v, g)))
-            .collect();
+        let out: Vec<f32> = converter.output.drain(..give * channels).collect();
         // SAFETY: inside the title's output buffer of `output_length` bytes
         // (checked against `room` above), written as bytes: it need not be
         // aligned.
@@ -695,10 +690,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, pcm: &mut
     let frames = (decoded - first)
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
-    let kept = &mut pcm[first * channels..(first + frames) * channels];
-    if let Some(g) = super::audio::output_gain() {
-        kept.iter_mut().for_each(|v| *v = super::audio::apply_gain(*v, g));
-    }
+    let kept = &pcm[first * channels..(first + frames) * channels];
     let bytes = frames * channels * 4;
     if bytes > 0 {
         // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;

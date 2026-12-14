@@ -477,8 +477,8 @@ the pipeline tiers (in 1.3 as PR #261's `LARP_DEFER_UNUSED_COMPUTE`) and `LARP_P
 - Pavan Rikhi: #2537 (`copystat.rs` `realloc`);
 - egemego: #3033, here already (`FenceRef`);
 - GIMZZY: the exact `f16_short` path (with `LARP_DXIL_EXACT` and `LARP_F16_NATIVE`);
-- gamingwithhomie/larp: #1065 (root constants by changed words, `LARP_DRAW_DEDUP`), #1824 (`LARP_DSP_REAL_FFT`,
-  `crates/larp-hle/src/modules/dsp.rs`); #1537 (buffer-object bounds) not ported;
+- gamingwithhomie/larp: #1065 (root constants by changed words, `LARP_DRAW_DEDUP`); #1537 (buffer-object bounds) not
+  ported;
 - larpcity/larp: #1557 (draw state set once, `LARP_DRAW_DEDUP`; the List7 calls), #1161 (`LARP_EARLY_COPY_SIGNAL`),
   #1716 (macro-tile detile, `LARP_DETILE_LUT`, `crates/larp-formats/src/texture.rs`); #484 (`LARP_HOST_FLOAT`) not
   ported (the PR withdrew it).

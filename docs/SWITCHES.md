@@ -1024,17 +1024,12 @@ are enabled and how many are stuck (input used up, drained, still enabled),
 how full the rings are, how many reads found a ring empty, and how long the
 decoder's passes take, to show what grows in a long session.
 
-Two audio options, off by default: `LARP_AUDIO_GAIN=<0.25..4>` (1:
-unchanged) scales every voice the layer decodes, peaks above 3/4 of full
-scale bent softly instead of clipped (the title mixes the voices itself, so
-many loud voices boosted together can still reach full scale), and
-`LARP_AUDIO_REVERB=0` takes the title's reverb out (its convolution reverb
-puts out silence; the dry sound is unchanged).
-`LARP_AUDIO_REVERB_OVERLAP` (on; `=0` off) adds to each 1024-sample reverb
-block the part of the block before's convolution that carries into it; off,
-it is dropped as up to 1.2.4 (a jump at every block edge, heard as crackle).
-The first DSP activation lines log where the response sits in each
-partition's transform (`layout`, `late_share`).
+The title's reverb (its convolution reverb, computed by the layer) adds to
+each 1024-sample block the part of the block before's convolution that
+carries into it; up to 1.2.4 it was dropped (a jump at every block edge,
+heard as crackle). Always on, no switch. The first DSP activation lines log
+where the response sits in each partition's transform (`layout`,
+`late_share`).
 
 Crackle when many sounds play at once (1.3; Dan's Nerr fork): the console
 decodes Opus and computes the reverb on its audio hardware, beside the
@@ -1860,7 +1855,6 @@ and the PR's defaults that turned switches on (`LARP_VRS`, which lowers the shad
 | `LARP_INDIRECT_CLAMP_FAST=1` | The indirect-argument clamp's compute pass charges a group whose records all fit in one step and counts its diagnostics once a group (eyyun, larpcity/larp #1477 with its saturation fix). |
 | `LARP_BIG_CARD_COPIES=1` | Host copies of the game's buffers in the card's memory up to 4 GiB (from 1) and mapped windows up to 8 GiB (from 4), still under the card's budget: for 16-24 GB cards. |
 | `LARP_DETILE_LUT=1` | Textures copy a mip outside the tail one 64 KB/4 KB/256 B block at a time with precomputed swizzle tables, rows sharing a 64-byte line copied together (upstream #1716). The same bytes as the row copy (tested); falls back to it when a block lies past the memory given. |
-| `LARP_DSP_REAL_FFT=1` | The reverb's transforms run as half-size real FFTs, about half the work, the same output up to float rounding (gamingwithhomie #1824). |
 | `LARP_FILES_FAST_DRIVES=0` | On by default since 1.3 (`=0` turns it off). A game path on a drive letter nothing mounted is passed on without taking the drives' lock or converting it (RussianSanta12, #1952). |
 | `LARP_DEFER_UNUSED_COMPUTE=1` | The PR's `LARP_PIPELINE_TIERS` is the same change as PR #261, already in 1.3, so it is not a switch of its own: `LARP_DEFER_UNUSED_COMPUTE=1` makes the compute pipelines no earlier run dispatched with in the background after the hold, and the listed pipelines are always queued largest first (a cold first start went from 13.0 to 8.4 min in the PR). 1.3's worker tiers (menu, play, `LARP_PLAY_COMPILERS`) set the worker count. `LARP_PSO_CSV=<file>`: one row per program from the offline `larp translate --pipelines`. |
 

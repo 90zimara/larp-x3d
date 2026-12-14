@@ -170,7 +170,6 @@ $Rest = @{
     LARP_BIG_CARD_COPIES    = '1'
     LARP_RESIDENCY_PRIORITY = '1'
     LARP_DETILE_LUT         = '1'
-    LARP_DSP_REAL_FFT       = '1'
     LARP_FILES_FAST_DRIVES  = '1'
     LARP_DEFER_UNUSED_COMPUTE = '1'
 }
