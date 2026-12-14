@@ -789,7 +789,7 @@ struct Registry {
     lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
-    /// ([`handle_shows`], [`handle_sent`]).
+    /// ([`handle_shows`], [`handles_sent`]).
     waiting: BTreeMap<u64, Vec<Entry>>,
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1764,8 +1764,14 @@ pub(crate) fn left(view: &View) {
 
 /// The entry at `address` is another's, or none, from now on: a staged view
 /// of it (`crate::descriptor::stage`) is made again at its next use.
+/// With `LARP_MIP_VERSIONS`, a mip handle's is told apart from the buffer
+/// changes (`crate::descriptor::stage::mips_changed`).
 fn told(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    if crate::mips::is_handle(address) && crate::descriptor::stage::mip_versions() {
+        crate::descriptor::stage::mips_changed(&[address]);
+    } else {
+        crate::descriptor::stage::changed(address, address + 1);
+    }
 }
 
 /// Why [`lookup`] found no host texture for a record.
@@ -2246,7 +2252,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// The slot is made of the texture judged here ([`Hold::Make`]'s
 /// [`Found`]), read under the same lock: a mip handle's texture is
 /// exchanged by a storage worker (`crate::mips` `complete`) or made the
-/// entry by a drain ([`handle_sent`]), and a second reading after the
+/// entry by a drain ([`handles_sent`]), and a second reading after the
 /// decision could find the next one with no hold. A mip handle's texture
 /// that no drain has sent waits behind its entry and is not found here
 /// ([`handle_shows`]).
@@ -2256,7 +2262,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// registry when there is none. So a change of the registry comes either
 /// before the judgement, which sees it, or after the note, and finds the
 /// slot: an exchange of a mip handle's texture ([`handle_shows`],
-/// [`handle_sent`]) makes it again ([`slots_showing`]), and a release lets
+/// [`handles_sent`]) makes it again ([`slots_showing`]), and a release lets
 /// it linger on the texture ([`release`]), both under the lock over the
 /// made keys (`crate::descriptor::host` `HostHeap::remake`,
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
@@ -2815,7 +2821,7 @@ pub(crate) fn handle_released(handle: u64) {
 /// the entry: it waits behind it ([`Registry`]'s `waiting`), and makings go
 /// on showing the entry's texture, whose copies are ahead of every list
 /// sent from here on, until the drain that sends the new texture's copies
-/// makes it the entry ([`handle_sent`]) and then the slots that show the
+/// makes it the entry ([`handles_sent`]) and then the slots that show the
 /// handle again ([`slots_showing`]) under [`hold`], which keeps each on the
 /// old texture until the new one's copy runs before every list that can
 /// read it. A making on a bind or a copy shows the older texture too: the
@@ -2866,37 +2872,110 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     }
 }
 
-/// A drain sent `hosted`'s copies ahead of its submission's lists
-/// (`Host::mips_send`, after [`Hosted::set_sent`] and before it makes the
-/// slots showing `handle` again): if it waits behind the handle's entry
-/// ([`handle_shows`]), it is the entry from now on, and those that waited
-/// before it, exchanged earlier and never shown, are passed over. One
-/// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
+/// A drain sent the copies of each `(handle, hosted)` of `sent`, in queue
+/// order, ahead of its submission's lists (`Host::mips_send`, after
+/// [`Hosted::set_sent`] and before it makes the slots showing the handles
+/// again): a texture that waits behind its handle's entry
+/// ([`handle_shows`]) is the entry from now on, and those that waited
+/// before it, exchanged earlier and never shown, are passed over. One that
+/// waits behind it stays, for the drain that sends it.
+///
+/// With `LARP_MIP_VERSIONS` (`crate::descriptor::stage::mip_versions`) all
+/// in one hold of the registry's lock, and the handles whose entry changed
+/// told once each after it, in first-seen order (larpcity #5698 by way of
+/// skuza-oss/vodka 0.6.2): only a handle's last entry can be seen. Else one
+/// hold and one change told per handle, as before.
+pub(crate) fn handles_sent(sent: &[(u64, Arc<Hosted>)]) {
+    if sent.is_empty() {
+        return;
+    }
+    if !crate::descriptor::stage::mip_versions() {
+        for (handle, hosted) in sent {
+            if with_registry(|r| handle_sent_in(r, *handle, hosted)) {
+                told(*handle);
+            }
         }
-        let Some(entry) = ahead.pop() else { return false };
+        return;
+    }
+    let mut changed = with_registry(|r| {
+        // A first texture of a handle, or one sent already, waits behind
+        // no entry; none joins the waiting while the lock is held.
+        let mut changed = Vec::with_capacity(sent.len().min(r.waiting.len()));
+        for (handle, hosted) in sent {
+            if r.waiting.is_empty() {
+                break;
+            }
+            if handle_sent_in(r, *handle, hosted) {
+                changed.push(*handle);
+            }
+        }
+        changed
+    });
+    distinct_handles(&mut changed, None);
+    crate::descriptor::stage::mips_changed(&changed);
+}
+
+/// [`handles_sent`] of one handle, under the registry's lock: whether the
+/// handle's entry is `hosted`'s from now on.
+fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
+    let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
+    let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
+    let entry = {
+        let mut ahead = waiting.drain(..=at);
+        let Some(entry) = ahead.next_back() else { return false };
         add(HANDLE_PASSED, ahead.len() as u64);
         for e in ahead {
             e.hosted.leave();
         }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
+        entry
+    };
+    if waiting.is_empty() {
+        r.waiting.remove(&handle);
+    }
+    // (The handle's entry leaves only at its release, which takes
+    // those waiting with it.)
+    let Some(shown) = r.entries.get_mut(&handle) else {
+        entry.hosted.leave();
+        return false;
+    };
+    std::mem::replace(shown, entry).hosted.leave();
+    add(HANDLE_SENT, 1);
+    true
+}
+
+/// Keeps the first of each handle of `first`, then of `second`, in their
+/// order (from skuza-oss/vodka 0.6.2). The small case needs no hash table;
+/// nothing is remembered from one call to the next.
+fn distinct_handles(first: &mut Vec<u64>, second: Option<&mut Vec<u64>>) {
+    let total = first.len() + second.as_ref().map_or(0, |v| v.len());
+    if total <= 1 {
+        return;
+    }
+    if second.as_ref().is_none_or(|v| v.is_empty()) && first.is_sorted() {
+        first.dedup();
+        return;
+    }
+    if total <= 8 {
+        let mut seen = [0; 8];
+        let mut n = 0;
+        let mut unique = |h: &u64| {
+            if seen[..n].contains(h) {
+                return false;
+            }
+            seen[n] = *h;
+            n += 1;
+            true
         };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
-    });
-    if made {
-        told(handle);
+        first.retain(&mut unique);
+        if let Some(second) = second {
+            second.retain(unique);
+        }
+        return;
+    }
+    let mut seen = crate::host::FastSet::with_capacity_and_hasher(total, Default::default());
+    first.retain(|&h| seen.insert(h));
+    if let Some(second) = second {
+        second.retain(|&h| seen.insert(h));
     }
 }
 
@@ -4394,7 +4473,7 @@ mod at {
     pub(super) const EVENT_LOST: usize = 91;
     /// Mip handles' textures (`super::handle_shows`): exchanged while no
     /// drain had sent them, so waiting behind the handle's entry; made the
-    /// entry by the drain that sent them (`super::handle_sent`); passed
+    /// entry by the drain that sent them (`super::handles_sent`); passed
     /// over, never the entry (a later one made it first); makings judged on
     /// the entry's texture while one waited.
     pub(super) const HANDLE_WAITED: usize = 92;
@@ -5311,5 +5390,34 @@ mod filled_tests {
         assert_eq!(shown_from_levels(2, 11, 12), 11);
         // Past the host texture's levels: as before.
         assert_eq!(shown_from_levels(2, 12, 12), 2);
+    }
+}
+
+#[cfg(test)]
+mod distinct_handles_tests {
+    use super::distinct_handles;
+
+    /// Ported from skuza-oss/vodka 0.6.2 (bc10254).
+    #[test]
+    fn drain_requests_are_distinct_in_first_seen_order_only_within_one_drain() {
+        let mut mirrors = vec![5, 2, 5, 3];
+        let mut remakes = vec![2, 7, 3, 7];
+        distinct_handles(&mut mirrors, Some(&mut remakes));
+        assert_eq!(mirrors, [5, 2, 3]);
+        assert_eq!(remakes, [7]);
+
+        let mut ordered = vec![0, 0, 4, 6, 6, 8];
+        distinct_handles(&mut ordered, None);
+        assert_eq!(ordered, [0, 4, 6, 8]);
+
+        let mut next = vec![7, 5, 7];
+        distinct_handles(&mut next, None);
+        assert_eq!(next, [7, 5]);
+
+        let mut burst = (0..6904).map(|i| i % 2048).collect::<Vec<u64>>();
+        let mut more = vec![2047, 3072, 0, 4096, 3072];
+        distinct_handles(&mut burst, Some(&mut more));
+        assert!(burst.into_iter().eq(0..2048));
+        assert_eq!(more, [3072, 4096]);
     }
 }

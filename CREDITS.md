@@ -1066,6 +1066,13 @@ and MrHumanRebel (larpcity #5698):
   (`File`'s open number, `reused` in `compressed`) ours: the set keeps the raw inflated bytes and the pause menu fix
   is applied to each copy, and a source that does not inflate goes to the uncached path (0.6.2 failed it from the
   set; 0.7.1's own fix for that is not ported).
+- Mip handle exchanges kept out of the buffer changes' history (`LARP_MIP_VERSIONS`), as 0.6.2 has them (its
+  batched publication from MrHumanRebel's larpcity #5698): in `crates/larp-gpu/src/descriptor/stage.rs` the striped
+  versions, `mips_changed`, `Ranged::meeting_mips`, `met_while_made` (the making's version read beside its stamp) and
+  `clear_answer`/`mark_met` taken out of `changed`; in `texevents.rs` `told`, `handles_sent`, `handle_sent_in` and
+  `distinct_handles`; `mips::sent` over a batch and its call in `host.rs` `mips_send`; with three of its tests. Its
+  other 0.6.2 changes in those files (registry maps, slot re-show, a drain's duplicate remakes, the longer change
+  log) are not ported.
 ## larp-x3d (this fork's public release, 13-Dec-2026)
 
 larp-x3d is this branch published: larp-dilih 1.3.2 with the dilih-stable 1.4 and 1.4.1 ports above and this fork's

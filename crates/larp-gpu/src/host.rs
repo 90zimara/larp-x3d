@@ -7493,15 +7493,26 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
-            hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+        // One exchanged with no drain's copies behind it waited behind the
+        // handle's entry: it is the entry from here on, before the handle's
+        // slots are made again below. A loaded handle's upload is on the
+        // queue ahead of anything sent from here on
+        // (`crate::mips::level_image`). (`LARP_MIP_VERSIONS`: each step for
+        // all the handles at once, larpcity #5698; `=0` handle by handle,
+        // as before.)
+        if crate::descriptor::stage::mip_versions() {
+            for (_, hosted) in &shows {
+                hosted.set_sent(number);
+            }
+            crate::texevents::handles_sent(&shows);
+            let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+            crate::mips::sent(&handles);
+        } else {
+            for show in &shows {
+                show.1.set_sent(number);
+                crate::texevents::handles_sent(std::slice::from_ref(show));
+                crate::mips::sent(&[show.0]);
+            }
         }
         keep_small(number, (lease, list), Vec::new());
         if now {
