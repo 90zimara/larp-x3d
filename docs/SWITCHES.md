@@ -1427,7 +1427,7 @@ against it); a run whose game gives another value than its console's warns once.
   (`larp-submit-ahead`); the title's `ExecuteCommandLists` returns once its lists' host sides are taken (about 8-9 ms
   a frame of preparing submissions leaves the title's thread). The title's thread waits for the calls made so far at
   its present, a queue's last release or suspend, and a blocking fence wait with no event. Not with
-  `LARP_GPU_TIMING` or `LARP_SEND_AS_PREPARED=1`. A line every 5 s (`submit ahead (LARP_SUBMIT_AHEAD) ...`): the
+  `LARP_GPU_TIMING=1` or `LARP_SEND_AS_PREPARED=1`. A line every 5 s (`submit ahead (LARP_SUBMIT_AHEAD) ...`): the
   title's time taking the lists, its waits by place, the thread's time and how long a call waited for it. Watch for
   flicker or stale objects (what a submission reads of the game's memory is read a little after its call).
   `LARP_SUBMIT_AHEAD_MERGE=1` (with it): calls on one queue still waiting for the thread, one right behind the

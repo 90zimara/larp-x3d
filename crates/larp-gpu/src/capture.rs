@@ -215,10 +215,10 @@ static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
 #[cfg(feature = "diagnostics")]
 const RING_LINES: usize = 6000;
 
-/// Whether `LARP_CAPTURE_WORLD` is set.
+/// Whether `LARP_CAPTURE_WORLD` is on (`larp_core::switch`: `=0` is off).
 fn world_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CAPTURE_WORLD").is_some())
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_WORLD"))
 }
 
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
@@ -819,7 +819,7 @@ static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::Hos
 
 /// Whether the targets, cells and bytes of what is recorded now (`window`:
 /// the frame the next present shows) are dumped: a capture asked for on
-/// demand ([`key`], the file `now`), or with `LARP_DUMP_TARGETS` set
+/// demand ([`key`], the file `now`), or with `LARP_DUMP_TARGETS` on
 /// every captured frame ([`recorded`]).
 #[cfg(feature = "diagnostics")]
 fn dumped(window: u64) -> bool {
@@ -828,7 +828,7 @@ fn dumped(window: u64) -> bool {
     recorded(window).is_some_and(|frame| {
         folder().is_some()
             && (on_demand(frame)
-                || *ALL.get_or_init(|| std::env::var_os("LARP_DUMP_TARGETS").is_some()))
+                || *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS")))
     })
 }
 
