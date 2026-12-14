@@ -1183,7 +1183,7 @@ impl State {
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
         // in the user's hands the keyboard is a keyboard).
-        let typed = match mnk::sample(&keys) {
+        let typed = match mnk::sample(&keys, &mut self.taps) {
             Some(pad) => pad,
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),

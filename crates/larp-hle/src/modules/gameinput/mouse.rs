@@ -112,6 +112,18 @@ fn buttons_let_go(held: u32, now: u64, down_at: &[u64; 5], physically_down: impl
         .fold(0, |out, bit| out | bit)
 }
 
+/// The virtual key `GetAsyncKeyState` answers for mouse button `vk` as the window's messages name
+/// it (1 left, 2 right, 4 middle, 5 and 6 the side buttons): it reads the physical buttons, and
+/// with `swapped` (`SM_SWAPBUTTON`) the messages' left is the physical right and their right the
+/// left (larpcity #1889; `mnk::buttons_down` too).
+pub(super) fn physical_button_vk(vk: u8, swapped: bool) -> u8 {
+    match vk {
+        1 if swapped => 2,
+        2 if swapped => 1,
+        _ => vk,
+    }
+}
+
 /// Lets go of the buttons held by their window messages that the mouse itself
 /// has up (larpcity/larp #1889 by Anon0ne). A button's up message goes to the
 /// window under the cursor: when it came while the cursor was outside the
@@ -132,15 +144,14 @@ fn release_buttons_let_go() {
     // SAFETY: a plain query.
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
     let vk = |bit: u32| -> i32 {
-        match bit {
-            MB_LEFT if swapped => 0x02,
+        let logical = match bit {
             MB_LEFT => 0x01,
-            MB_RIGHT if swapped => 0x01,
             MB_RIGHT => 0x02,
             MB_MIDDLE => 0x04,
             MB_X1 => 0x05,
             _ => 0x06,
-        }
+        };
+        physical_button_vk(logical, swapped).into()
     };
     // SAFETY: a plain query of a virtual key's state.
     let gone = buttons_let_go(held, super::now(), &down_at, |bit| unsafe { GetAsyncKeyState(vk(bit)) } < 0);

@@ -2,8 +2,11 @@
 //! d-pad or left stick, A, B, Y and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Delete, Tab and the page keys
 //! (`crate::modules::gameinput` gives the buttons held at each of its
-//! polls). While it is open, and until everything is let go after it
-//! closes, the title is given no pad or keyboard input. Drawn by
+//! polls). While it is open, and after it closes until the closing press
+//! (F10, Escape, B) is let go, the title is given no pad or keyboard input;
+//! anything else still held after it closes (stick drift, a resting
+//! trigger, another key) keeps the title waiting for at most
+//! `LARP_MENU_CLOSE_GRACE_MS` ([`CloseHold`]). Drawn by
 //! `larp_gpu::overlay` (its `menu`): pages by topic in a rail, the page's
 //! rows, the selected row's description and the pad's prompts.
 //!
@@ -37,6 +40,54 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// How long after the menu closes anything held but the closing press keeps the title waiting
+/// (`LARP_MENU_CLOSE_GRACE_MS`'s default; VODKA 0.7.1, #1078 and #1118).
+const CLOSE_GRACE_MS: u64 = 2000;
+
+/// [`CloseHold`]'s bound on input held after the menu closes: `LARP_MENU_CLOSE_GRACE_MS` (2000 by
+/// default); `0`, none: the title waits for nothing to be held, however long, as before.
+fn close_grace() -> Option<Duration> {
+    static GRACE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let text = std::env::var("LARP_MENU_CLOSE_GRACE_MS").ok();
+        let ms = match text.as_deref().map(str::trim) {
+            None | Some("") => CLOSE_GRACE_MS,
+            Some(t) => t.parse::<u64>().unwrap_or_else(|_| {
+                tracing::warn!("LARP_MENU_CLOSE_GRACE_MS={t}: not a number of milliseconds; {CLOSE_GRACE_MS} taken");
+                CLOSE_GRACE_MS
+            }),
+        };
+        if ms == 0 { None } else { Some(Duration::from_millis(ms)) }
+    })
+}
+
+/// After the menu closes: what keeps the title from the input. The closing press (its actions
+/// held since the close) is held back until it is let go, however long, so it never reaches the
+/// title; anything else held (stick drift or a resting trigger past the pad's rest, a key held for
+/// something else) only until `until`. Before, the title waited for nothing at all to be held, so a
+/// drifting stick left it with no input after F10 (VODKA 0.7.1: oVolkra #1118, chooranBaba #1078).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CloseHold {
+    /// The closing press's actions held without a break since the close.
+    sources: u32,
+    /// Until when anything else held keeps the title waiting; `None`: as long as it is held
+    /// (`LARP_MENU_CLOSE_GRACE_MS=0`, as before).
+    until: Option<Instant>,
+}
+
+impl CloseHold {
+    /// The menu closed at `now` with `held` held, by a press of `sources`.
+    fn new(held: u32, sources: u32, now: Instant, grace: Option<Duration>) -> Self {
+        CloseHold { sources: held & sources, until: grace.map(|g| now + g) }
+    }
+
+    /// Whether the title still gets nothing at a poll at `now` where `held` (the menu's actions)
+    /// is held and `anything` is pressed. A closing action let go once no longer counts.
+    fn keeps(&mut self, held: u32, anything: bool, now: Instant) -> bool {
+        self.sources &= held;
+        self.sources != 0 || (anything && self.until.is_none_or(|t| now < t))
+    }
+}
 
 /// The pages: one for each topic, then Controls, then About.
 const PAGES: usize = TOPICS.len() + 2;
@@ -57,8 +108,8 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Closed, and the title gets nothing until the closing press is let go ([`CloseHold`]).
+    swallow: Option<CloseHold>,
     /// A line for the next panel (a refused change, the log folder opened), and whether it warns.
     note: Option<(String, bool)>,
     /// The prompts' pad, found as the menu opens.
@@ -240,6 +291,11 @@ pub fn input(held: u32, anything: bool, keys: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    poll(s, held, anything, keys)
+}
+
+/// [`input`] on the menu's state `s`.
+fn poll(s: &mut State, held: u32, anything: bool, keys: &[u8]) -> bool {
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     // The Controls page listening for a key has every key (F10 and Esc cancel it).
@@ -261,10 +317,11 @@ pub fn input(held: u32, anything: bool, keys: &[u8]) -> bool {
     // LARP_OVERLAY=0: no menu is drawn, so none opens (an unseen one would take the input).
     if pressed & TOGGLE != 0 && overlay::enabled() {
         if s.menu.open {
-            close(s);
+            // F10 closes: only F10 (or the pad's Menu and left stick) is the closing press.
+            close_with(s, TOGGLE);
         } else {
             s.menu.open = true;
-            s.menu.swallow = false;
+            s.menu.swallow = None;
             settle(s);
             s.menu.playstation = playstation(s);
             show(s);
@@ -272,10 +329,19 @@ pub fn input(held: u32, anything: bool, keys: &[u8]) -> bool {
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
+        if let Some(hold) = &mut s.menu.swallow {
+            if hold.keeps(held, anything, Instant::now()) {
+                return true;
+            }
+            if anything {
+                tracing::warn!(
+                    actions = held,
+                    keys = keys.len(),
+                    "settings menu: input still held after closing, given back to the title (LARP_MENU_CLOSE_GRACE_MS)"
+                );
+            }
+            s.menu.swallow = None;
         }
-        s.menu.swallow = false;
         return false;
     }
     let now = Instant::now();
@@ -301,13 +367,19 @@ pub fn input(held: u32, anything: bool, keys: &[u8]) -> bool {
     true
 }
 
+/// Closes the menu on a Back press (Escape, B), the Controls page's included.
 fn close(s: &mut State) {
+    close_with(s, BACK | TOGGLE);
+}
+
+/// Closes the menu on a press of `sources`, held back from the title until let go ([`CloseHold`]).
+fn close_with(s: &mut State, sources: u32) {
     s.menu.controls.cancel();
     s.menu.open = false;
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow = Some(CloseHold::new(s.menu.held, sources, Instant::now(), close_grace()));
     overlay::hide();
 }
 
@@ -1227,5 +1299,89 @@ mod tests {
         assert!(owned_addons_about(&[]).starts_with("The game has asked about no add-on yet."));
         let t = owned_addons_about(&[("9PN4LLBR8RCH".into(), true), ("9ABCDEFGHIJK".into(), false)]);
         assert!(t.starts_with("Asked: 9PN4LLBR8RCH granted, 9ABCDEFGHIJK not owned."), "{t}");
+    }
+
+    /// The menu open on a topic's page, with the prompts fixed to Xbox's (opening it asks no pad).
+    fn open_menu() -> State {
+        let mut s = state_with(&[("button_prompts", "xbox")]);
+        s.menu.open = true;
+        settle(&mut s);
+        s
+    }
+
+    /// The close hold's grace over as of now: the next poll is past it.
+    fn grace_over(s: &mut State) {
+        s.menu.swallow.as_mut().expect("a close hold").until = Some(Instant::now());
+    }
+
+    #[test]
+    fn close_waits_for_the_original_press_even_past_the_deadline() {
+        // After VODKA 0.7.1's test of the same name.
+        for (action, keys) in [(TOGGLE, &[0x79u8][..]), (BACK, &[0x1b][..])] {
+            let mut s = open_menu();
+            assert!(poll(&mut s, action, true, keys));
+            assert!(!s.menu.open, "{action:#x} closes");
+            assert!(poll(&mut s, action, true, keys));
+            grace_over(&mut s);
+            assert!(poll(&mut s, action, true, keys), "the closing press is held back however long");
+            assert!(!poll(&mut s, 0, false, &[]));
+            assert!(s.menu.swallow.is_none());
+            // A new Escape is the title's.
+            assert!(!poll(&mut s, BACK, true, &[0x1b]));
+        }
+    }
+
+    #[test]
+    fn a_neutral_poll_releases_immediately_but_drift_and_unrelated_holds_are_bounded() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(!poll(&mut s, 0, false, &[]));
+        assert!(!poll(&mut s, 0, true, b"W"));
+
+        // A trigger or mild drift is only "anything"; a stick past half way is a direction too;
+        // a key held for the game; Escape held with F10 (F10 closed the menu, not Escape).
+        for (held, keys) in [(0, &[][..]), (UP, &[][..]), (0, &b"W"[..]), (BACK, &[0x1b][..])] {
+            let mut s = open_menu();
+            assert!(poll(&mut s, TOGGLE | held, true, &[0x79]));
+            assert!(!s.menu.open);
+            assert!(poll(&mut s, held, true, keys), "{held:#x}: held back within the grace");
+            grace_over(&mut s);
+            assert!(!poll(&mut s, held, true, keys), "{held:#x}: given back after it");
+            assert!(s.menu.swallow.is_none());
+            assert!(!poll(&mut s, held, true, keys));
+        }
+    }
+
+    #[test]
+    fn reopening_cancels_the_previous_hold_and_a_new_back_press_is_not_the_old_one() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(poll(&mut s, 0, true, &[]), "drift within the grace");
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(s.menu.open && s.menu.swallow.is_none());
+        assert!(poll(&mut s, 0, false, &[]));
+        assert!(poll(&mut s, BACK, true, &[0x1b]));
+        assert!(!s.menu.open, "Back closes");
+        assert!(poll(&mut s, 0, true, &[]));
+        grace_over(&mut s);
+        // Escape let go, then pressed again: the title's, not the closing press.
+        assert!(!poll(&mut s, BACK, true, &[0x1b]));
+    }
+
+    #[test]
+    fn a_close_hold_follows_only_the_closing_press_and_zero_grace_waits_as_before() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(10);
+        // Only the closing press's actions held at the close are followed.
+        let mut h = CloseHold::new(BACK | UP, BACK | TOGGLE, t0, Some(Duration::from_secs(2)));
+        assert_eq!(h.sources, BACK);
+        assert!(h.keeps(BACK | UP, true, later));
+        assert!(h.keeps(UP, true, t0 + Duration::from_secs(1)), "within the grace");
+        assert!(!h.keeps(UP, true, later), "Back let go, past the grace");
+        assert!(!h.keeps(BACK, true, later), "a new Back press is not the closing one");
+        // LARP_MENU_CLOSE_GRACE_MS=0: anything held keeps the title waiting, however long.
+        let mut h = CloseHold::new(TOGGLE, TOGGLE, t0, None);
+        assert!(h.keeps(0, true, t0 + Duration::from_secs(3600)));
+        assert!(!h.keeps(0, false, t0 + Duration::from_secs(3600)));
     }
 }

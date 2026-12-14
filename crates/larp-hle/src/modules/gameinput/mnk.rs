@@ -13,7 +13,7 @@
 //! rests while it is open.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::menumouse::UiMode;
+use super::taps::Taps;
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP,
     VIEW, X, Y,
@@ -42,8 +43,52 @@ fn is_mouse_button(vk: u8) -> bool {
 /// release is the real button-up.
 static LATCHED: AtomicU32 = AtomicU32::new(0);
 
-fn latched(vk: u8) -> bool {
-    LATCHED.load(Relaxed) & (1 << vk) != 0
+/// The mouse buttons' bits in [`LATCHED`] (virtual keys 1 to 6).
+const MOUSE_BITS: u32 = 0b111_1110;
+
+/// Whether a poll reconciles [`LATCHED`] with the mouse's buttons as they are
+/// (`LARP_MNK_BUTTON_RECONCILE`, on unless `0`; [`reconcile_latched`]).
+fn button_reconcile() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MNK_BUTTON_RECONCILE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The buttons held by [`LATCHED`] at a poll that found `physical` held (logical buttons, as the
+/// window's messages name them), and the latch let go of each the mouse has up. A button-up the
+/// window never saw (the release came while the cursor was outside the window: VODKA 0.7.1,
+/// Kal0s-design #1125) held the button until the next press or focus loss; now a press the poll
+/// did not see held (down and up between two polls, or its up still on its way) is still held for
+/// this one poll, then the latch follows the mouse.
+fn reconcile_latched(latched: &AtomicU32, physical: u32) -> u32 {
+    latched.fetch_and(physical | !MOUSE_BITS, Relaxed) & MOUSE_BITS
+}
+
+/// The mouse buttons held now, a bit per virtual key as the window's messages name them, `down`
+/// asking `GetAsyncKeyState` for a virtual key. It reads the physical buttons: with `swapped`
+/// (`SM_SWAPBUTTON`, a left-handed mouse) the left and right are asked for each other
+/// (`mouse::physical_button_vk`).
+fn buttons_down(swapped: bool, down: impl Fn(u8) -> bool) -> u32 {
+    [1u8, 2, 4, 5, 6]
+        .into_iter()
+        .filter(|&vk| down(super::mouse::physical_button_vk(vk, swapped)))
+        .fold(0u32, |v, vk| v | 1 << vk)
+}
+
+/// Whether the focus left the game's window since the last poll that read it (`sample`): set by
+/// the window's messages (`WM_KILLFOCUS`, `WM_ACTIVATE` inactive), so a focus lost and back
+/// between two polls is still seen.
+static FOCUS_LOST: AtomicBool = AtomicBool::new(false);
+
+/// Whether a focus loss drops the mouse's state and the taps not read yet
+/// (`LARP_MNK_FOCUS_RESET`, on unless `0`).
+fn focus_reset() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MNK_FOCUS_RESET").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether window message `message` (with `wparam`) takes the focus from the window.
+fn loses_focus(message: u32, wparam: usize) -> bool {
+    message == wm::WM_KILLFOCUS || (message == wm::WM_ACTIVATE && wparam & 0xffff == wm::WA_INACTIVE as usize)
 }
 
 /// Forgets every button: the focus is gone, so no button-up is coming.
@@ -448,6 +493,20 @@ fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
 }
 
 impl Mouse {
+    /// The mouse's state for a poll in window `window`: anew if the window changed or `focus_lost`,
+    /// and then `taps` (`LARP_MNK_FOCUS_RESET`) dropped too, before this poll's buttons are read,
+    /// so a press at this poll is still a tap. Returns whether it was anew.
+    fn sync_window(&mut self, window: usize, focus_lost: bool, taps: Option<&mut Taps>) -> bool {
+        if !focus_lost && self.window == window {
+            return false;
+        }
+        *self = Mouse { window, ..Default::default() };
+        if let Some(taps) = taps {
+            taps.reset();
+        }
+        true
+    }
+
     fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32) {
         if delta != [0, 0] {
             self.last_motion = Some(now);
@@ -477,8 +536,9 @@ impl Mouse {
 }
 
 /// The pad mouse and keyboard make now, `keys` the keyboard's held keys as
-/// the poll has them; `None` while off.
-pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
+/// the poll has them; `None` while off. `taps`: the poll's ([`Taps`]), dropped with a focus loss,
+/// while the settings menu has the input and away from the window (`LARP_MNK_FOCUS_RESET`).
+pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<PadState> {
     let b = config()?;
     let mut m = mouse();
     // SAFETY: plain Win32 queries.
@@ -489,11 +549,17 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         capture(hwnd, false);
         *m = Mouse::default();
         *wheel() = Wheel::default();
+        if focus_reset() {
+            // A tap from before is not the title's after the menu or another window (VODKA 0.7.1).
+            FOCUS_LOST.store(false, Relaxed);
+            taps.reset();
+        }
         return Some(PadState::default());
     }
-    if m.window != hwnd as usize {
-        *m = Mouse { window: hwnd as usize, ..Default::default() };
-    }
+    // The focus lost and back between two polls (the same window) counts too (VODKA 0.7.1).
+    let reset = focus_reset();
+    let focus_lost = reset && FOCUS_LOST.swap(false, Acquire);
+    m.sync_window(hwnd as usize, focus_lost, if reset { Some(taps) } else { None });
     // The title's look takes the mouse 1:1 in the world; on its menus the
     // cursor is free, and on the weapon wheel the mouse is the stick.
     // As this poll read them (`mouselook::refresh_ui_state`).
@@ -518,12 +584,13 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         m.update_look(delta, now, elapsed, sensitivity);
         m.last = Some(now);
     }
-    // The mouse buttons held now, a bit per virtual key.
+    // The mouse buttons held now, a bit per virtual key: the logical buttons, as the window's
+    // messages name them, with LARP_MNK_BUTTON_RECONCILE (before, the physical ones).
+    let reconcile = button_reconcile();
     // SAFETY: plain Win32 queries.
-    let physical = [1u8, 2, 4, 5, 6]
-        .into_iter()
-        .filter(|vk| unsafe { GetAsyncKeyState((*vk).into()) } < 0)
-        .fold(0u32, |v, vk| v | 1 << vk);
+    let swapped = reconcile && unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) } != 0;
+    // SAFETY: plain Win32 queries.
+    let physical = buttons_down(swapped, |vk| unsafe { GetAsyncKeyState(vk.into()) } < 0);
     // On the title's menus and map the mouse is theirs (`menumouse`): its
     // buttons and wheel are not the bindings'. Back in the world, a button
     // still held from a menu's click does nothing until let go.
@@ -537,6 +604,8 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         forget_buttons();
     }
     let swallowed = SWALLOWED.fetch_and(physical, Relaxed) & physical;
+    // The buttons the window's messages hold, the latch reconciled with the mouse (#1125).
+    let latched = if reconcile { reconcile_latched(&LATCHED, physical) } else { LATCHED.load(Relaxed) & MOUSE_BITS };
     let ui_pad = super::menumouse::pad(ui, physical);
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
@@ -544,7 +613,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let held = |vk: u8| match vk {
         _ if ui != UiMode::None && (is_mouse_button(vk) || vk == WHEEL_UP || vk == WHEEL_DOWN) => false,
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
-        _ if is_mouse_button(vk) => swallowed & (1 << vk) == 0 && (latched(vk) || physical & (1 << vk) != 0),
+        _ if is_mouse_button(vk) => swallowed & (1 << vk) == 0 && (latched | physical) & (1 << vk) != 0,
         _ => key_held(keys, vk),
     };
     let axes = b.axes.each_ref().map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
@@ -679,6 +748,10 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // The focus gone, maybe back before the next poll (`sample`, LARP_MNK_FOCUS_RESET).
+    if loses_focus(message, wparam) {
+        FOCUS_LOST.store(true, Release);
+    }
     // `LARP_MOUSE_DIAG`'s probe (its own message), and the packets' times.
     if crate::mousediag::window_message(hwnd, message, lparam) {
         return Some(0);
@@ -795,5 +868,74 @@ mod tests {
     fn a_line_that_does_not_read_says_so() {
         assert_eq!(parse("A = Shift\nRS = Mouse9\n").err().as_deref(), Some("line 2: RS = Mouse9"));
         assert_eq!(parse("Jump = Space").err().as_deref(), Some("line 1: Jump = Space"));
+    }
+
+    #[test]
+    fn a_release_the_window_missed_holds_the_button_one_poll_only() {
+        // After VODKA 0.7.1's missed_mouse_up_keeps_only_unread_taps (Kal0s-design #1125).
+        let (left, right) = (1u32 << 1, 1u32 << 2);
+        let latch = AtomicU32::new(0);
+        // Right pressed inside the window, let go outside it: no WM_RBUTTONUP.
+        latch.fetch_or(right, Relaxed);
+        // The poll that missed the press still sees it once, then the latch follows the mouse.
+        assert_eq!(reconcile_latched(&latch, 0), right);
+        assert_eq!(reconcile_latched(&latch, 0), 0);
+        // A button held is kept while the mouse holds it, whatever else lets go.
+        latch.fetch_or(left | right, Relaxed);
+        assert_eq!(reconcile_latched(&latch, left), left | right);
+        assert_eq!(reconcile_latched(&latch, left), left);
+        assert_eq!(latch.load(Relaxed), left);
+        // Bits past the mouse's are left as they are.
+        latch.fetch_or(1 << 9, Relaxed);
+        assert_eq!(reconcile_latched(&latch, 0), left);
+        assert_eq!(latch.load(Relaxed), 1 << 9);
+    }
+
+    #[test]
+    fn swapped_buttons_are_read_as_the_window_names_them() {
+        let (left, right, middle) = (1u32 << 1, 1u32 << 2, 1u32 << 4);
+        // The physical left button (VK_LBUTTON) held, and the middle.
+        let physical = |vk: u8| vk == 1 || vk == 4;
+        assert_eq!(buttons_down(false, physical), left | middle);
+        // Left-handed (SM_SWAPBUTTON): the physical left is the messages' right button.
+        assert_eq!(buttons_down(true, physical), right | middle);
+        // A left-handed player's held right click (WM_RBUTTONDOWN, the physical left) is not let go
+        // by the reconcile, and a stale left (the physical right, up) is.
+        let latch = AtomicU32::new(right | left);
+        let held = buttons_down(true, physical);
+        assert_eq!(reconcile_latched(&latch, held), right | left);
+        assert_eq!(reconcile_latched(&latch, held), right);
+        assert_eq!(super::super::mouse::physical_button_vk(5, true), 5);
+    }
+
+    #[test]
+    fn a_focus_lost_and_back_between_polls_drops_the_mouse_and_the_unread_taps() {
+        use super::super::A;
+        let rest = PadState::default();
+        let click = PadState { buttons: A, ..rest };
+        assert!(loses_focus(wm::WM_KILLFOCUS, 0));
+        assert!(loses_focus(wm::WM_ACTIVATE, wm::WA_INACTIVE as usize));
+        assert!(!loses_focus(wm::WM_ACTIVATE, wm::WA_ACTIVE as usize));
+        assert!(!loses_focus(wm::WM_SETFOCUS, 0));
+
+        let mut m = Mouse { window: 7, stick: [0.5, 0.0], centered: true, ..Default::default() };
+        let mut taps = Taps::default();
+        // The same window, the focus kept: nothing changes, an unread click stays.
+        taps.poll(click, true, 1_000);
+        assert!(!m.sync_window(7, false, Some(&mut taps)));
+        assert_eq!(m.stick, [0.5, 0.0]);
+        assert_eq!(taps.poll(rest, true, 9_000), click);
+        // The focus lost and back to the same window between polls: both dropped.
+        assert!(m.sync_window(7, true, Some(&mut taps)));
+        assert_eq!((m.window, m.stick, m.centered), (7, [0.0; 2], false));
+        assert_eq!(taps.poll(rest, true, 17_000), rest);
+        // Another window: the same.
+        taps.poll(click, true, 25_000);
+        assert!(m.sync_window(8, false, Some(&mut taps)));
+        assert_eq!(taps.poll(rest, true, 33_000), rest);
+        // LARP_MNK_FOCUS_RESET=0: the mouse anew for another window as before, the taps kept.
+        taps.poll(click, true, 41_000);
+        assert!(m.sync_window(9, false, None));
+        assert_eq!(taps.poll(rest, true, 49_000), click);
     }
 }

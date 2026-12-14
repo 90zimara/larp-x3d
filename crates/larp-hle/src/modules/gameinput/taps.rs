@@ -33,6 +33,13 @@ fn bits(p: PadState) -> u16 {
 }
 
 impl Taps {
+    /// Drops every tap not read yet: the game's window lost the focus (or the settings menu has
+    /// the input), so no tap from before may reach the title after it (`mnk::sample`,
+    /// `LARP_MNK_FOCUS_RESET`; VODKA 0.7.1). A press at the next poll is a tap again.
+    pub(super) fn reset(&mut self) {
+        *self = Taps::default();
+    }
+
     /// The keys' pad state `keys` at a poll at `now` (microseconds), with
     /// the taps not read yet still pressed. `active`: the keys drive the pad
     /// (else nothing is kept, and what was is dropped).
@@ -101,6 +108,21 @@ mod tests {
         assert_eq!(t.poll(rest, true, 500_005), second);
         assert_eq!(t.poll(rest, false, 505_005), rest);
         assert_eq!(t.poll(rest, true, 515_005), rest);
+    }
+
+    #[test]
+    fn a_reset_drops_unread_taps_but_a_press_at_the_same_poll_is_kept() {
+        let rest = PadState::default();
+        let click = PadState { buttons: A, ..rest };
+        let mut t = Taps::default();
+        t.poll(click, true, 1_000);
+        // Focus lost and back between polls: the click not read yet is dropped.
+        t.reset();
+        assert_eq!(t.poll(rest, true, 9_000), rest);
+        // A click sampled on the poll of the reset (after it) is a tap as any.
+        t.reset();
+        t.poll(click, true, 17_000);
+        assert_eq!(t.poll(rest, true, 25_000), click);
     }
 
     #[test]

@@ -224,6 +224,15 @@ without them Windows' Segoe UI and Consolas stand in). Text is rasterised at the
 - About: the version (`LARP_VERSION`, which the launcher gives) and a row that opens the log folder
   (`LARP_LOG_DIR`, which the launcher gives, else the settings file's folder).
 
+**Input after F10 closes and after a focus loss** (from skuza-oss/vodka 0.7.1; credits in CREDITS.md). Each is read
+once; `=0` gives the behaviour from before the port.
+
+| Switch | What it does |
+|---|---|
+| `LARP_MENU_CLOSE_GRACE_MS` (2000; `0` as before) | After F10 closes the menu, the closing press (F10; Escape or B for Back) is kept from the game until it is let go, however long. Anything else still held (a drifting stick or a resting trigger past the pad's rest, a key held for something else) keeps the game waiting only this many milliseconds; then the game has its input again and the log says `settings menu: input still held after closing`. Before, the game got nothing until nothing at all was held, so stick drift left it with no input after F10 (oVolkra #1118, chooranBaba #1078). Reopening F10 ends the wait. |
+| `LARP_MNK_FOCUS_RESET` (on; `=0` off) | With `bindings.ini`: a focus loss (`WM_KILLFOCUS`, `WM_ACTIVATE` inactive), even one back to the same window before the next poll, starts the mouse's look anew and drops the key and mouse taps not read yet (short taps, kept up to 500 ms), as do the polls while F10 has the input or the game's window is not in front, so a tap from before is not pressed after. A press at the poll after is a tap again. |
+| `LARP_MNK_BUTTON_RECONCILE` (on; `=0` off) | With `bindings.ini`: each poll lets go of a mouse button held by its window message that the mouse itself has up (`GetAsyncKeyState`, the buttons as the window names them: a left-handed mouse's swapped buttons respected), so a button-up the window missed (the release outside the window) no longer holds the button until the next click (Kal0s-design #1125). A press the poll did not see held still counts at that one poll. |
+
 ## PlayStation controllers (PlayStation 4 and 5)
 
 A DualSense, DualSense Edge or DualShock 4 works over USB or Bluetooth, without Steam Input or DS4Windows. larp

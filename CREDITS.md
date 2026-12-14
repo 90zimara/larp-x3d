@@ -1073,6 +1073,17 @@ and MrHumanRebel (larpcity #5698):
   `distinct_handles`; `mips::sent` over a batch and its call in `host.rs` `mips_send`; with three of its tests. Its
   other 0.6.2 changes in those files (registry maps, slot re-show, a drain's duplicate remakes, the longer change
   log) are not ported.
+
+From skuza-oss/vodka 0.7.1 (release commit 0585b40, tag `v0.7.1`, GPL-3.0-or-later; branch `cand/vodka-f7`), its
+input recovery after F10 and a focus loss (CHANGELOG #7), written anew for larp-dilih, one commit:
+- The F10 close hold (`LARP_MENU_CLOSE_GRACE_MS`; `crates/larp-hle/src/settings/menu.rs` `CloseHold`, `close_with`,
+  `poll`): the closing press held back until let go, anything else for at most 2 s, after VODKA's `SWALLOW_MAX` and
+  its tests, from oVolkra's #1118 and chooranBaba's #1078. Without VODKA's per-pad Back sources.
+- Focus lost and back between polls (`LARP_MNK_FOCUS_RESET`; `crates/larp-hle/src/modules/gameinput/mnk.rs`
+  `FOCUS_LOST`, `Mouse::sync_window`, `gameinput/taps.rs` `Taps::reset`), after VODKA's `sync_window` and `lose_focus`.
+- Missed button-ups (`LARP_MNK_BUTTON_RECONCILE`; `mnk.rs` `reconcile_latched`, `buttons_down`, `gameinput/mouse.rs`
+  `physical_button_vk`), after VODKA's `poll_pad`, from Kal0s-design's #1125; the swapped buttons ours (larpcity #1889's
+  mapping).
 ## larp-x3d (this fork's public release, 13-Dec-2026)
 
 larp-x3d is this branch published: larp-dilih 1.3.2 with the dilih-stable 1.4 and 1.4.1 ports above and this fork's
