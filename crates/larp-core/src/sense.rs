@@ -194,12 +194,9 @@ pub unsafe fn scrub_env() {
 
 /// Switches from dilih-stable 1.4.1 that are on by default there and that this fork keeps off unless
 /// asked (noche141, 13-dic-2026): `(name, why)`. Measured on an RTX 5080 at 4K DLSS Quality (the
-/// bench's scene, two rounds each, `larp-tools\notas\noche141.md`).
-///
-/// `LARP_FAST_FP` is not here: this fork runs vodka's fast float lowering by default as 1.4.1 does
-/// (-6.0 % frame time in the bench's final series, -7.2 % alone, -4.4 % flying; same to the eye),
-/// knowing it changes the picture's last bits by design (f16 rounded toward zero, NaN and infinity
-/// tests, a zero's sign). `LARP_FAST_FP=0` gives the exact lowering back.
+/// bench's scene, two rounds each, `larp-tools\notas\noche141.md`). `LARP_FAST_FP` and
+/// `LARP_SHADER_D2` left the list on 14-dic-2026 (on by default, as their readers say; `=0` still
+/// turns each off): played with both on since x3d-8, measured -1.8 ms and -0.7 ms a frame.
 pub const FORK_OFF: &[(&str, &str)] = &[
     // VODKA's compute replacements: no gain measured (-0.8 %, rounds disagree) and two leave
     // material branches out.
@@ -209,9 +206,6 @@ pub const FORK_OFF: &[(&str, &str)] = &[
     ("LARP_MESH_EXACT", "slower here: meshes leave the one-wave fold"),
     // vodka's clean-up passes: no gain measured alone (+0.3 %).
     ("LARP_VODKA_PASSES", "no gain measured"),
-    // The Atlas package's D2 passes: no verdict (-2.3 %, rounds disagree), and their analyses can
-    // leave out a group barrier a program needs.
-    ("LARP_SHADER_D2", "no verdict measured; its analyses can drop a needed group barrier"),
 ];
 
 /// Sets each switch of [`FORK_OFF`] to `0` where the environment leaves it unset, one line each, so
@@ -257,15 +251,10 @@ mod tests {
 
     #[test]
     fn fork_defaults_leave_a_set_switch_alone() {
-        let set = |n: &str| n == "LARP_SHADER_D2";
+        let set = |n: &str| n == "LARP_VODKA_PASSES";
         let off: Vec<&str> = unset_of(FORK_OFF, set).into_iter().map(|(n, _)| n).collect();
-        assert!(!off.contains(&"LARP_SHADER_D2"), "set: its own value wins");
+        assert!(!off.contains(&"LARP_VODKA_PASSES"), "set: its own value wins");
         assert_eq!(off.len(), FORK_OFF.len() - 1);
-    }
-
-    #[test]
-    fn fast_fp_runs_by_default() {
-        assert!(FORK_OFF.iter().all(|(n, _)| *n != "LARP_FAST_FP"), "on unless LARP_FAST_FP=0");
     }
     fn env<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| set.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned())

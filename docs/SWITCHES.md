@@ -1222,19 +1222,16 @@ None changes the translation or the picture. Each is read once; `=0` gives the b
 
 ## This fork's defaults for 1.4.1's translation (noche141, 13-dic-2026)
 
-`larp` sets `LARP_VODKA_SHADERS`, `LARP_MESH_EXACT`, `LARP_VODKA_PASSES` and `LARP_SHADER_D2` to `0` where the
-environment leaves them unset (`larp_core::sense::FORK_OFF`, at the start of every command, so a `precompile` and a
-run key the shader cache alike), one log line each; a value set wins (`=1` runs it). Measured on an RTX 5080 at 4K
-DLSS Quality, two rounds each: `LARP_SHADER_D2` alone -2.3 % frame time (rounds disagree); `LARP_VODKA_PASSES`
-alone +0.3 %; with `LARP_MESH_EXACT` the clean-up passes were +2.7 %; `LARP_VODKA_SHADERS` -0.8 % (rounds disagree).
-The release's `switches.txt` sets `LARP_SHADER_D2=1` (release 2): in the full set of series "modulos" (city
-centre, 4K DLSS Quality, two rounds) taking it out cost +0.70 ms.
+`larp` sets `LARP_VODKA_SHADERS`, `LARP_MESH_EXACT` and `LARP_VODKA_PASSES` to `0` where the environment leaves them
+unset (`larp_core::sense::FORK_OFF`, at the start of every command, so a `precompile` and a run key the shader cache
+alike), one log line each; a value set wins (`=1` runs it). Measured on an RTX 5080 at 4K DLSS Quality, two rounds
+each: `LARP_VODKA_PASSES` alone +0.3 %; with `LARP_MESH_EXACT` the clean-up passes were +2.7 %; `LARP_VODKA_SHADERS`
+-0.8 % (rounds disagree). With all three at `0` (and `LARP_FAST_FP=0 LARP_SHADER_D2=0`) every translation is the same,
+byte for byte, as before the ports.
 
-`LARP_FAST_FP` (vodka's fast float lowering) runs by default, as in 1.4.1: -7.2 % frame time alone, -6.0 % over
-the rest of this fork's defaults (both with rounds that agree) and -4.4 % in the flying bench, the same to the eye.
-It changes the picture's last bits by design (f16 rounded toward zero, NaN and infinity tests, a zero's sign);
-`LARP_FAST_FP=0` gives the exact lowering back. With all five at `0` every translation is the same, byte for byte,
-as before the ports.
+`LARP_FAST_FP` and `LARP_SHADER_D2` were on that list until 14-dic-2026 and are now on by default, as in 1.4.1
+(`=0` turns each off): played with both on since x3d-8 and measured there, -1.8 ms and -0.7 ms a frame. `LARP_FAST_FP`
+changes the picture's last bits by design (see below).
 
 ## VODKA's translation (dilih-stable 1.4.1 ports, cand/n141b)
 
