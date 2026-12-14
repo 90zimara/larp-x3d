@@ -7671,7 +7671,7 @@ impl Host {
         // The ranges this submission's shaders may write, per copy in the
         // card's memory.
         let declared: Vec<Declared> = {
-            let mut declared = lean::Declared::<crate::shadow::Shadow>::with(false);
+            let mut declared = lean::Declared::<crate::shadow::Shadow>::new();
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::GpuWrite(shadow, address, len) = step

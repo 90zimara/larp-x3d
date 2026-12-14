@@ -57,26 +57,6 @@ pub(crate) fn present_fast() -> bool {
     env_bool(&ON, "LARP_PRESENT_FAST", "the present's own list sent the short way")
 }
 
-/// Whether an opt-in switch is on: `1`, `on` or `true` (trimmed).
-fn opt_in(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
-}
-
-fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    *cell.get_or_init(|| {
-        let on = opt_in(std::env::var_os(var).as_deref());
-        if on {
-            tracing::info!("perf: {label} ({var})");
-        }
-        on
-    })
-}
-
-// Ports from other larp forks (GPL-3.0-or-later), each off by default for one A/B.
-
 /// `LARP_SHORT_SPIN` (on; `=0` the wait as up to 1.2.4): the frame cap's
 /// paced wait sleeps to [`SHORT_TAIL`] short of its time and yields the
 /// processor for the rest ([`wait_until`]), instead
@@ -112,8 +92,6 @@ pub(crate) fn wait_until(due: std::time::Instant) {
 
 #[cfg(test)]
 mod tests {
-    use super::opt_in;
-
     #[test]
     fn wait_until_sleeps_all_but_the_tail() {
         use std::time::Duration;
@@ -125,13 +103,5 @@ mod tests {
         let due = std::time::Instant::now() + ms(3);
         super::wait_until(due);
         assert!(std::time::Instant::now() >= due);
-    }
-
-    use std::ffi::OsStr;
-
-    #[test]
-    fn opt_in_switches_need_a_yes() {
-        assert!(!opt_in(None) && !opt_in(Some(OsStr::new("0"))) && !opt_in(Some(OsStr::new("off"))));
-        assert!(opt_in(Some(OsStr::new(" 1 "))) && opt_in(Some(OsStr::new("ON"))) && opt_in(Some(OsStr::new("true"))));
     }
 }

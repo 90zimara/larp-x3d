@@ -703,8 +703,7 @@ From NoneNameDev/SomeRandomGame (github.com/NoneNameDev/SomeRandomGame, GPL-3.0-
 v3 text, its README says "or later"; by Nikz, a fork of larp with a launcher), reviewed at fe70f62 for 1.3 (branch
 `port/srg`), fitted to larp-dilih: the fed graphics heap's lead lines for typed views in its first lines
 (`LARP_FED_LEAD`, on; `crates/larp-gpu/src/fedlead.rs`, `shadow.rs` `on_element`/`fed_copy`, `Host::uav_buffer_in_heap`),
-and off by default: the
-declared ranges by map (`crates/larp-gpu/src/host/lean.rs`, now in `LARP_LAZY_TOUCH`'s gathering only), staged
+and off by default: staged
 view slots back after the running submissions (`LARP_STAGED_FENCE`; `descriptor/stage.rs`); and, always on, no vector
 per list for the submission's backs and writes and no move of the retired list when nothing finished (`host.rs`). Reviewed
 again for 1.3 (branch `perf/srg2`), on by default: a finer texture level shown only once its copy ran on the card
