@@ -27,20 +27,11 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::compute_type`, unless `LARP_ASYNC_COMPUTE`), for the
-/// copy queue's, and for the compute lists of the compute host queue with
-/// `LARP_ASYNC_COMPUTE=1` (`crate::asynccompute`).
+/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-pub(crate) const COMPUTE: usize = 2;
-/// How many kinds there are.
-const KINDS: usize = 3;
 fn kinds(kind: usize) -> D3D12_COMMAND_LIST_TYPE {
-    match kind {
-        COPY => copy_type(),
-        COMPUTE => D3D12_COMMAND_LIST_TYPE_COMPUTE,
-        _ => D3D12_COMMAND_LIST_TYPE_DIRECT,
-    }
+    if kind == COPY { copy_type() } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
 }
 
 /// The copy queue's type: a compute queue with `LARP_COPY_SCATTER`, whose
@@ -119,7 +110,7 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; KINDS]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -137,7 +128,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; KINDS],
+    by_kind: [Vec<Arc<Pooled>>; 2],
 }
 
 impl Taken {
@@ -162,7 +153,7 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -228,14 +219,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            crate::made::at(
-                match kind {
-                    COPY => "copy command allocator",
-                    COMPUTE => "compute command allocator",
-                    _ => "command allocator",
-                },
-                0,
-            );
+            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(kinds(kind)) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);

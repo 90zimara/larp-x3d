@@ -42,12 +42,6 @@
 //! track slots for all its contexts (the render thread's and five threads'
 //! two each are eleven).
 //!
-//! `LARP_ASYNC_COMPUTE=1` (off by default; `larp_gpu`'s `asynccompute`) is
-//! for the title's async compute: with it the recording threads stay at the
-//! title's five unless `LARP_SUBRENDER_WORKERS` asks for more, so that the
-//! title keeps its async compute. (Six to eight threads with it would need
-//! the title's twelve track slots made more, which is not done.)
-//!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
@@ -743,30 +737,13 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// `LARP_SUBRENDER_WORKERS` asks for, else as many as the PC's processors
 /// take (`larp_hle::cpus`, `LARP_THREADS_AUTO`), `most` at most.
 fn asked(most: usize) -> Option<usize> {
-    let async_compute = std::env::var_os("LARP_ASYNC_COMPUTE").is_some_and(|v| v == "1");
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
         let want = larp_hle::cpus::threads(larp_hle::cpus::Pool::Recording).min(most);
-        if async_compute && want > BUILT {
-            tracing::info!(
-                "recording threads: the title keeps its {BUILT} with LARP_ASYNC_COMPUTE=1, so that its async compute \
-                 stays on (with more the layer turns it off: the title's track slots); LARP_SUBRENDER_WORKERS above \
-                 {BUILT} asks for more and turns it off"
-            );
-            return None;
-        }
         return (want > BUILT).then_some(want);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => {
-            if async_compute {
-                tracing::warn!(
-                    "recording threads: LARP_SUBRENDER_WORKERS={n} with LARP_ASYNC_COMPUTE=1: the title's async compute \
-                     is turned off with more than {BUILT} threads, so nothing goes to the compute queue"
-                );
-            }
-            Some(n)
-        }
+        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
         _ => {
             tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
             None

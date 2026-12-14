@@ -1234,55 +1234,8 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-/// Into a compute list (`LARP_ASYNC_COMPUTE=1`) they are made fit for it
-/// first ([`fit_for_compute`]).
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    // SAFETY: a plain query of a live list.
-    if crate::asynccompute::on()
-        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE
-    {
-        let (globals, textures) = fit_for_compute(globals, textures);
-        record_groups(list7, &globals, &textures);
-        return;
-    }
     record_groups(list7, globals, textures);
-}
-
-/// `globals` and `textures` as a compute list may record them
-/// (`crate::asynccompute::fit_pair`): sync scopes and accesses of the
-/// graphics stages taken out. A texture layout a compute queue cannot hold
-/// is kept as it is (the texture is in it) and counted.
-fn fit_for_compute(globals: &[Global], textures: &[Texture]) -> (Vec<Global>, Vec<Texture>) {
-    let (mut fitted, mut bad) = (0, 0);
-    let globals = globals
-        .iter()
-        .map(|g| {
-            let mut g = *g;
-            if let Some((sync, access)) = crate::asynccompute::fit_pair(g.sync, g.access) {
-                (g.sync, g.access) = (sync, access);
-                fitted += 1;
-            }
-            g
-        })
-        .collect();
-    let textures = textures
-        .iter()
-        .map(|t| {
-            let mut t = *t;
-            if let Some((sync, access)) = crate::asynccompute::fit_pair(t.sync, t.access) {
-                (t.sync, t.access) = (sync, access);
-                fitted += 1;
-            }
-            if !t.layout.iter().all(|&l| crate::asynccompute::layout_fits(l)) {
-                bad += 1;
-            }
-            t
-        })
-        .collect();
-    if fitted > 0 || bad > 0 {
-        crate::asynccompute::fitted(fitted, bad);
-    }
-    (globals, textures)
 }
 
 /// [`record`] as it is given.
@@ -2205,47 +2158,5 @@ mod scope_tests {
     fn sync_all_is_never_combined_with_other_scopes() {
         let (_, _, sync) = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL | SYNC_COPY, false);
         assert_eq!(sync, SYNC_ALL);
-    }
-
-    /// `LARP_ASYNC_COMPUTE`: what a compute list records names no graphics
-    /// stage or access; a layout a compute queue cannot hold is counted and
-    /// kept; what fits already is left as it is.
-    #[test]
-    fn barriers_for_a_compute_list() {
-        const PIXEL_SHADING: u32 = 0x10;
-        const RENDER_TARGET_ACCESS: u32 = 0x8;
-        const LAYOUT_RENDER_TARGET: u32 = 2;
-        let texture = |sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| Texture {
-            sync,
-            access,
-            layout,
-            resource: std::ptr::null_mut(),
-            sub: WHOLE,
-            flags: 0,
-        };
-        let fits = texture(
-            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
-            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
-            [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
-        );
-        let from_target = texture(
-            [PIXEL_SHADING, SYNC_COMPUTE_SHADING],
-            [RENDER_TARGET_ACCESS, ACCESS_SHADER_RESOURCE],
-            [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ],
-        );
-        let global = Global { sync: [SYNC_ALL_SHADING | SYNC_INDEX_INPUT, SYNC_COPY], access: [ACCESS_VERTEX_BUFFER | ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] };
-        let bad_before = crate::asynccompute::BAD_LAYOUT.load(std::sync::atomic::Ordering::Relaxed);
-        let (globals, textures) = fit_for_compute(&[global, FULL], &[fits, from_target]);
-        assert_eq!(globals[0], Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] });
-        assert_eq!(globals[1], FULL);
-        assert_eq!((textures[0].sync, textures[0].access, textures[0].layout), (fits.sync, fits.access, fits.layout));
-        assert_eq!(textures[1].sync, [SYNC_ALL, SYNC_COMPUTE_SHADING]);
-        assert_eq!(textures[1].access, [ACCESS_COMMON, ACCESS_COMMON]);
-        assert_eq!(textures[1].layout, from_target.layout);
-        assert!(crate::asynccompute::BAD_LAYOUT.load(std::sync::atomic::Ordering::Relaxed) > bad_before);
-        for g in &globals {
-            assert!(g.sync.iter().all(|s| s & crate::asynccompute::GRAPHICS_SYNC == 0));
-            assert!(g.access.iter().all(|a| a & crate::asynccompute::GRAPHICS_ACCESS == 0));
-        }
     }
 }

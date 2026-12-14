@@ -30,7 +30,6 @@ pub mod tonemap;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
-mod asynccompute;
 /// `LARP_NAN_COUNT`: which programs store NaNs (DILIH port, 1.3; off by default).
 mod nancount;
 /// `LARP_AMBIENT_BAND`: the bounce light band (DILIH port, 1.3; off by default).
