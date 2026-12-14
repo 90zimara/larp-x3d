@@ -1057,6 +1057,15 @@ and 0585b40; branch `cand/vodka`), fitted by hand to larp-dilih, one commit each
   `rr_inputs` and past `hold_frame` in `dlss.rs`, fitted to this fork's ray reconstruction (DropItLikeItsHot's
   `gbuffer.rs`, not VODKA's `rr.rs`); VODKA's complete-target checks (Altroo, vodka #695) are not ported.
 
+From skuza-oss/vodka 0.6.2 (github.com/skuza-oss/vodka, release commit bc10254, GPL-3.0-or-later; branch
+`cand/vodka-f1`), its zoom/aim hitch fix, read from the release's diff and fitted by hand to larp-dilih, one commit
+each. VODKA's changelog credits its texture streaming work to s3lverd (larpcity #4910), qwe4559999 (larpcity #5400)
+and MrHumanRebel (larpcity #5698):
+- The decoded zlib working set (`LARP_INFLATE_CACHE_MB`, `LARP_INFLATE_STATS`):
+  `crates/larp-hle/src/modules/dstorage/inflate_cache.rs` from 0.6.2 with its four tests, its hook in `dstorage.rs`
+  (`File`'s open number, `reused` in `compressed`) ours: the set keeps the raw inflated bytes and the pause menu fix
+  is applied to each copy, and a source that does not inflate goes to the uncached path (0.6.2 failed it from the
+  set; 0.7.1's own fix for that is not ported).
 ## larp-x3d (this fork's public release, 13-Dec-2026)
 
 larp-x3d is this branch published: larp-dilih 1.3.2 with the dilih-stable 1.4 and 1.4.1 ports above and this fork's

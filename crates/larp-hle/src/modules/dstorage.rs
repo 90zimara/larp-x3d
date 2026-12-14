@@ -18,7 +18,9 @@
 //!
 //! A BCPack request from a file is served from the decoded-result store
 //! when it holds the same request's bytes, and its decoded bytes are kept
-//! there when not ([`store`]); every other request is decoded.
+//! there when not ([`store`]); a plain zlib request inflated lately is
+//! copied from a working set in memory ([`inflate_cache`]); every other
+//! request is decoded.
 //! Diagnostics builds count the requests and their time ([`stats`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -36,6 +38,7 @@ use larp_gpu::mips::Destination;
 
 mod destinations;
 mod inflate; // LARP_INFLATE=fast: zlib streams by libdeflate
+mod inflate_cache; // LARP_INFLATE_CACHE_MB: recent plain zlib results reused
 mod readers; // LARP_DSTORAGE_READERS: a read handle per worker
 mod reads; // LARP_DSTORAGE_FILE_READS: archive reads at once
 mod same; // LARP_DSTORAGE_SAME: a repeat into a destination that holds it completes at once
@@ -164,7 +167,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
     let readers = readers::Readers::of(&file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, readers, id });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { generation: File::next_generation(), file, readers, id });
     put(out, file)
 }
 
@@ -289,12 +292,22 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
+    /// This open's number, new at every open (`LARP_INFLATE_CACHE_MB` knows
+    /// a file's reads by it: the same path opened again is another file).
+    generation: u64,
     file: std::fs::File,
     /// Handles of its own for each worker's read (`LARP_DSTORAGE_READERS`; none unless set).
     readers: readers::Readers,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+}
+
+impl File {
+    fn next_generation() -> u64 {
+        static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT_OPEN.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1356,6 +1369,13 @@ fn compressed(
     size: usize,
     tables: Option<&'static Tables>,
 ) -> Result<Served, HRESULT> {
+    // (`LARP_INFLATE_CACHE_MB`) A plain zlib request decoded lately is
+    // copied from the working set; one it does not serve is decoded below.
+    if bc == 0
+        && let Some(served) = reused(request, into, size, inflate_cache::budget())
+    {
+        return served;
+    }
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
@@ -1392,6 +1412,29 @@ fn compressed(
         }
     }
     decoded(request, into, bc, size, tables, wanted)
+}
+
+/// A plain zlib request written from the inflated bytes of
+/// [`inflate_cache`] (each shard holding up to `limit` bytes): what
+/// [`decoded`] writes, the same bytes (the title fixes of [`unpack`] applied
+/// to the copy, the set keeping the raw ones) and the same length. `None`
+/// when the set does not serve it (not a plain zlib request, out of its
+/// sizes, off, or a source that cannot be read or inflated): [`decoded`]
+/// runs it as without the set, its partial write and failure the same.
+fn reused(request: &Request, into: Option<&Destination>, size: usize, limit: usize) -> Option<Result<Served, HRESULT>> {
+    if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
+        return None;
+    }
+    let data = inflate_cache::serve_with_limit(request, limit)?;
+    let n = data.len();
+    let written = stats::timed(Phase::Write, || {
+        into_destination(request, into, size, |out| {
+            out[..n].copy_from_slice(&data);
+            crate::exitgame::patch_inflated(&mut out[..n]);
+            Ok(n)
+        })
+    });
+    Some(written.map(|()| Served::Decoded))
 }
 
 /// Inflates and/or unpacks a compressed request into its destination,
@@ -1791,6 +1834,82 @@ mod queue_tests {
             tag: 0,
             name: std::ptr::null(),
         }
+    }
+
+/// `payload` as a zlib stream of one stored block, its Adler-32 broken
+    /// with `bad`.
+    fn stored_zlib(payload: &[u8], bad: bool) -> Vec<u8> {
+        let len = payload.len() as u16;
+        let mut out = vec![0x78, 0x01, 0x01];
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(payload);
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in payload {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        out.extend_from_slice(&(((b << 16) | a) ^ u32::from(bad)).to_be_bytes());
+        out
+    }
+
+    /// A zlib request from memory into `out`, a title address.
+    fn zlib_into(source: &[u8], out: &mut [u8]) -> Request {
+        Request {
+            options: ZLIB | MEMORY_SOURCE,
+            destination: out.as_mut_ptr().cast(),
+            destination_size: out.len() as u32,
+            source: source.as_ptr().cast(),
+            source_size: source.len() as u32,
+            ..test_req(0, 0)
+        }
+    }
+
+    /// (`LARP_INFLATE_CACHE_MB`) A stream that does not inflate is not served
+    /// from the working set: the uncached path runs it, so the destination
+    /// is written as far and the result is the same as without the set.
+    #[test]
+    fn a_working_set_miss_that_fails_writes_and_fails_as_uncached() {
+        let payload: Vec<u8> = (0..6000u32).map(|i| (i * 7 + i / 13) as u8).collect();
+        let source = stored_zlib(&payload, true);
+        let into = Some(&Destination::Title);
+        let mut before = vec![0xccu8; 8192];
+        let uncached = decoded(&zlib_into(&source, &mut before), into, 0, 8192, None, None);
+        assert!(uncached.is_err());
+        for _ in 0..2 {
+            let mut out = vec![0xccu8; 8192];
+            assert!(reused(&zlib_into(&source, &mut out), into, 8192, 1 << 20).is_none());
+            let now = compressed(&zlib_into(&source, &mut out), into, 0, 8192, None);
+            assert_eq!(now.err(), uncached.as_ref().err().copied());
+            assert!(out == before);
+        }
+    }
+
+    /// (`LARP_INFLATE_CACHE_MB`) The working set keeps the raw inflated
+    /// bytes; the title fix of `unpack` (the pause menu's Exit item) is
+    /// applied to each copy, on the miss and on the hit, so the destination
+    /// gets what the uncached path writes.
+    #[test]
+    fn a_working_set_copy_gets_the_title_fix_on_a_miss_and_on_a_hit() {
+        let binding = crate::exitgame::for_tests(true);
+        let mut payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8 | 0x80).collect();
+        payload[1000..1000 + binding.len()].copy_from_slice(binding);
+        let source = stored_zlib(&payload, false);
+        let into = Some(&Destination::Title);
+        let mut uncached = vec![0xccu8; 8192];
+        let served = decoded(&zlib_into(&source, &mut uncached), into, 0, 8192, None, None);
+        let mut copies = [vec![0xccu8; 8192], vec![0xccu8; 8192]];
+        let reuses = copies
+            .iter_mut()
+            .map(|out| reused(&zlib_into(&source, out), into, 8192, 1 << 20).map(|r| matches!(r, Ok(Served::Decoded))))
+            .collect::<Vec<_>>();
+        let raw = inflate_cache::serve_with_limit(&zlib_into(&source, &mut [0; 8192]), 1 << 20).unwrap();
+        crate::exitgame::for_tests(false);
+        assert!(matches!(served, Ok(Served::Decoded)));
+        assert!(uncached[..5000] != payload[..] && uncached[5000..].iter().all(|&b| b == 0xcc));
+        assert_eq!(reuses, [Some(true), Some(true)]);
+        assert!(copies.iter().all(|out| *out == uncached));
+        assert!(raw.as_slice() == payload.as_slice());
     }
 
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
@@ -2196,7 +2315,7 @@ mod queue_tests {
         let file = std::fs::File::open(&path).unwrap();
         let readers = readers::Readers::of(&file);
         let file: *mut Instance<File> =
-            Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, readers, id: None }).cast();
+            Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { generation: File::next_generation(), file, readers, id: None }).cast();
         // SAFETY: alive while the test holds a reference.
         let refs = || unsafe { &*file }.refs.load(Ordering::Acquire);
         let read = |options| Request { source: file.cast_const().cast(), ..test_req(16, options) };
@@ -2229,7 +2348,7 @@ mod queue_tests {
         std::fs::write(&path, &bytes).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let readers = readers::Readers::of(&file);
-        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, readers, id: None });
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { generation: File::next_generation(), file, readers, id: None });
         let file = file as usize; // shared by the threads; released at the end
         let scheduler = scheduler().unwrap();
         let staging = std::mem::replace(&mut scheduler.lock().staging, 2 * LEN as u64 + 1);

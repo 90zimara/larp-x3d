@@ -1096,6 +1096,16 @@ makes a submit wake one idle worker per read it adds instead of all of them
 (`all` by default: one run with `one` sat at the loading screen). Both are read once; any other value warns once and takes the
 default. The log's "dstorage: workers" line says which run.
 
+## Zoom/aim hitch (VODKA 0.6.2 ports, cand/vodka-f1)
+
+From skuza-oss/vodka 0.6.2 (bc10254, GPL-3.0-or-later; credits in CREDITS.md), its fix for the hitch when zooming
+in to aim (VODKA measured the median of the slowest frame per zoom from 62.8 to 45.1 ms; not measured here). None
+changes the picture. Each is read once; `=0` gives the behaviour from before the port.
+
+| Switch | What it does |
+|---|---|
+| `LARP_INFLATE_CACHE_MB` (on by RAM: 768 MB at 48 GB or more, 512 at 24, 192 at 15, off below; `=<MB>` sets it, at most 2048; `=0` off) | DirectStorage's plain zlib reads (from a file or memory, not BCPack: that has the store) of 4 KiB to 4 MiB keep their inflated bytes in memory, and the same read again (the same open file, offset and sizes, or memory whose bytes hash the same) is copied from there instead of being read and inflated: a zoom asks for the same pieces again and again. 16 shards, least lately used out first with a second chance for the ones asked again; no lock held while reading, inflating or copying. Same bytes in the destination as before (the pause menu fix applied to each copy); a source that does not read or inflate is run as before. Logged once: `dstorage: decoded zlib working set (LARP_INFLATE_CACHE_MB) mb=...`. `LARP_INFLATE_STATS=1` logs every 1,024 reads how many came from the set (`dstorage: zlib reuse`). |
+
 ## Fixes from the earlier DILIH runtime (A/B, 1.3)
 
 Ported from the runtime this project ran on before larp, each off by default behind its own switch (read once at

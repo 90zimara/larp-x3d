@@ -156,6 +156,14 @@ pub fn patch_inflated(out: &mut [u8]) {
     }
 }
 
+/// For other modules' tests: turns [`patch_inflated`] on or off (as
+/// [`install`] does) and gives the binding it rewrites.
+#[cfg(test)]
+pub(crate) fn for_tests(on: bool) -> &'static [u8] {
+    ON.store(on, Ordering::Release);
+    EXIT_BINDING
+}
+
 /// The rewrite of [`patch_inflated`]; whether the binding was found.
 fn bind_exit(out: &mut [u8]) -> bool {
     if out.len() < EXIT_BINDING.len() || out.len() > LOOKED_AT {
