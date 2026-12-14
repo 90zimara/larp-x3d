@@ -110,12 +110,6 @@ struct Seen {
 static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
 const SIZES_KEPT: usize = 4;
 
-/// Forgets the G-buffers seen (`LARP_RR_FIXES=reset`: at the title's frame reset and its upscaler
-/// context's making and end).
-pub(crate) fn clear() {
-    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
-}
-
 /// `LARP_RR_GBUFFER_BY_SIZE=0`: only the last G-buffer bound is a guide (as
 /// before #214).
 fn by_size() -> bool {

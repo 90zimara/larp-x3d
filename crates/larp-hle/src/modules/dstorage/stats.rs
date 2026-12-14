@@ -34,8 +34,6 @@ pub(super) enum Served {
     Decoded,
     /// Its decoded bytes came from the store.
     Stored,
-    /// Its destination held them already (`LARP_DSTORAGE_SAME`).
-    Same,
     Failed,
 }
 
@@ -247,8 +245,6 @@ mod on {
             Served::Plain => 0,
             Served::Decoded => 1,
             Served::Stored => 2,
-            // Counted by its own line (`same`).
-            Served::Same => return,
             Served::Failed => {
                 FAILED.fetch_add(1, Relaxed);
                 return;

@@ -39,9 +39,7 @@ use larp_gpu::mips::Destination;
 mod destinations;
 mod inflate; // LARP_INFLATE=fast: zlib streams by libdeflate
 mod inflate_cache; // LARP_INFLATE_CACHE_MB: recent plain zlib results reused
-mod readers; // LARP_DSTORAGE_READERS: a read handle per worker
 mod reads; // LARP_DSTORAGE_FILE_READS: archive reads at once
-mod same; // LARP_DSTORAGE_SAME: a repeat into a destination that holds it completes at once
 mod stats;
 mod store;
 
@@ -166,8 +164,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let readers = readers::Readers::of(&file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { generation: File::next_generation(), file, readers, id });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { generation: File::next_generation(), file, id });
     put(out, file)
 }
 
@@ -295,8 +292,6 @@ struct File {
     /// a file's reads by it: the same path opened again is another file).
     generation: u64,
     file: std::fs::File,
-    /// Handles of its own for each worker's read (`LARP_DSTORAGE_READERS`; none unless set).
-    readers: readers::Readers,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -1343,19 +1338,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    // (`LARP_DSTORAGE_SAME`) The destination holds it already: done; else
-    // noted once written.
-    let same = same::key(request, file_id(request));
-    if let Some(key) = &same
-        && same::holds(request, into, key)
-    {
-        return Ok(Served::Same);
-    }
-    let served = compressed(request, into, bc, size, tables)?;
-    if let Some(key) = same {
-        same::wrote(request, into, key);
-    }
-    Ok(served)
+    compressed(request, into, bc, size, tables)
 }
 
 /// [`execute`] for a compressed request that runs: from the store, or
@@ -1628,24 +1611,17 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let _turn = reads::permit();
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    // (`LARP_DSTORAGE_READERS`) A handle of its own, else the file's.
-    let reader = state.readers.take(&state.file);
-    let file = reader.as_ref().unwrap_or(&state.file);
     let mut done = 0;
-    let read = loop {
+    loop {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match state.file.seek_read(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
-    };
-    if let Some(reader) = reader {
-        state.readers.give(reader);
     }
-    read
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -2311,9 +2287,8 @@ mod queue_tests {
         let path = std::env::temp_dir().join(format!("larp-dstorage-hold-{}.bin", std::process::id()));
         std::fs::write(&path, [0u8; 16]).unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let readers = readers::Readers::of(&file);
         let file: *mut Instance<File> =
-            Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { generation: File::next_generation(), file, readers, id: None }).cast();
+            Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { generation: File::next_generation(), file, id: None }).cast();
         // SAFETY: alive while the test holds a reference.
         let refs = || unsafe { &*file }.refs.load(Ordering::Acquire);
         let read = |options| Request { source: file.cast_const().cast(), ..test_req(16, options) };
@@ -2345,8 +2320,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..LEN * 8).map(|i| (i * 7 + i / 4096) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let readers = readers::Readers::of(&file);
-        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { generation: File::next_generation(), file, readers, id: None });
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { generation: File::next_generation(), file, id: None });
         let file = file as usize; // shared by the threads; released at the end
         let scheduler = scheduler().unwrap();
         let staging = std::mem::replace(&mut scheduler.lock().staging, 2 * LEN as u64 + 1);

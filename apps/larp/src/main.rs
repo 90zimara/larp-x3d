@@ -28,7 +28,6 @@ mod run;
 mod shader;
 mod subrender;
 mod temporal_scale;
-mod tintfix;
 mod translate;
 mod weather;
 mod weather_pick;

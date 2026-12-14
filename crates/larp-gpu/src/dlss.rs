@@ -407,15 +407,6 @@ pub(crate) fn on() -> bool {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     crate::periodic_reset::reset_ran();
-    // `LARP_RR_FIXES=reset`: the G-buffer is made again, and a ray reconstruction failure of the
-    // old one is not this one's. Said when it forgives one (larp-frontier's 2026.12.09 RC7 says the
-    // same), so a run shows Ray Reconstruction coming back after a reset rather than staying off.
-    if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
-        crate::gbuffer::clear();
-        if RR_BROKEN.swap(false, Relaxed) {
-            tracing::info!("DLSS Ray Reconstruction: tried again after the title's frame reset (LARP_RR_FIXES=reset)");
-        }
-    }
     crate::gametaa::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
@@ -1229,7 +1220,7 @@ fn spare_fits(f: &Feature, ctx_flags: u32, render: [u32; 2], output: [u32; 2], a
     f.output == output
         && render[0] <= f.render[0]
         && render[1] <= f.render[1]
-        && crate::rrfixes::exposure_fits(f.auto_exposure, auto_exposure, crate::rrfixes::on(crate::rrfixes::Fix::Exposure))
+        && (f.auto_exposure || !auto_exposure)
         && f.rr == rr
         && f.ctx_flags == ctx_flags
 }
@@ -1457,12 +1448,6 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     };
     // The G-buffer is watched, and the guide decode pass made, only for ray
     // reconstruction.
-    if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
-        crate::gbuffer::clear();
-        if RR_BROKEN.swap(false, Relaxed) {
-            tracing::info!("DLSS Ray Reconstruction: tried again with the title's new upscaler context (LARP_RR_FIXES=reset)");
-        }
-    }
     crate::gbuffer::watch(ctx.rr);
     if ctx.rr {
         crate::rrdecode::prepare();
@@ -1496,10 +1481,6 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     }
     // SAFETY: made by `create_context`; the title destroys it once.
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
-    if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
-        crate::gbuffer::watch(false);
-        crate::gbuffer::clear();
-    }
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -2105,13 +2086,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 Err(why) => {
                     // An RR feature without guides is not evaluated: this
                     // frame keeps the last picture, the next ones go to
-                    // Super Resolution (`LARP_RR_FIXES=fallback`: only this
-                    // frame, PR #248).
-                    if crate::rrfixes::on(crate::rrfixes::Fix::Fallback) {
-                        rr_fell_back(Some(why));
-                    } else {
-                        rr_broke(why);
-                    }
+                    // Super Resolution.
+                    rr_broke(why);
                     state.after_foreign(list);
                     return;
                 }

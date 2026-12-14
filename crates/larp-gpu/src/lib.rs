@@ -94,7 +94,6 @@ mod fgresume;
 mod gbuffer;
 mod rrdecode;
 mod rrhold;
-mod rrfixes;
 mod rrspec;
 pub mod ffx;
 pub mod fsr;

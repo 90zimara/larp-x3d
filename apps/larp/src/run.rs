@@ -246,7 +246,6 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
-    crate::tintfix::install(&hash, image.base());
     // Hair in the sun's hair tile shadows at the title's own rt_local_shadows (larp-frontier issue #12;
     // LARP_HAIR_TILE_SHADOWS=off leaves it out): a byte-checked title patch.
     crate::hair::install(image.base(), image.info().size_of_image as usize);

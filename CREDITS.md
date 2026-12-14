@@ -132,9 +132,7 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
   decoded-result store written round under its cap with the index written aside and renamed over, and no growing
   under 20 GB free (ba9803b76, `DILIH_DSTORAGE_DISK_CACHE_GB`; into larp's `store.rs`, `LARP_DSTORAGE_CACHE_GB`),
   hits read straight into the destination (`LARP_DSTORAGE_HIT_DIRECT`) and the workers' stage timing
-  (`LARP_DSTORAGE_STAGES`, in `stats.rs`) (0d6870a78), and `same.rs` (`LARP_DSTORAGE_SAME`, 36749795e), which
-  DropItLikeItsHot took from readmet3xt-lab/foxhound's DSTORAGE_SAME switch (its 0433dc9, ad49c2d, d406463;
-  GPL-3.0).
+  (`LARP_DSTORAGE_STAGES`, in `stats.rs`) (0d6870a78).
 - DirectStorage's oldest batch first, costliest reads first, and one worker woken per read
   (`LARP_DSTORAGE_ORDER`, `LARP_DSTORAGE_WAKE`; `crates/larp-hle/src/modules/dstorage.rs`, with its tests):
   ported from DropItLikeItsHot d0150b1d7 (cherry-picked as its 49aacaa08), which took it from ReVIctory f49e421 by
@@ -420,8 +418,6 @@ From larpcity/larp v1.2.6-rc.1 (github.com/larpcity/larp, prerelease of 2026-12-
 
 From larpcity/larp v1.3.0 (github.com/larpcity/larp, release of 2026-12-09, and main to 2fb7dd361; GPL-3.0-or-later;
 branch `port/larpcity-130`, for 1.3), read from its source and ported by hand, adapted where larp-dilih differs:
-- #3951 by aptenstudio (Dr.Jumbled): `LARP_DSTORAGE_READERS` (`crates/larp-hle/src/modules/dstorage/readers.rs`, the
-  reopened handles and the drive's seek-penalty query, behind a switch here; its tests adapted);
 - #432 by Bruno Magalhães (co-author Pavan Rikhi), its last part: `LARP_UNSPILL_FALLBACK`
   (`crates/larp-shader/src/ir.rs` `unspill`, its two tests in `ir/tests.rs`); the rest of #432 was here already
   (VIctory 077f9da);
@@ -499,7 +495,6 @@ its author:
 - #2111 by scratchyone: `LARP_DLSS_CROP_PADDING` (`crates/larp-gpu/src/dlss.rs` `crop_grid_padding`).
 - #1774 by AntoanBG3: `crates/larp-gpu/src/copyback/readbacks.rs` `compare_seqlocked`, `begin_land`/`finish_land`/
   `finish_upload` (and its tests).
-- #553 by dot-mike: `LARP_TINT_FIX` (`apps/larp/src/tintfix.rs`; its empty-slot test made exact with `vpabsb`).
 - #2811 by cafeoh, tests by PoPoGH (#3112): the host's zero added to every user-data row of graphics stages on NVIDIA
   (`crates/larp-shader/src/emit/shader.rs` `USER_ZERO`, `lower.rs` `user_at`, tests in `emit/user_zero_tests.rs`;
   branch `fix/nvidia-user-data`). Adapted: the vendor from `set_host_vendor`, `LARP_NV_USER_ZERO=0` added.
@@ -636,10 +631,9 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
   it (`crates/larp-gpu/src/shader_replace.rs` `REBUILT_PQ_OUTPUT`, `LARP_HDR_PQ_REBUILD`; the shader a copy of our
   local `6c948c6e56430fb7.pixel.hdr.hlsl`, kept locally as the others); the HUD mask's Auto, off under FSR frame
   generation (`crates/larp-gpu/src/hudless.rs` `wanted`, `LARP_FG_HUDLESS=auto`; here it follows the generator
-  running, not the one chosen at the start); and the Ray Reconstruction retry's log line (`crates/larp-gpu/src/dlss.rs`
-  `resetting`, `create_context`, under `LARP_RR_FIXES=reset`). Its other fixes of that list were here already or do
+  running, not the one chosen at the start). Its other fixes of that list were here already or do
   not apply: the Ultra row's NaN guard and the three Ray Reconstruction fixes came with PR #248 from the same source
-  (`LARP_RT_Q3_NAN_GUARD`, `LARP_RR_FIXES`; global illumination Ultra is held at High, so players never reach the
+  (`LARP_RT_Q3_NAN_GUARD`; global illumination Ultra is held at High, so players never reach the
   Ultra row); the local shadows' boot guard (lamp shadows are Medium at least from the first settings apply, never
   off at boot); and the frame-rate-60 file (the launcher writes `frame_rate` at every Play, 60 by default, and
   `launch.ps1` gives `LARP_FRAME_RATE=60` while the file says default).
@@ -806,8 +800,7 @@ For 1.3 (branch `port/rain-rt-ultra`):
 - sov87, PR #248 (RicerBoy/DropItLikeItsHot, on 1.2.4.2; reference github.com/sov87/larp-rt-ultra and its
   `docs/IMPLEMENTATION_GUIDE.md`): the RT quality table's addresses and values (`crates/larp-game/src/hooks.rs`
   `RtClarity`, as in the PR), the Ultra QNaN guard, GI High+ and the clarity modes' values
-  (`crates/larp-hle/src/rt_clarity.rs`, after the PR's), `bvh_quality = ultra+`, the three DLSS Ray Reconstruction
-  fixes (`crates/larp-gpu/src/rrfixes.rs` and their places in `dlss.rs`, `gbuffer.rs`) and the full pool's warning
+  (`crates/larp-hle/src/rt_clarity.rs`, after the PR's), `bvh_quality = ultra+` and the full pool's warning
   (`rt.rs`); the reason global illumination Ultra is held at High. Ours: every part off unless asked, the checks of
   each address before writing, the restore of only what was changed, `gi_high_plus` apart from the clarity mode.
   Not ported: the launcher's Ultra+ preset and rows, the Transformer preset E default (`LARP_DLSS_RR_PRESET=e`

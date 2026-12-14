@@ -1639,12 +1639,11 @@ instead of the game running silent.
 
 ## larpcity/larp v1.3.0 ports (1.3)
 
-From larpcity/larp v1.3.0 and its main branch to 2fb7dd361 (GPL-3.0-or-later). The three switches are off by
+From larpcity/larp v1.3.0 and its main branch to 2fb7dd361 (GPL-3.0-or-later). The two switches are off by
 default, to be A/B tested; each is read once at start.
 
 | Switch | What it does |
 |---|---|
-| `LARP_DSTORAGE_READERS=1` | Every DirectStorage worker reads an archive through a handle of its own (reopened from the file's, kept for the next read), instead of all of them queuing on the file's one handle, which Windows serves one read at a time. Only on a drive that reports no seek penalty (an SSD); a hard disk, or a drive that does not answer, reads as before. Faster loading and streaming there (read time a request 0.54 to 0.12 ms on NVMe). |
 | `LARP_UNSPILL_FALLBACK=1` | Shader translation: when a program's scalar pairs parked in lanes that also hold other scalars cannot all get registers, they are moved one scalar at a time instead of the whole program being left with its lane spills. Only programs short of registers change; every shader is translated again once when it changes. |
 | `LARP_RT_INDEX_ALL_BLOCKS=1` | Ray tracing: the size of a mesh's packed index buffer is taken from all of its block records, not the first 4,096, so a very large mesh's indices are copied whole (before, the copy could end short and the build read past it). Those meshes' structures are built again once. |
 

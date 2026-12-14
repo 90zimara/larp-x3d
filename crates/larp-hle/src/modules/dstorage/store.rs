@@ -590,11 +590,6 @@ impl Key {
     fn hash(&self) -> u64 {
         fnv(&self.0)
     }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(bytes: [u8; KEY]) -> Key {
-        Key(bytes)
-    }
 }
 
 /// A request the store could serve or keep.
