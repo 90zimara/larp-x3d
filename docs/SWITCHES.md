@@ -1504,16 +1504,6 @@ against it); a run whose game gives another value than its console's warns once.
   the 8 pixel programs of the driver harness) 1,552 of 6,227 raw reads go (1,379 to the constant path) and the
   driver's code (RTX 5080, `GetCachedBlob`) is 5.6 % smaller, 8.8 % weighted by the programs' ms (`8bbcbda6` -16 %,
   `be6ce5d8` -9 %). Part of the shader cache's key: changing it translates every shader again.
-- `LARP_RELAY_PRIORITY=1` (off; 1.3): the thread that lands flights and frame generation's pacer run above normal
-  priority (SomeRandomGame).
-- `LARP_PRECISE_WAIT=1` (off; 1.3): the title's frame waits and frame generation's pacer sleep to 1.5 ms before
-  their time, then yield and spin (the pacer with its lock let go). Costs a core for up to 1.5 ms a wait
-  (SomeRandomGame).
-- `LARP_FG_PACE_SMOOTH=1` (off; 1.3): frame generation's step is 3/4 the last one and 1/4 the newest frame, each held
-  to 8-67 ms (default: half and half, 4-100 ms), and the frame time given to FSR held to 4-100 ms (SomeRandomGame).
-- `LARP_FUSED_COMPOSITE=1` (off; 1.3): where the base plane is stretched (not copied whole: not at 1440p native) and
-  one interface plane goes over it, both in one draw, with no HDR output, no letterbox and no 16:9 place of the
-  interface's own (`planes::fused`; SomeRandomGame). Saves a full-screen pass on the card.
 - `LARP_STAGED_FENCE=1` (off; 1.3): an ended staged view's slot (and a set's slots) go back, and their resources go,
   only once the submissions running then have finished, on top of the order of lists, which already waits for every
   list that may name them to have run. For a test where textures go missing (SomeRandomGame).

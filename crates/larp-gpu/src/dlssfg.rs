@@ -1569,18 +1569,11 @@ impl Presenting {
                 }
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    let base = (source, DXGI_FORMAT(pictures.made_for.2));
-                    let one = match pictures.over.as_slice() {
-                        [(plane, viewed)] => Some((plane, *viewed)),
-                        _ => None,
-                    };
-                    if whole || !one.is_some_and(|p| crate::planes::fused(host, list, &back, size, format, base, p)) {
-                        if !whole {
-                            crate::planes::record(host, list, &back, size, format, base.0, base.1, false);
-                        }
-                        for (plane, viewed) in &pictures.over {
-                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
-                        }
+                    if !whole {
+                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                    }
+                    for (plane, viewed) in &pictures.over {
+                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
                 }
                 if crate::overlay::shown() {
@@ -2078,14 +2071,8 @@ pub(crate) fn present(
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
-        if crate::perf_flags::fg_pace_smooth() {
-            // A quarter of the last step: one hitch moves the steps less (SomeRandomGame).
-            let step = p.step.clamp(Duration::from_millis(8), Duration::from_millis(67));
-            p.interval = (p.interval * 3 + step) / 4;
-        } else {
-            let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
-            p.interval = (p.interval + step) / 2;
-        }
+        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
+        p.interval = (p.interval + step) / 2;
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2181,10 +2168,7 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
-    let mut frame_ms = p.step.as_secs_f32() * 1000.0;
-    if crate::perf_flags::fg_pace_smooth() {
-        frame_ms = frame_ms.clamp(4.0, 100.0);
-    }
+    let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
@@ -3050,7 +3034,6 @@ fn pace_from_made() -> bool {
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
-    crate::perf_flags::raise_if_relay_priority();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
@@ -3086,15 +3069,8 @@ fn pacer() {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
-                const SPIN_LEAD: Duration = Duration::from_micros(1500);
-                if at > now && crate::perf_flags::precise_wait() && at - now <= SPIN_LEAD {
-                    // The last of the wait with the lock let go, so a present is never held (SomeRandomGame).
-                    drop(presenting);
-                    crate::perf_flags::precise_sleep(at - now);
-                    held(&PRESENTING)
-                } else if at > now {
-                    let lead = if crate::perf_flags::precise_wait() { SPIN_LEAD } else { Duration::ZERO };
-                    WAITING.wait_timeout(presenting, at - now - lead).unwrap_or_else(|e| e.into_inner()).0
+                if at > now {
+                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)

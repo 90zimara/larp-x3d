@@ -127,29 +127,10 @@ pub(crate) fn direct_copy_limit_bytes() -> u64 {
 
 // From NoneNameDev/SomeRandomGame (GPL-3.0-or-later), each off by default for A/B.
 
-/// `LARP_FUSED_COMPOSITE=1`: a stretched base plane and one interface plane in one draw (`crate::planes`).
-pub(crate) fn fused_composite() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_FUSED_COMPOSITE", "base plane and interface plane in one draw")
-}
-
 /// `LARP_HEAPFEED_COALESCE=1`: a fed heap upload right after the last one grows its copy (`crate::heapfeed`).
 pub(crate) fn heapfeed_coalesce() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_opt_in(&ON, "LARP_HEAPFEED_COALESCE", "adjacent fed heap uploads in one copy")
-}
-
-/// `LARP_FG_PACE_SMOOTH=1`: frame generation's interval 3/4 history, 1/4 the last step, held to 8-67 ms.
-pub(crate) fn fg_pace_smooth() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_FG_PACE_SMOOTH", "frame generation interval smoothed 75/25, 8-67 ms")
-}
-
-/// `LARP_PRECISE_WAIT=1`: frame waits and frame generation's pacer end by [`precise_sleep`] (to 1.5 ms
-/// short by the coarse wait, then [`wait_until`]; `LARP_SHORT_SPIN=0`: a 1.5 ms spin).
-pub(crate) fn precise_wait() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_PRECISE_WAIT", "frame waits sleep then spin the last 1.5 ms")
 }
 
 // From PR #272 (uwutaube, with the community authors named at each), each off by default for A/B.
@@ -169,19 +150,9 @@ pub(crate) fn big_card_copies() -> bool {
     env_opt_in(&ON, "LARP_BIG_CARD_COPIES", "more title copies and windows in the card's memory")
 }
 
-/// `LARP_RELAY_PRIORITY=1`: the thread that lands flights and frame generation's pacer above normal priority.
-pub(crate) fn raise_if_relay_priority() {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if env_opt_in(&ON, "LARP_RELAY_PRIORITY", "flight landing and frame pacing threads above normal") {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-        // SAFETY: a plain call on the calling thread.
-        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-    }
-}
-
-/// `LARP_SHORT_SPIN` (on; `=0` the waits as up to 1.2.4): the paced waits
-/// ([`precise_sleep`], the frame cap's) sleep to [`SHORT_TAIL`] short of
-/// their time and yield the processor for the rest ([`wait_until`]), instead
+/// `LARP_SHORT_SPIN` (on; `=0` the wait as up to 1.2.4): the frame cap's
+/// paced wait sleeps to [`SHORT_TAIL`] short of its time and yields the
+/// processor for the rest ([`wait_until`]), instead
 /// of spinning the last 1.5 ms: with frame generation that was a spin before
 /// every picture shown, a third of a processor at 240 a second, taken from
 /// the title's threads (its audio among them) on a busy CPU.
@@ -212,33 +183,6 @@ pub(crate) fn wait_until(due: std::time::Instant) {
     }
 }
 
-/// Sleeps until 1.5 ms before `dur` is up, yields to 0.25 ms before, then
-/// spins; with [`short_spin`], [`wait_until`].
-pub(crate) fn precise_sleep(dur: std::time::Duration) {
-    use std::time::{Duration, Instant};
-    const SPIN_LEAD: Duration = Duration::from_micros(1500);
-    const YIELD_LEAD: Duration = Duration::from_micros(250);
-    let target = Instant::now() + dur;
-    if short_spin() {
-        return wait_until(target);
-    }
-    if dur > SPIN_LEAD {
-        std::thread::sleep(dur - SPIN_LEAD);
-    }
-    while let Some(left) = target.checked_duration_since(Instant::now()) {
-        if left > YIELD_LEAD {
-            std::thread::yield_now();
-        } else {
-            std::hint::spin_loop();
-        }
-    }
-}
-
-/// [`precise_sleep`] with [`precise_wait`], else a plain sleep.
-pub(crate) fn frame_sleep(dur: std::time::Duration) {
-    if precise_wait() { precise_sleep(dur) } else { std::thread::sleep(dur) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{opt_in, parse_direct_copy_limit};
@@ -256,13 +200,6 @@ mod tests {
         assert!(std::time::Instant::now() >= due);
     }
 
-    #[test]
-    fn precise_sleep_waits_at_least_its_time() {
-        let d = std::time::Duration::from_millis(3);
-        let t = std::time::Instant::now();
-        super::precise_sleep(d);
-        assert!(t.elapsed() >= d);
-    }
     use std::ffi::OsStr;
 
     #[test]

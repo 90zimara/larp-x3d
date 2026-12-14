@@ -34,7 +34,6 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
-Texture2D<float4> over : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float exposure_mul;
@@ -104,16 +103,6 @@ float4 texel(Corner c) : SV_Target {
     }
     return col;
 }
-// (`LARP_FUSED_COMPOSITE`) An SDR base plane as `texel` draws it, and one interface plane blended over it.
-float4 composite(Corner c) : SV_Target {
-    float4 col = fetch(plane, c.uv);
-    if (exposure_mul != 1.0) {
-        float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
-        col.rgb = pow(saturate(lin), 1.0 / 2.2);
-    }
-    float4 ui = fetch(over, c.uv);
-    return ui + col * (1.0 - ui.a);
-}
 "#;
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
@@ -160,7 +149,7 @@ pub fn exposure_status() -> String {
     }
 }
 
-/// Views of planes, in a heap of ours used as a ring of pairs (`t0`, `t1`):
+/// Views of planes, in a heap of ours used as a ring of pairs (`t0`, and a `t1` no shader reads now):
 /// a pair lasts until its list has run, and a present records one for each
 /// draw.
 const VIEWS: u32 = 128;
@@ -178,13 +167,11 @@ struct Pass {
     made: Mutex<Vec<(i32, Mode, Option<ID3D12PipelineState>)>>,
 }
 
-/// How a plane is drawn: in place of what is there, blended over it, or a
-/// base and an interface plane in one draw ([`fused`]).
+/// How a plane is drawn: in place of what is there, or blended over it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Copy,
     Blend,
-    Fused,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -301,8 +288,7 @@ impl Pass {
         use windows::core::s;
         let blend = mode == Mode::Blend;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let entry = if mode == Mode::Fused { s!("composite") } else { s!("texel") };
-        let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -500,79 +486,6 @@ fn draw(
     true
 }
 
-/// `LARP_FUSED_COMPOSITE=1` (off by default; after NoneNameDev/SomeRandomGame,
-/// GPL-3.0-or-later): `base` stretched over all of `back` and `plane` blended
-/// over it in one draw, as [`record`] of each would leave it, where they cover
-/// the same place: no HDR output, no letterbox, the interface plane not put in
-/// a 16:9 place of its own. False, with nothing recorded, otherwise: the
-/// caller draws them one by one. Saves a full-screen pass where the base is
-/// drawn (not copied whole).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn fused(
-    host: &crate::host::Host,
-    list: &ID3D12GraphicsCommandList,
-    back: &ID3D12Resource,
-    size: [u32; 2],
-    format: DXGI_FORMAT,
-    base: (&ID3D12Resource, DXGI_FORMAT),
-    plane: (&ID3D12Resource, DXGI_FORMAT),
-) -> bool {
-    if !crate::perf_flags::fused_composite() || crate::hdr::hdr_active() || aspect_viewport(size).is_some() {
-        return false;
-    }
-    // SAFETY: a plain query of a live texture.
-    let source = unsafe { plane.0.GetDesc() };
-    let own_place = !crate::hud_layout::active()
-        && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]))
-        && source.Height > 0
-        && source.Width * 9 == u64::from(source.Height) * 16
-        && u64::from(size[0]) * 9 != u64::from(size[1]) * 16;
-    if own_place {
-        return false;
-    }
-    let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, Mode::Fused) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % (VIEWS / 2) * 2;
-    let view = |format| D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: format,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
-    };
-    let cpu = |n: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + n) * pass.step) as usize };
-    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let target = host.rtv(0, Some(back), None);
-    // SAFETY: an open list; a pair of slots of our heap; live resources and
-    // objects (the pass's own live as long as the process).
-    unsafe {
-        host.device.CreateShaderResourceView(base.0, Some(&view(base.1)), cpu(0));
-        crate::shows::wrote(cpu(0), Some(base.0), "as a fused pass's view of the base plane");
-        host.device.CreateShaderResourceView(plane.0, Some(&view(plane.1)), cpu(1));
-        crate::shows::wrote(cpu(1), Some(plane.0), "as a fused pass's view of the interface plane");
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        list.SetGraphicsRootSignature(&pass.root);
-        list.SetPipelineState(&pipeline);
-        list.SetGraphicsRootDescriptorTable(0, gpu);
-        let constants = [exposure_ev().exp2().to_bits(), crate::hdr::paper_white().to_bits(), area_filter()];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        }]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
-        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-        list.DrawInstanced(3, 1, 0, 0);
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,6 +649,5 @@ mod tests {
         use windows::core::s;
         assert!(crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).is_ok());
         assert!(crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).is_ok());
-        assert!(crate::host::compile(SOURCE, s!("composite"), s!("ps_5_1")).is_ok());
     }
 }

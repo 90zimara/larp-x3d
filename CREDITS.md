@@ -728,10 +728,9 @@ From NoneNameDev/SomeRandomGame (github.com/NoneNameDev/SomeRandomGame, GPL-3.0-
 v3 text, its README says "or later"; by Nikz, a fork of larp with a launcher), reviewed at fe70f62 for 1.3 (branch
 `port/srg`), fitted to larp-dilih: the fed graphics heap's lead lines for typed views in its first lines
 (`LARP_FED_LEAD`, on; `crates/larp-gpu/src/fedlead.rs`, `shadow.rs` `on_element`/`fed_copy`, `Host::uav_buffer_in_heap`),
-and off by default: the base and interface planes in one draw (`LARP_FUSED_COMPOSITE`; `planes.rs` `fused`), the
+and off by default: the
 declared ranges by map (`crates/larp-gpu/src/host/lean.rs`, now in `LARP_LAZY_TOUCH`'s gathering only), adjacent fed heap uploads in one copy
-(`LARP_HEAPFEED_COALESCE`; `heapfeed.rs` `Feed::queue`, `staging.rs` `try_extend`), the 75/25 frame generation interval and the sleep-then-spin waits
-(`LARP_FG_PACE_SMOOTH`, `LARP_PRECISE_WAIT`; `dlssfg.rs`, `frame.rs`, `perf_flags.rs`), the relay and pacer threads above normal (`LARP_RELAY_PRIORITY`; its c96c663), staged
+(`LARP_HEAPFEED_COALESCE`; `heapfeed.rs` `Feed::queue`, `staging.rs` `try_extend`), staged
 view slots back after the running submissions (`LARP_STAGED_FENCE`; `descriptor/stage.rs`); and, always on, no vector
 per list for the submission's backs and writes and no move of the retired list when nothing finished (`host.rs`). Reviewed
 again for 1.3 (branch `perf/srg2`), on by default: a finer texture level shown only once its copy ran on the card

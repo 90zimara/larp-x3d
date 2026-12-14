@@ -6019,7 +6019,6 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
-    crate::perf_flags::raise_if_relay_priority();
     let Some(host) = host() else {
         return;
     };

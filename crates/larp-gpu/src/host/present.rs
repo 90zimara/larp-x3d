@@ -191,14 +191,11 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 let size = [width, height];
-                let one = (over.len() == 1).then(|| (&over[0].0.texture, over[0].1));
-                if whole || !one.is_some_and(|p| crate::planes::fused(self, list, &back, size, format, (texture, format), p)) {
-                    if !whole {
-                        crate::planes::record(self, list, &back, size, format, texture, format, false);
-                    }
-                    for plane in &over {
-                        crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
-                    }
+                if !whole {
+                    crate::planes::record(self, list, &back, size, format, texture, format, false);
+                }
+                for plane in &over {
+                    crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
             let capture = crate::capture::wanted(frame)

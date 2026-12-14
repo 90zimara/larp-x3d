@@ -283,10 +283,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        crate::perf_flags::frame_sleep(limit);
+        std::thread::sleep(limit);
         TIMEOUT
     } else {
-        crate::perf_flags::frame_sleep(wait);
+        std::thread::sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if let Some(target) = target {
             *last_begin() = Some(even_begin(target, Instant::now()));
