@@ -140,15 +140,6 @@ pub struct Connection {
     process: u32,
     chunk: usize,
     state: Mutex<State>,
-    /// `LARP_APU_WORKERS=1`: the commands run on threads of ours ([`workers`]); `state` is then unused.
-    pool: Option<workers::Pool>,
-}
-
-mod workers;
-
-/// The decoder workers' line for the audio minute line (`LARP_APU_WORKERS`).
-pub(crate) fn workers_line() -> Option<String> {
-    workers::take_line()
 }
 
 struct State {
@@ -177,16 +168,6 @@ pub extern "system" fn XApuConnect(
     input: *const ConnectInput,
     output: *mut ConnectOutput,
     handle: *mut *mut Connection,
-) -> HRESULT {
-    connect(input, output, handle, workers::on())
-}
-
-/// [`XApuConnect`], with the commands run on threads of ours if `workers` (`LARP_APU_WORKERS`).
-fn connect(
-    input: *const ConnectInput,
-    output: *mut ConnectOutput,
-    handle: *mut *mut Connection,
-    workers: bool,
 ) -> HRESULT {
     if input.is_null() || output.is_null() || handle.is_null() {
         return E_INVALIDARG;
@@ -255,12 +236,8 @@ fn connect(
             scratch: Vec::new(),
             spare: Vec::new(),
         }),
-        pool: workers.then(|| workers::Pool::new(streams, input.commands_per_stream as usize)),
     });
     let raw = Box::into_raw(connection);
-    if workers {
-        workers::Pool::start(raw);
-    }
     // SAFETY: checked non-null.
     unsafe {
         output.write(ConnectOutput {
@@ -275,11 +252,6 @@ fn connect(
 pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     if handle.is_null() {
         return E_INVALIDARG;
-    }
-    // (`LARP_APU_WORKERS`) Its workers end first.
-    // SAFETY: a connection from `XApuConnect`.
-    if let Some(pool) = &unsafe { &*handle }.pool {
-        pool.stop();
     }
     // SAFETY: made by `XApuConnect`; disconnected once.
     let connection = unsafe { Box::from_raw(handle) };
@@ -302,9 +274,6 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
-    if let Some(pool) = &connection.pool {
-        return pool.enqueue(connection.per_stream, command, id, total);
-    }
     let mut state = lock(connection);
     let stream = id.stream as usize;
     if stream >= state.streams.len() {
@@ -720,9 +689,6 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     }
     // SAFETY: a connection from `XApuConnect`.
     let connection = unsafe { &*handle };
-    if let Some(pool) = &connection.pool {
-        return pool.dequeue(connection, out);
-    }
     let mut state = lock(connection);
     let Some(result) = state.results.pop_front() else {
         return PENDING_RESULTS;
@@ -741,9 +707,6 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
     }
     // SAFETY: a connection from `XApuConnect`.
     let connection = unsafe { &*handle };
-    if let Some(pool) = &connection.pool {
-        return pool.result_count(total);
-    }
     let state = lock(connection);
     if !total.is_null() {
         // SAFETY: optional out parameter.
@@ -771,7 +734,7 @@ mod tests {
     use super::*;
     use opus_pure::{Application, OpusEncoder};
 
-    pub(super) fn id(kind: u32, stream: u32) -> CommandId {
+    fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {
             kind,
             stream,
@@ -819,15 +782,6 @@ mod tests {
         (handle, output.memory.cast())
     }
 
-    /// [`connect`], with the commands on workers or not whatever `LARP_APU_WORKERS` says.
-    pub(super) fn connect_workers(process: u32, chunk: u32, options: u32, workers: bool) -> (*mut Connection, *mut u8) {
-        let input = ConnectInput { process, streams: 2, commands_per_stream: 4, memory: 0x4_0000, frames_per_output: chunk, options };
-        let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
-        let mut handle = std::ptr::null_mut();
-        assert_eq!(super::connect(&input, &mut output, &mut handle, workers), S_OK);
-        (handle, output.memory.cast())
-    }
-
     fn run(handle: *mut Connection, command: *const CommandId) -> ApuResult {
         assert_eq!(XApuEnqueueCommand(handle, command, std::ptr::null_mut()), S_OK);
         let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
@@ -836,7 +790,7 @@ mod tests {
         unsafe { result.assume_init() }
     }
 
-    pub(super) fn activate(stream: u32, channels: u32, pitch: f32) -> Activate {
+    fn activate(stream: u32, channels: u32, pitch: f32) -> Activate {
         Activate {
             id: id(ACTIVATE, stream),
             channels,
@@ -1266,6 +1220,81 @@ mod tests {
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
+    }
+
+    /// Commands queued in a batch for two streams give their results in the order they were
+    /// queued, and a stream's commands run in their order (its second output goes on from its
+    /// first). (Dan's Nerr fork's batched-commands test, on the decoder as it runs.)
+    #[test]
+    fn batched_commands_give_their_results_in_order() {
+        let (handle, base) = connect(CONVERT_PCM, 256, 0);
+        let frames = 300usize;
+        let samples: Vec<f32> = (0..frames).flat_map(|i| [i as f32, -(i as f32)]).collect();
+        // SAFETY: inside the connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(samples.as_ptr().cast::<u8>(), base, samples.len() * 4) };
+        let process = |stream: u32| Process {
+            id: id(PROCESS, stream),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: frames as u32,
+            input_length: (samples.len() * 4) as u32,
+            input: base,
+            output_length: 256 * 2 * 4,
+            output: base.wrapping_add(0x1_0000 * (1 + stream as usize)),
+        };
+        let queue = |command: *const CommandId| {
+            assert_eq!(XApuEnqueueCommand(handle, command, std::ptr::null_mut()), S_OK);
+        };
+        let (a0, a1) = (activate(0, 2, 1.0), activate(1, 2, 1.0));
+        let (p0, p1) = (process(0), process(1));
+        queue((&raw const a0).cast());
+        queue((&raw const a1).cast());
+        for _ in 0..2 {
+            queue((&raw const p0).cast());
+            queue((&raw const p1).cast());
+        }
+        assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 6);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+            assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+            // SAFETY: written above.
+            let r = unsafe { result.assume_init() };
+            let (kind, stream, error, given, data) = (r.id.kind, r.id.stream, r.error, r.frames, r.state_data);
+            assert_eq!(error, S_OK);
+            seen.push((kind, stream, given, data & 0xffff));
+        }
+        // 300 frames in: 299 converted, 256 given; then 300 more: 343 there, 256 given.
+        let expected = [
+            (ACTIVATE, 0, 0, 0),
+            (ACTIVATE, 1, 0, 0),
+            (PROCESS, 0, 256, 43),
+            (PROCESS, 1, 256, 43),
+            (PROCESS, 0, 256, 87),
+            (PROCESS, 1, 256, 87),
+        ];
+        assert_eq!(seen, expected);
+        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), PENDING_RESULTS);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    /// A stream's queue is full at the connection's commands per stream; a dequeue frees a place.
+    #[test]
+    fn a_full_queue_is_refused_until_a_dequeue() {
+        let (handle, _) = connect(CONVERT_PCM, 256, 0);
+        let notify = id(NOTIFY, 1);
+        for _ in 0..4 {
+            assert_eq!(XApuEnqueueCommand(handle, (&raw const notify).cast(), std::ptr::null_mut()), S_OK);
+        }
+        assert_eq!(XApuEnqueueCommand(handle, (&raw const notify).cast(), std::ptr::null_mut()), QUEUE_FULL);
+        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+        assert_eq!(XApuEnqueueCommand(handle, (&raw const notify).cast(), std::ptr::null_mut()), S_OK);
+        let bad = id(PROCESS, 9);
+        assert_eq!(XApuEnqueueCommand(handle, (&raw const bad).cast(), std::ptr::null_mut()), INVALID_STREAM);
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }
 

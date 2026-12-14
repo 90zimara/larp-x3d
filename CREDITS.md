@@ -866,12 +866,10 @@ For 1.3 (branch `port/rain-rt-ultra`):
 
 For 1.3 (branch `port/nerr-audio`):
 - Dan's Nerr fork (github.com/larp-dan/nerr-fork, commit eb8337b "fix: audio crackle when many sounds play at once",
-  GPL-3.0-or-later), fitted to larp-dilih's audio and off by default: the audio decoder's worker threads
-  (`LARP_APU_WORKERS`; `crates/larp-hle/src/modules/apu/workers.rs`, its batched-commands test), the DSP's convolution
-  thread (`LARP_DSP_THREAD`; `crates/larp-hle/src/modules/dsp/thread.rs`). Ours: the switches, the unchanged paths
-  when unset, the queue-full and threaded-reverb tests. Not ported: its converter rewrite without per-packet vectors,
-  its hand-over and title-thread cadence counters (the minute line's gap counts here cover the latter) and mimalloc
-  (it changed neither the crackle nor the frame times).
+  GPL-3.0-or-later): its batched-commands test (`batched_commands_give_their_results_in_order` in
+  `crates/larp-hle/src/modules/apu.rs`). Ours: the queue-full test. Not ported: its converter rewrite without
+  per-packet vectors, its hand-over and title-thread cadence counters (the minute line's gap counts here cover the
+  latter) and mimalloc (it changed neither the crackle nor the frame times).
 
 For 1.3 (branch `port/nerr-r5`):
 - Dan's Nerr fork (github.com/larp-dan/nerr-fork, commit ec2f05e "perf: the index-picked view pass looks up the

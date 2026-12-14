@@ -553,16 +553,6 @@ fn raise_for_audio() -> &'static str {
     "normal"
 }
 
-/// What a thread of ours that does the console's audio hardware's work begins with
-/// (`LARP_APU_WORKERS`' and `LARP_DSP_THREAD`'s; the XMA decoder's does the same): the
-/// console's floating point mode, and the audio priority unless `LARP_AUDIO_PRIORITY=0`.
-/// What its priority is.
-pub(super) fn audio_worker_start() -> &'static str {
-    // Fading voices decode to denormal floats otherwise (`LARP_DENORMALS=flush`).
-    super::placement::console_float_mode();
-    if tuning().priority { raise_for_audio() } else { "normal (LARP_AUDIO_PRIORITY=0)" }
-}
-
 /// The calling thread joins the "Pro Audio" multimedia class (MMCSS): whether it did.
 #[cfg(windows)]
 fn pro_audio() -> bool {
@@ -1037,12 +1027,6 @@ fn minute_line() {
         tracing::warn!("{line}");
     } else {
         tracing::info!("{line}");
-    }
-    if let Some(line) = super::apu::workers_line() {
-        tracing::info!("audio decoder workers (LARP_APU_WORKERS), last minute: {line}");
-    }
-    if let Some(line) = super::dsp::thread_line() {
-        tracing::info!("audio DSP thread (LARP_DSP_THREAD), last minute: {line}");
     }
 }
 

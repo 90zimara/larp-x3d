@@ -101,17 +101,6 @@ pub struct Stream {
     /// output is whole before `completed` says so.
     submit: Mutex<Submit>,
     status: Box<Status>,
-    /// (`LARP_DSP_THREAD`) A convolution computed by [`thread`]; fixed at activation.
-    threaded: bool,
-    /// (`LARP_DSP_THREAD`) Its commands handed to [`thread`] and not yet completed.
-    pending: AtomicU32,
-}
-
-mod thread;
-
-/// The DSP thread's line for the audio minute line (`LARP_DSP_THREAD`).
-pub(crate) fn thread_line() -> Option<String> {
-    thread::take_line()
 }
 
 /// CPU convolution of mono 1024-frame blocks with a partitioned
@@ -464,7 +453,6 @@ pub extern "system" fn XDspActivate(
     };
     let partitions = conv.as_ref().map_or(0, |c| c.partitions() as u32);
     PARTITIONS.fetch_add(partitions, Ordering::Relaxed);
-    let threaded = conv.is_some() && thread::on();
     {
         static SAID: AtomicU32 = AtomicU32::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
@@ -493,8 +481,6 @@ pub extern "system" fn XDspActivate(
             reserved: AtomicU32::new(0),
             result: AtomicI32::new(S_OK),
         }),
-        threaded,
-        pending: AtomicU32::new(0),
     });
     let raw = Box::into_raw(new);
     // SAFETY: checked non-null; `raw` lives until `XDspDeactivate`, and the
@@ -509,11 +495,6 @@ pub extern "system" fn XDspActivate(
 pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
-    }
-    // (`LARP_DSP_THREAD`) Its commands on their way are completed first.
-    // SAFETY: a stream from `XDspActivate`, not yet deactivated.
-    if unsafe { &*stream }.threaded {
-        thread::settle(unsafe { &*stream });
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
@@ -544,16 +525,6 @@ pub extern "system" fn XDspSubmitCommand(
     let next = submit.last.wrapping_add(1);
     submit.last = next;
     stream.status.submitted.store(next, Ordering::Release);
-    // (`LARP_DSP_THREAD`) A convolution goes to the DSP thread, which completes its ticket.
-    if stream.threaded && thread::hand(stream, command, next) {
-        drop(submit);
-        super::audio::count::DSP.add(at);
-        if !ticket.is_null() {
-            // SAFETY: optional out parameter.
-            unsafe { ticket.write(next) };
-        }
-        return S_OK;
-    }
     if !command.output.is_null() {
         if let (Some(c), false) = (submit.conv.as_mut(), command.input.is_null()) {
             // SAFETY: the title's input and output buffers each hold one
@@ -634,62 +605,6 @@ mod tests {
         assert_eq!(XDspSubmitCommand(stream, &command, std::ptr::null_mut()), S_OK);
         assert!(output.iter().any(|&s| s.abs() > 0.1), "the reverb was not computed");
         assert_eq!(XDspDeactivate(stream), S_OK);
-        assert_eq!(XDspDisconnect(dsp), S_OK);
-    }
-
-    /// (`LARP_DSP_THREAD`) The DSP thread writes the same output as a submission computing it
-    /// where it is made, completes the tickets in order, and a deactivation waits for a
-    /// convolution on its way, which writes the title's buffer.
-    #[test]
-    fn a_threaded_convolution_matches_one_computed_where_submitted() {
-        let mut base = vec![0u8; 0x10_0000];
-        let mut dsp = std::ptr::null_mut();
-        assert_eq!(
-            XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 4, 2, &mut dsp),
-            S_OK
-        );
-        let ir: Vec<f32> = (0..2 * conv::BLOCK).flat_map(|k| [(((k * 7919) % 97) as f32 / 97.0 - 0.5) * 0.01, 0.0]).collect();
-        let desc = StreamDesc {
-            kind: CONVOLUTION,
-            options: 0,
-            frames: conv::BLOCK as u32,
-            channels: 1,
-            ir_floats: ir.len() as u32,
-            ir: ir.as_ptr(),
-        };
-        let activate = |threaded: bool| {
-            let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
-            assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
-            // SAFETY: just activated, nothing submitted yet.
-            unsafe { (*stream).threaded = threaded };
-            (status, stream)
-        };
-        let ((_, inline), (status, threaded)) = (activate(false), activate(true));
-        let blocks: Vec<Vec<f32>> =
-            (0..6).map(|b| (0..conv::BLOCK).map(|i| ((i * 31 + b * 17) % 101) as f32 / 101.0 - 0.5).collect()).collect();
-        // SAFETY: the status lives until the stream is deactivated below.
-        let completed = unsafe { &(*status).completed };
-        for block in &blocks {
-            let mut want = vec![0f32; conv::BLOCK];
-            let mut got = vec![0f32; conv::BLOCK];
-            let command = |output: &mut Vec<f32>| Command { gains: [0.7, 0.9], input: block.as_ptr(), output: output.as_mut_ptr(), reserved: 0 };
-            assert_eq!(XDspSubmitCommand(inline, &command(&mut want), std::ptr::null_mut()), S_OK);
-            let mut ticket = 0;
-            assert_eq!(XDspSubmitCommand(threaded, &command(&mut got), &mut ticket), S_OK);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while completed.load(Ordering::Acquire) != ticket {
-                assert!(std::time::Instant::now() < deadline, "the convolution was not completed");
-                std::thread::yield_now();
-            }
-            assert_eq!(want, got, "the same output as computed where submitted");
-        }
-        // (Not a number until written.)
-        let mut last = vec![f32::NAN; conv::BLOCK];
-        let command = Command { gains: [1.0, 1.0], input: blocks[0].as_ptr(), output: last.as_mut_ptr(), reserved: 0 };
-        assert_eq!(XDspSubmitCommand(threaded, &command, std::ptr::null_mut()), S_OK);
-        assert_eq!(XDspDeactivate(threaded), S_OK);
-        assert!(last.iter().all(|s| s.is_finite()), "deactivated before its last block was written");
-        assert_eq!(XDspDeactivate(inline), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 

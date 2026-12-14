@@ -1031,24 +1031,6 @@ heard as crackle). Always on, no switch. The first DSP activation lines log
 where the response sits in each partition's transform (`layout`,
 `late_share`).
 
-Crackle when many sounds play at once (1.3; Dan's Nerr fork): the console
-decodes Opus and computes the reverb on its audio hardware, beside the
-title's processors; here they ran on the title's own audio thread (Dan
-sampled it at 78 % of a processor, a third of it Opus and a seventh the
-reverb, its passes late). Two switches, both off by default, for A/B (try
-both together first):
-`LARP_APU_WORKERS=1` runs the audio decoder's commands (Opus decoding and
-the sample-rate converter) on three threads of ours per connection, a
-stream's in their order, the results in the order queued; a dequeue whose
-command no thread has begun runs it itself, and one a thread is at waits
-for it. `LARP_DSP_THREAD=1` computes the reverb's convolutions on a thread
-of ours (the submission copies the input block; the ticket completes when
-the output is written; a deactivation waits for the stream's blocks on
-their way). With them on, the minute line is followed by "audio decoder workers" (results there,
-run by the dequeue, waited for) and "audio DSP thread" (submission to
-completion, against a 21.3 ms block) lines; the minute line's Opus and DSP
-times on the title's threads should drop.
-
 ## Textures and culling (DILIH ports)
 
 Two of DropItLikeItsHot's picture fixes, for black textures and objects
