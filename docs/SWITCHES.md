@@ -1109,25 +1109,6 @@ start); with a switch unset the old path runs as before. Turn one on for an A/B 
 | `LARP_NAN_COUNT=1` | Translated programs count their colour exports and image stores of floats that hold a NaN, per program (two counters each in a buffer of ours at root UAV `u247 space1`, picked by two parts of the program's hash; a program's count is the smaller, so a shared counter does not blame the wrong program); every 5 s a `NaN count` line names the programs with the most NaN stores a frame (hash, stage and the name in its container) and the `LARP_NAN_SCRUB=` value for them. Slower while on (diagnostics). In the shader cache key. `emit/lower/nancount.rs`, `crates/larp-gpu/src/nancount.rs` |
 | `LARP_NAN_SCRUB=<hash or name>[,...]` or `auto` | In the named programs (16 hex digits: a program's hash; else a part of its name; `auto`: `CS_ScreenSpaceBentConesCheckerboard` and `PS_Trail_Static_Geo`, the earlier runtime's two: about 16,800 NaNs a frame from the bent cones pass, dark smudges, and black specks from trail decals), a NaN is stopped where a float operation makes it: a multiply-add gives its addend, other NaN-making operations 0, an image store 0.5. Numbers and infinities are untouched. In the shader cache key. `emit/lower/nancount.rs` |
 
-## Ray-tracing build flags
-
-Off by default (dev, for measuring). `LARP_RT_FAST_TRACE` builds the host's
-acceleration structures with `PREFER_FAST_TRACE` in place of the title's
-`PREFER_FAST_BUILD`; `ALLOW_UPDATE`, `ALLOW_COMPACTION` and `MINIMIZE_MEMORY`
-stay as the title asked, and the prebuild sizes the title is told take the same flags.
-
-| `LARP_RT_FAST_TRACE` | Builds that get `PREFER_FAST_TRACE` |
-|---|---|
-| `0` (default) | none: the title's flags |
-| `1` | top levels, and bottom levels built without `ALLOW_UPDATE` (never refitted) |
-| `2` | every build, updates included |
-| `3` | as 1, and `PREFER_FAST_BUILD` on bottom levels built with `ALLOW_UPDATE` (PR #272; on the breaking list: ignored unless `LARP_DEV=1`) |
-| `4` | `PREFER_FAST_BUILD` on every build (PR #272; on the breaking list: ignored unless `LARP_DEV=1`) |
-
-The mode is logged once; the RT report line of a diagnostics build
-(`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
-counts the builds it changed a frame.
-
 ## Ray-tracing tuning (PR #248 and #282, test switches, 1.3)
 
 sov87's tuning of the game's reflection and global illumination (GI) settings, in PR #282's form (Ultra RT 2.0).
@@ -1265,7 +1246,6 @@ a `larp run` option asks. The nearest safe or sensible value runs instead and th
 |---|---|---|---|---|
 | `LARP_AMD_GLASS_PREPASS` | `1` | AMD cards: amdxc64 crashes compiling the breakable-glass prepass | c4d9f9c4f | ignored unless `LARP_DEV=1` |
 | `LARP_NO_SCREEN_GRADIENT` (the launcher's Screen gradient Off) | `1` | the sky: blocks around the sun for some players | #203 | ignored unless `LARP_DEV=1`; the launcher row is held On |
-| `LARP_RT_FAST_TRACE` | `3`, `4` | reflections: PREFER_FAST_BUILD on bottom levels gives possibly blocky reflections | BLAS FAST_BUILD, run AO177 | ignored unless `LARP_DEV=1` |
 | `rt_clarity` (`LARP_RT_CLARITY`) | `rr_passthrough` | reflections: the game's reflection denoiser off feeds raw one-sample noise into Ray Reconstruction and frame generation (grain, smearing in motion) | PR #282 (sov87) | off unless `LARP_DEV=1` |
 
 `LARP_NVIDIA_SHADOW_REPLACE=1` (off; the hand-written replacement of `CS_ShadowRenderTiledCascades`, 191ecaed66eea3b1,
@@ -1767,8 +1747,7 @@ and the PR's defaults that turned switches on (`LARP_VRS`, which lowers the shad
 | `LARP_FILES_FAST_DRIVES=0` | On by default since 1.3 (`=0` turns it off). A game path on a drive letter nothing mounted is passed on without taking the drives' lock or converting it (RussianSanta12, #1952). |
 | `LARP_DEFER_UNUSED_COMPUTE=1` | The PR's `LARP_PIPELINE_TIERS` is the same change as PR #261, already in 1.3, so it is not a switch of its own: `LARP_DEFER_UNUSED_COMPUTE=1` makes the compute pipelines no earlier run dispatched with in the background after the hold, and the listed pipelines are always queued largest first (a cold first start went from 13.0 to 8.4 min in the PR). 1.3's worker tiers (menu, play, `LARP_PLAY_COMPILERS`) set the worker count. `LARP_PSO_CSV=<file>`: one row per program from the offline `larp translate --pipelines`. |
 
-Also from the PR: modes `3` and `4` of `LARP_RT_FAST_TRACE` (on the breaking list) and the post-build barrier of
-`LARP_RT_NARROW_BARRIERS` (both above). On by default, as fixes with nothing to choose: paths on `\\?\` and UNC roots
+Also from the PR: the post-build barrier of `LARP_RT_NARROW_BARRIERS` (above). On by default, as fixes with nothing to choose: paths on `\\?\` and UNC roots
 and drive-root mounts translated correctly (#1952); a destroyed descriptor heap's cached views go with it (#1836); a
 slot given back keeps a new owner's resource (#1735); the diagnostics allocator's realloc race (#2537); host lists'
 ray-tracing, mesh, depth-bounds, resolve and shading-rate calls without a QueryInterface each time.

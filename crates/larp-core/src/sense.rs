@@ -134,13 +134,6 @@ pub const BREAKING: &[Breaking] = &[
         breaks: "the sky: blocks around the sun for some players",
         evidence: "#203",
     },
-    // Modes 3 and 4 (uwutaube's PR #272): PREFER_FAST_BUILD on bottom levels. 1 and 2 (fast trace) pass.
-    Breaking {
-        name: "LARP_RT_FAST_TRACE",
-        bad: &["3", "4"],
-        breaks: "reflections: PREFER_FAST_BUILD on bottom levels gives possibly blocky reflections",
-        evidence: "BLAS FAST_BUILD, run AO177 (2026-12-03)",
-    },
 ];
 
 /// Whether `value` of switch `b` is one that breaks.
@@ -289,12 +282,7 @@ mod tests {
         assert!(names(&[("LARP_NO_SCREEN_GRADIENT", "0")]).is_empty());
         // Any on word of a plain switch.
         assert_eq!(names(&[("LARP_CVV", "on")]), ["LARP_CVV"]);
-        assert!(names(&[("LARP_CVV", "0"), ("LARP_CVV", "off"), ("LARP_RT_FAST_TRACE", "1")]).is_empty());
-        // A mode of a switch: fast trace passes, fast build is held back.
-        assert!(names(&[("LARP_RT_FAST_TRACE", "2")]).is_empty());
-        assert!(names(&[("LARP_RT_FAST_TRACE", "0")]).is_empty());
-        assert_eq!(names(&[("LARP_RT_FAST_TRACE", "3")]), ["LARP_RT_FAST_TRACE"]);
-        assert_eq!(names(&[("LARP_RT_FAST_TRACE", " 4 ")]), ["LARP_RT_FAST_TRACE"]);
+        assert!(names(&[("LARP_CVV", "0"), ("LARP_CVV", "off")]).is_empty());
         assert!(names(&[]).is_empty());
     }
 

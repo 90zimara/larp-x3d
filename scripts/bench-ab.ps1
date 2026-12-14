@@ -58,9 +58,9 @@ JPEG beside the logs.
 
 From uwutaube's PR #272 (public repo); adapted for 1.3: the arms below price PR #272's switches
 (all off by default) against the build as it ships, and leave out everything ruled out
-(LARP_VRS lowers the shading rate; LARP_RT_FAST_TRACE 3/4 and the shader clamp switches are on
-the breaking list). A switch that changes translated shaders (LARP_DXIL_EXACT, LARP_F16_NATIVE,
-LARP_MINMAX_NONZERO, LARP_BFE_NATIVE) translates every shader again on its first run: warm the
+(LARP_VRS lowers the shading rate; the shader clamp switches are on the breaking list;
+LARP_RT_FAST_TRACE was measured and dropped). A switch that changes translated shaders
+(LARP_DXIL_EXACT, LARP_F16_NATIVE, LARP_MINMAX_NONZERO, LARP_BFE_NATIVE) translates every shader again on its first run: warm the
 cache for each arm before a measured series.
 
 Safety: the play folder's data folder is never given to the game: each run gets a fresh copy of a snapshot
@@ -146,7 +146,6 @@ $Shader = @{
     LARP_BFE_NATIVE     = '1'
 }
 $Rt = @{
-    LARP_RT_FAST_TRACE       = '2'
     LARP_RT_TOP_BATCH        = '1'
     LARP_RT_NARROW_BARRIERS  = '1'
     LARP_RT_FEWER_BARRIERS   = '1'
