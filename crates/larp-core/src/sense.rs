@@ -134,19 +134,6 @@ pub const BREAKING: &[Breaking] = &[
         breaks: "the sky: blocks around the sun for some players",
         evidence: "#203",
     },
-    // Not in 1.2.4 (perf/shader-overhead, d39461caf); here so they are held back the day they land.
-    Breaking {
-        name: "LARP_SHIFT_CLAMP",
-        bad: &[],
-        breaks: "the card: device removed at load",
-        evidence: "runs PERF-SO-arm1 and PERF-SO-arm2 (with LARP_CLAMP_RANGE), 2026-12-06",
-    },
-    Breaking {
-        name: "LARP_CLAMP_RANGE",
-        bad: &[],
-        breaks: "the card: device removed at load",
-        evidence: "runs PERF-SO-arm1 and PERF-SO-arm2 (with LARP_SHIFT_CLAMP), 2026-12-06",
-    },
     // Modes 3 and 4 (uwutaube's PR #272): PREFER_FAST_BUILD on bottom levels. 1 and 2 (fast trace) pass.
     Breaking {
         name: "LARP_RT_FAST_TRACE",
@@ -271,8 +258,8 @@ mod tests {
         assert_eq!(names(&[("LARP_NO_SCREEN_GRADIENT", "1")]), ["LARP_NO_SCREEN_GRADIENT"]);
         assert!(names(&[("LARP_NO_SCREEN_GRADIENT", "0")]).is_empty());
         // Any on word of a plain switch.
-        assert_eq!(names(&[("LARP_SHIFT_CLAMP", "on"), ("LARP_CLAMP_RANGE", "1")]), ["LARP_SHIFT_CLAMP", "LARP_CLAMP_RANGE"]);
-        assert!(names(&[("LARP_SHIFT_CLAMP", "0"), ("LARP_CLAMP_RANGE", "off"), ("LARP_RT_FAST_TRACE", "1")]).is_empty());
+        assert_eq!(names(&[("LARP_CVV", "on")]), ["LARP_CVV"]);
+        assert!(names(&[("LARP_CVV", "0"), ("LARP_CVV", "off"), ("LARP_RT_FAST_TRACE", "1")]).is_empty());
         // A mode of a switch: fast trace passes, fast build is held back.
         assert!(names(&[("LARP_RT_FAST_TRACE", "2")]).is_empty());
         assert!(names(&[("LARP_RT_FAST_TRACE", "0")]).is_empty());

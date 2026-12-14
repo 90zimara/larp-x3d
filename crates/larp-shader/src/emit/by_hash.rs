@@ -359,7 +359,7 @@ fn the_shadow_rays_lds_guard_follows_its_switch() {
     TEST_SHADOW_RAYS_LDS_GUARD.set(was);
 }
 
-/// More of [`IDLE_LDS_READS`]' kind, each for a captured fault, on unless `LARP_WATER_LDS_GUARD=0`:
+/// More of [`IDLE_LDS_READS`]' kind, each for a captured fault, off unless `LARP_WATER_LDS_GUARD=1`:
 /// CS_CullWaterPatchesUsingCalmingInfo (three LDS reads that run for lanes outside EXEC; an NVIDIA
 /// Xid 109 report) and the plane shot's program (an out-of-range LDS read caught by Nsight
 /// Aftermath). larpcity/larp PR #3531 (BeegSchmooze, carrying #2404 and #2410 by vanya890).

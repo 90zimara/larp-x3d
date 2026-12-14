@@ -1237,8 +1237,8 @@ changes the picture's last bits by design (see below).
 
 From dilih-stable 1.4.1 (github.com/RicerBoy/DropItLikeItsHot, tag `v1.4.1`, e8a552a), which ported them from
 skuza-oss/vodka 0.6.1 (a3afc7a, GPL-3.0-or-later). Each is on by default, as in 1.4.1, and `=0` (or `off`) turns it
-off; with every one at `0` the translation is byte for byte this fork's of before (`larp translate --list` with
-`LARP_TRANSLATE_DIGEST=1` lists each program's DXIL digest to compare). The translation switches are part of the
+off; with every one at `0` the translation is byte for byte this fork's of before (the book test,
+`the_book_validates_with_the_levers` with `LARP_BOOK_DIGESTS=<file>`, writes each program's digest to compare). The translation switches are part of the
 shader cache's key: turning one on or off translates every shader again.
 
 - `LARP_VODKA_PASSES` (on; `=0` off): eleven more clean-up passes of the translator, ported from vodka by 1.4.1
@@ -1293,7 +1293,6 @@ a `larp run` option asks. The nearest safe or sensible value runs instead and th
 |---|---|---|---|---|
 | `LARP_AMD_GLASS_PREPASS` | `1` | AMD cards: amdxc64 crashes compiling the breakable-glass prepass | c4d9f9c4f | ignored unless `LARP_DEV=1` |
 | `LARP_NO_SCREEN_GRADIENT` (the launcher's Screen gradient Off) | `1` | the sky: blocks around the sun for some players | #203 | ignored unless `LARP_DEV=1`; the launcher row is held On |
-| `LARP_SHIFT_CLAMP`, `LARP_CLAMP_RANGE` (perf/shader-overhead, not in 1.2.4) | on | the card: device removed at load | runs PERF-SO-arm1, PERF-SO-arm2 | ignored unless `LARP_DEV=1` |
 | `LARP_RT_FAST_TRACE` | `3`, `4` | reflections: PREFER_FAST_BUILD on bottom levels gives possibly blocky reflections | BLAS FAST_BUILD, run AO177 | ignored unless `LARP_DEV=1` |
 | `rt_clarity` (`LARP_RT_CLARITY`) | `rr_passthrough` | reflections: the game's reflection denoiser off feeds raw one-sample noise into Ray Reconstruction and frame generation (grain, smearing in motion) | PR #282 (sov87) | off unless `LARP_DEV=1` |
 
@@ -1779,7 +1778,7 @@ from). Each switch is read once at start. Fixes are on; `=0` turns one off to co
 | Switch | Default | What it does |
 |---|---|---|
 | `LARP_FOG_TILE_BOUNDS=0` | on | Turns off the bounds check in the fog reconstruction's tile classifier (`022eb4531da1421b` CS_GenerateRayCoords): its last group of each row and column reached one tile past the visible grid and took work-list slots from visible tiles, which then kept last frame's sky colour (rectangles of sky on poles, trees and people while panning past a bright sky). Only that program is translated again when it changes. |
-| `LARP_WATER_LDS_GUARD=1` | off (1.3 playtest) | Turns off the guard on two more programs' reads of group memory by lanes the console keeps idle (as for the programs already guarded): the water's patch culling (`cbf9b65f2249ba96` CS_CullWaterPatchesUsingCalmingInfo; an NVIDIA Xid 109 report) and the plane shot (`bad01f53f53248e5`; an out-of-range read caught by Nsight Aftermath). |
+| `LARP_WATER_LDS_GUARD=1` | off (1.3 playtest) | Turns on the guard on two more programs' reads of group memory by lanes the console keeps idle (as for the programs already guarded): the water's patch culling (`cbf9b65f2249ba96` CS_CullWaterPatchesUsingCalmingInfo; an NVIDIA Xid 109 report) and the plane shot (`bad01f53f53248e5`; an out-of-range read caught by Nsight Aftermath). |
 | `LARP_TURN_LIMIT=1` | off (limit taken out) | Leaves the game's limit on the camera's turn between two frames in place. Without it the limit is taken out (one jump in the game's code at title+0x8752d4 made `nop`s, build 1.0.2.1): above about 330 degrees a second the game turned the last frame's camera only part of the way towards the current one, and the motion vectors made from it were far too short (105 pixels where the picture moved 530), so DLSS, Ray Reconstruction and frame generation doubled and broke up the player, the car and the background in fast turns. The log says `hook: motion vectors follow the camera through fast turns`. |
 | `LARP_EXEC_LOAD_SKIPS=0\|1` | auto | The console decides once per wave whether to run a stretch of scalar constant loads (`s_cbranch_execz`); the translation made that a per-lane branch, and in the terrain programs that feed the shore (`MSTS_VS_TerrainTransformPassthrough_*`) sand and seabed "sheets" stood up through the water near the shore. With the fix those skips are a vote of the whole wave. `auto` (unset): that terrain family on cards with 32-lane waves (NVIDIA); `1`: every eligible wave64 compute program on any card; `0`: off. |
 | `LARP_LOCAL_SHADOW_CLASSIFIER=0` | on | Turns off the whole-wave rule for the ray-traced local shadows' tile classifier (`2620618869072a85` CS_RTConstantCostShadowsTileClassificationNormalCones). Without it each 32-lane half of a console wave decided for its own 8 x 4 tiles whether a lamp's shadow is traced or taken flat: flat 16 x 16-pixel blocks in horizontal bands in lamp and car-light shadows. Only that program is translated again when it changes. |
@@ -1846,7 +1845,7 @@ Fixes from LarpCeption to try, off by default (each read once at start):
 From sozialamt's pull request #272 on the public repository (GPL-3.0-or-later; CREDITS.md names each community author
 it carried). Ported by hand onto 1.3. Every switch is off by default, to be A/B tested (`scripts/bench-ab.ps1
 -Experiment pr272`, a paired bench from the same PR); each is read once at start. Left out: `LARP_SHIFT_CLAMP` and
-`LARP_CLAMP_RANGE` (on the breaking list) and the shader clean-up that would drop a buffer clamp the same way, the
+`LARP_CLAMP_RANGE` (device removed at load in runs PERF-SO-arm1 and PERF-SO-arm2) and the shader clean-up that would drop a buffer clamp the same way, the
 PR's bottom-level refit in place (1.3 has its own, `LARP_RT_REFIT` from perf/rt-builds, off), the fast-math float lowering (`LARP_HOST_FLOAT`; the PR withdrew it),
 and the PR's defaults that turned switches on (`LARP_VRS`, which lowers the shading rate, among them).
 

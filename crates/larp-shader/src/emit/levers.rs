@@ -177,8 +177,8 @@ pub(crate) fn fork_line() -> String {
 /// for every `off` and every shift up to `LAST` (`shader::shift_fold`'s tests), which every
 /// shift the host writes is (its views' 0 to 15 bytes, `SHIFT_STRUCTURE`, and offsets in the
 /// heap view below `CONSTANTS_REACH`); for any other shift the offset still stays at or
-/// below `LAST`. Not `LARP_SHIFT_CLAMP` of perf/shader-overhead (held back, `larp-core`'s
-/// `sense.rs`): no clamp is dropped that a value can pass.
+/// below `LAST`. Not perf/shader-overhead's `LARP_SHIFT_CLAMP` (not ported: device removed at
+/// load in its runs): no clamp is dropped that a value can pass.
 pub(crate) fn shift_fold_on() -> bool {
     once_on!("LARP_SHIFT_FOLD")
 }
@@ -189,7 +189,8 @@ pub(crate) fn shift_fold_on() -> bool {
 /// `shader::RAW_LAST` for every input (`(addr >> 5) << 2`, `umin(slot, 2^21 - 1) << 2`) leave
 /// out the access's clamp to `RAW_LAST` (`Shader::op`), which gives that byte itself: one
 /// operation less a read, the same offset. Only those three bytes, by how they are made; not
-/// a clamp dropped by a bound worked out from the code (`LARP_CLAMP_RANGE`, held back).
+/// a clamp dropped by a bound worked out from the code (perf/shader-overhead's `LARP_CLAMP_RANGE`,
+/// not ported).
 pub(crate) fn table_unclamped_on() -> bool {
     once_on!("LARP_TABLE_UNCLAMPED")
 }

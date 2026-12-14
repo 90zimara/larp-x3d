@@ -93,8 +93,8 @@ pub const DXIL_OPT: u32 = LICM | FOLD_MORE;
 /// selects as `and`/`or`, bit casts through a select, cast chains, constant `UMin`/
 /// `UMax`/`IMin`/`IMax`/`Ubfe`, nested `UMin`s, and compares and integer min/max
 /// with their operands in one order (so [`REUSE`] finds them). Not the PR's fold of a
-/// clamp (`UMin`) whose operand's bound is within it: that is `LARP_CLAMP_RANGE`
-/// (held back: device removed at load). Off by default (`LARP_DXIL_EXACT=1`).
+/// clamp (`UMin`) whose operand's bound is within it: that is the PR's `LARP_CLAMP_RANGE`
+/// (not ported: device removed at load). Off by default (`LARP_DXIL_EXACT=1`).
 pub const EXACT: u32 = 1024;
 /// Reads of the host's own tables ([`FIXED`]'s: the lists of view slots, the
 /// views' shifts and strides) at one place, made the same way in sibling
@@ -3221,7 +3221,7 @@ mod exact_tests {
         let umin_inner = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[x, k32]);
         let umin_outer = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[umin_inner, k_raw]);
         assert_eq!(fold(&mut s.m, umin_outer, &mut ch), Some(umin_inner));
-        // A clamp whose operand's bound is within it stays (LARP_CLAMP_RANGE's, held back).
+        // A clamp whose operand's bound is within it stays (the PR's LARP_CLAMP_RANGE, not ported).
         let masked = s.m.bin(b, Bin::And, x, k255);
         let umin_masked = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[masked, k_raw]);
         ch = false;
