@@ -2550,14 +2550,9 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
-            if crate::perf_flags::submit_trims() {
-                // (`LARP_SUBMIT_TRIMS=1`: one reaper entry, PR #272)
-                crate::host::retire_release(0, (host, twin));
-            } else {
-                crate::host::retire(host);
-                if let Some(twin) = twin {
-                    crate::host::retire(twin);
-                }
+            crate::host::retire(host);
+            if let Some(twin) = twin {
+                crate::host::retire(twin);
             }
         }
         if let Backing::Address(at) = self.backing {

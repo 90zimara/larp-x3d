@@ -460,16 +460,14 @@ From sozialamt's pull request #272 on the public repository (RicerBoy/DropItLike
 branch `port/pr272`, for 1.3), read from its commits and ported by hand, every switch off by default; README "PR #272
 ports" lists them. By sozialamt: the exact DXIL folds and lowering (`LARP_DXIL_EXACT`, `crates/larp-shader/src/emit/
 bitcode/opt.rs`, `lower.rs`), the ray-tracing build stats, top batch and barrier trims (`crates/larp-gpu/src/rtbuilds.rs`,
-`rt.rs`), `LARP_BARRIER_SUBSUME` (`barriers.rs`), `LARP_SUBMIT_TRIMS` (`host/trims.rs`, `staging.rs`, the retirements),
-`LARP_COPY_PARALLEL` (`host/copyrec.rs`), `LARP_BIG_CARD_COPIES`,
+`rt.rs`), `LARP_BARRIER_SUBSUME` (`barriers.rs`), `LARP_BIG_CARD_COPIES`,
 the pipeline tiers (in 1.3 as PR #261's `LARP_DEFER_UNUSED_COMPUTE`) and `LARP_PSO_CSV` (`pipeline/make.rs`, `apps/larp/src/translate.rs`), and the paired bench
 (`scripts/bench-ab.ps1`, `bench-read.ps1`, PowerShell here). The community work it carried, each named in its commit:
 - eyyun: #1477 and its saturation fix (`LARP_INDIRECT_CLAMP_FAST`, `indirect.rs`); #1450 (residency priorities) was here
   already (`LARP_RESIDENCY_PRIORITY`); #1526 and #1566 (seqlocks in `regions.rs`, `finals.rs`) are not ported (the
   heap-range checks are lock-free here already with `LARP_HEAP_RANGES_LOCKFREE`); #1602 (heap-feed copies joined) was
   here already as `LARP_HEAPFEED_COALESCE`;
-- Logan: #1230 (`LARP_OPT_SKIP_UNTOUCHED_LISTS`, `host.rs`, `query.rs`, `list.rs`, `barriers.rs`);
-- vanya890: #2378 (`LARP_UNMAP_AFTER_COPIES`, `host.rs` `tiles_send`); #2389 was here already;
+- vanya890: #2389 was here already;
 - RussianSanta12: #1952 (`crates/larp-hle/src/modules/files.rs`: the path fixes, `LARP_FILES_FAST_DRIVES`);
 - RedactedMule / Bad3r: #1836 (`draw.rs` `forget_heap`, `memory.rs`, `descriptor.rs`);
 - HyDRAdmt: #1735 (`descriptor/host.rs` `give_back`);
@@ -478,7 +476,7 @@ the pipeline tiers (in 1.3 as PR #261's `LARP_DEFER_UNUSED_COMPUTE`) and `LARP_P
 - egemego: #3033, here already (`FenceRef`);
 - GIMZZY: the exact `f16_short` path (with `LARP_DXIL_EXACT` and `LARP_F16_NATIVE`);
 - gamingwithhomie/larp: #1537 (buffer-object bounds) not ported;
-- larpcity/larp: #1557 (the List7 calls), #1161 (`LARP_EARLY_COPY_SIGNAL`),
+- larpcity/larp: #1557 (the List7 calls),
   #1716 (macro-tile detile, `LARP_DETILE_LUT`, `crates/larp-formats/src/texture.rs`); #484 (`LARP_HOST_FLOAT`) not
   ported (the PR withdrew it).
 
@@ -731,10 +729,9 @@ v3 text, its README says "or later"; by Nikz, a fork of larp with a launcher), r
 `port/srg`), fitted to larp-dilih: the fed graphics heap's lead lines for typed views in its first lines
 (`LARP_FED_LEAD`, on; `crates/larp-gpu/src/fedlead.rs`, `shadow.rs` `on_element`/`fed_copy`, `Host::uav_buffer_in_heap`),
 and off by default: the base and interface planes in one draw (`LARP_FUSED_COMPOSITE`; `planes.rs` `fused`), the
-declared ranges by map (`LARP_SUBMIT_LEAN`; `crates/larp-gpu/src/host/lean.rs`), adjacent fed heap uploads in one copy
+declared ranges by map (`crates/larp-gpu/src/host/lean.rs`, now in `LARP_LAZY_TOUCH`'s gathering only), adjacent fed heap uploads in one copy
 (`LARP_HEAPFEED_COALESCE`; `heapfeed.rs` `Feed::queue`, `staging.rs` `try_extend`), the 75/25 frame generation interval and the sleep-then-spin waits
-(`LARP_FG_PACE_SMOOTH`, `LARP_PRECISE_WAIT`; `dlssfg.rs`, `frame.rs`, `perf_flags.rs`), the sweep behind flights
-(`LARP_SWEEP_BEHIND`; its 8dbf8b5), the relay and pacer threads above normal (`LARP_RELAY_PRIORITY`; its c96c663), staged
+(`LARP_FG_PACE_SMOOTH`, `LARP_PRECISE_WAIT`; `dlssfg.rs`, `frame.rs`, `perf_flags.rs`), the relay and pacer threads above normal (`LARP_RELAY_PRIORITY`; its c96c663), staged
 view slots back after the running submissions (`LARP_STAGED_FENCE`; `descriptor/stage.rs`); and, always on, no vector
 per list for the submission's backs and writes and no move of the retired list when nothing finished (`host.rs`). Reviewed
 again for 1.3 (branch `perf/srg2`), on by default: a finer texture level shown only once its copy ran on the card
@@ -886,12 +883,6 @@ For 1.3 (branch `port/pr261`):
   and `LARP_DXIL_SALT` for the PR's salted cold-compile bench (the bench's salt was not in the PR).
 
 For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (all GPL-3.0-or-later):
-- luannzin's port-gellhorn (github.com/luannzin/port-gellhorn), 0.8.4 `44c001c58` "buffer objects send their changed
-  pages" and its research entry "Buffer objects' pages read under their own lock" (as of `31e352bb6`), with the same
-  idea in molodayamama's larpcity #3900 (head 6c92a28c11): the 256-bit page fingerprint and the changed pages as runs
-  copied into their place (`LARP_PAGE_SENDS`; `crates/larp-gpu/src/shadow/pagesend.rs`, `shadow.rs` `page_upload`).
-  Ours: the class check (only objects the CPU alone writes), whole sends when most pages changed, the arena's count
-  per run, the 5 s counts and the tests.
 - DriifterSelf, larpcity #2697 (head 5a96916775): the per-thread direct-mapped caches and 64 sharded maps of the
   recording threads' record cells and shadow views, and the address mix (`LARP_CELL_CACHE`;
   `apps/larp/src/subrender.rs`).

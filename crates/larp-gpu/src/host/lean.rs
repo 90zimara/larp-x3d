@@ -1,8 +1,7 @@
-//! `LARP_SUBMIT_LEAN=1` (off by default): the ranges `Host::card_before`
-//! gathers per copy are found by a map of the copies instead of a search of
-//! all those gathered so far (a search per declared range). The same list in
-//! the same order either way. After NoneNameDev/SomeRandomGame
-//! (GPL-3.0-or-later).
+//! The ranges declared per copy, gathered by `Host::card_before` with a
+//! search of all those gathered so far, or by a map of the copies
+//! (`LARP_LAZY_TOUCH`'s gathering). The same list in the same order either
+//! way. The map after NoneNameDev/SomeRandomGame (GPL-3.0-or-later).
 
 use std::sync::Arc;
 
@@ -11,15 +10,11 @@ use super::FastMap;
 /// Per copy (in the order first named), the ranges declared for it, each once.
 pub(super) struct Declared<T> {
     pub(super) list: Vec<(Arc<T>, Vec<(usize, usize)>)>,
-    /// With the switch: each copy's place in `list`, by its address.
+    /// With the map: each copy's place in `list`, by its address.
     index: Option<FastMap<usize, usize>>,
 }
 
 impl<T> Declared<T> {
-    pub(super) fn new() -> Self {
-        Self::with(crate::perf_flags::submit_lean())
-    }
-
     pub(super) fn with(lean: bool) -> Self {
         Declared {
             list: Vec::new(),

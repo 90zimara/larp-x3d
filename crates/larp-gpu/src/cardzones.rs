@@ -243,12 +243,6 @@ impl OnList {
     }
 }
 
-/// The marks of a list left out of its submission (`LARP_OPT_SKIP_UNTOUCHED_LISTS`): forgotten,
-/// so nothing reads timestamps the card never wrote for it.
-pub(crate) fn discard(list: &HostList) {
-    list.zones.reset();
-}
-
 /// A heap of `count` timestamps for a list and its read-back buffer: one
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.

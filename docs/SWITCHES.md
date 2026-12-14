@@ -1453,8 +1453,6 @@ against it); a run whose game gives another value than its console's warns once.
 - `LARP_FED_LEAD=0` (on by default; 1.3): the fed graphics heap's copy lies 15 lines of 64 KiB into its host heap, so
   a typed buffer view in its first lines that is not on an element is made on a buffer placed before the copy instead
   of being left null (`crate::fedlead`; NoneNameDev/SomeRandomGame). `0`: the copy at the heap's start, as before.
-- `LARP_SUBMIT_LEAN=1` (off; 1.3): `card_before` finds each copy's declared ranges by a map instead of a search of
-  those gathered so far (one per range). Same ranges, same order (SomeRandomGame).
 - `LARP_HEAPFEED_COALESCE=1` (off; 1.3): a fed heap upload that follows the last one queued in both the card buffer
   and its upload arena grows that copy instead of cutting a piece and queuing a copy of its own, and an announcement
   that meets none of the card's own ranges takes no vector (fewer `CopyBufferRegion` calls; SomeRandomGame). Not with
@@ -1506,9 +1504,6 @@ against it); a run whose game gives another value than its console's warns once.
   the 8 pixel programs of the driver harness) 1,552 of 6,227 raw reads go (1,379 to the constant path) and the
   driver's code (RTX 5080, `GetCachedBlob`) is 5.6 % smaller, 8.8 % weighted by the programs' ms (`8bbcbda6` -16 %,
   `be6ce5d8` -9 %). Part of the shader cache's key: changing it translates every shader again.
-- `LARP_SWEEP_BEHIND=1` (off; 1.3): with the present sent ahead, the sweep of idle host copies runs with flights in
-  the air instead of settling every flight every 5 s for it (a long frame each time). What it lets go of is named by
-  no list or slot and is retired behind the running submissions (SomeRandomGame 8dbf8b5).
 - `LARP_RELAY_PRIORITY=1` (off; 1.3): the thread that lands flights and frame generation's pacer run above normal
   priority (SomeRandomGame).
 - `LARP_PRECISE_WAIT=1` (off; 1.3): the title's frame waits and frame generation's pacer sleep to 1.5 ms before
@@ -1522,12 +1517,6 @@ against it); a run whose game gives another value than its console's warns once.
 - `LARP_STAGED_FENCE=1` (off; 1.3): an ended staged view's slot (and a set's slots) go back, and their resources go,
   only once the submissions running then have finished, on top of the order of lists, which already waits for every
   list that may name them to have run. For a test where textures go missing (SomeRandomGame).
-- `LARP_PAGE_SENDS=1` (off; 1.3): a buffer object's close after the one that sent it whole sends only its 4 KiB pages
-  whose 256-bit fingerprint changed, one copy per run of them, into their place in the card's copy; the pages are read
-  and compared under the copy's own lock, not the lock every upload takes. Only objects still of the CPU-written class
-  (a shader write or a title copy into one sends it whole from then on); whole at the first close, when three quarters
-  or more changed, and in diagnostics builds. The 5 s line `LARP_PAGE_SENDS a frame` counts it (luannzin's
-  port-gellhorn 0.8.4; molodayamama, larpcity #3900).
 - `LARP_CELL_CACHE=1` (off; 1.3): the added recording threads find a texture record's queue-slot cells and a shadow
   map's view in a per-thread cache (2048 and 512 slots), then in 64 locked maps, instead of one lock for all
   (`apps/larp/src/subrender.rs`; DriifterSelf, larpcity #2697).
@@ -1818,11 +1807,6 @@ and the PR's defaults that turned switches on (`LARP_VRS`, which lowers the shad
 | `LARP_RT_TOP_BATCH=1` | The top levels of one build call share one upload of the bottom levels' table and one barrier before their instance passes. |
 | `LARP_RT_FEWER_BARRIERS=1` | The ray-tracing builds leave out three barriers others cover: the one before a call of top levels alone (not with `LARP_RT_NARROW_BARRIERS`), the one beside the post-build transition, and the last one when no compacted size was copied. |
 | `LARP_BARRIER_SUBSUME=1` | A global barrier that another of the same title barrier call covers (every stage and access it orders) is left out, with or without `LARP_BARRIER_DEDUP`. |
-| `LARP_SUBMIT_TRIMS=1` | What submissions let go of goes to the reaper thread in batches (one entry a send, not one an object), the reaper with room for 256 MB and 256 batches at normal priority; upload arenas of 32 MB with pieces up to 16 MB; small texture uploads cut from the list's scratch memory instead of an upload buffer each; allocators given back outside their lock. |
-| `LARP_COPY_PARALLEL=1` | A submission's large run of copy-queue copies (256 or more after joining) is recorded on up to four threads, the later runs behind a barrier on one more list, all sent in one call. |
-| `LARP_OPT_SKIP_UNTOUCHED_LISTS=1` | A title command list with nothing recorded on it (no work, no barrier, no occlusion query) is left out of its submission (Logan, larpcity/larp #1230). |
-| `LARP_EARLY_COPY_SIGNAL=1` | The copy queue is signalled right after a submission's small and heap copies, so it starts on them while the rest is prepared (larpcity/larp #1161). |
-| `LARP_UNMAP_AFTER_COPIES=1` | Tile unmaps of reserved buffers wait for every copy-queue write sent so far (vanya890, larpcity/larp #2378). |
 | `LARP_INDIRECT_CLAMP_FAST=1` | The indirect-argument clamp's compute pass charges a group whose records all fit in one step and counts its diagnostics once a group (eyyun, larpcity/larp #1477 with its saturation fix). |
 | `LARP_BIG_CARD_COPIES=1` | Host copies of the game's buffers in the card's memory up to 4 GiB (from 1) and mapped windows up to 8 GiB (from 4), still under the card's budget: for 16-24 GB cards. |
 | `LARP_DETILE_LUT=1` | Textures copy a mip outside the tail one 64 KB/4 KB/256 B block at a time with precomputed swizzle tables, rows sharing a 64-byte line copied together (upstream #1716). The same bytes as the row copy (tested); falls back to it when a block lies past the memory given. |

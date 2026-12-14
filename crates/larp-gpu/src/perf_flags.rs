@@ -86,14 +86,6 @@ pub(crate) fn lazy_touch() -> bool {
     env_opt_in(&ON, "LARP_LAZY_TOUCH", "cross-queue touch made only when asked (LARP_LAZY_TOUCH)")
 }
 
-/// `LARP_PAGE_SENDS=1`: after its first send, a CPU-written buffer object's close sends only
-/// the 4 KiB pages that changed (`crate::shadow`, luannzin's port-gellhorn 0.8.4;
-/// molodayamama, larpcity #3900).
-pub(crate) fn page_sends() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_PAGE_SENDS", "buffer objects send only their changed pages (LARP_PAGE_SENDS)")
-}
-
 /// `LARP_EARLY_COPY_KICK=1` (off by default): large waiting uploads go to the
 /// copy queue at the start of a submission, so the bus copies while the CPU
 /// prepares the rest of it (`Host::early_copy_send`).
@@ -141,12 +133,6 @@ pub(crate) fn fused_composite() -> bool {
     env_opt_in(&ON, "LARP_FUSED_COMPOSITE", "base plane and interface plane in one draw")
 }
 
-/// `LARP_SUBMIT_LEAN=1`: `card_before`'s declared ranges found by a map, no per-list vectors after the send.
-pub(crate) fn submit_lean() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_SUBMIT_LEAN", "submit path without per-copy searches and per-list vectors")
-}
-
 /// `LARP_HEAPFEED_COALESCE=1`: a fed heap upload right after the last one grows its copy (`crate::heapfeed`).
 pub(crate) fn heapfeed_coalesce() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -168,43 +154,6 @@ pub(crate) fn precise_wait() -> bool {
 
 // From PR #272 (uwutaube, with the community authors named at each), each off by default for A/B.
 
-/// `LARP_SUBMIT_TRIMS=1`: what submissions let go of goes to the reaper thread in batches (one entry
-/// a send, not one an object), the reaper's room 256 MB / 256 batches at normal priority, larger
-/// upload arenas (32 MB, pieces to 16 MB), small texture uploads cut from the list's scratch
-/// chunks, and allocator leases dropped outside their lock (PR #272 "Wave 16").
-pub(crate) fn submit_trims() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_SUBMIT_TRIMS", "batched retirements, larger arenas, fewer upload buffers")
-}
-
-/// `LARP_COPY_PARALLEL=1`: a large run of disjoint copy-queue copies is recorded on up to four
-/// threads, each on a list of its own (`crate::host::copyrec`; PR #272 "Wave 15").
-pub(crate) fn copy_parallel() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_COPY_PARALLEL", "copy-queue copies recorded on four threads")
-}
-
-/// `LARP_OPT_SKIP_UNTOUCHED_LISTS=1`: a title list with nothing recorded (no work, barrier, query
-/// or step) is left out of its submission (Logan, larpcity/larp #1230).
-pub(crate) fn skip_untouched_lists() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_OPT_SKIP_UNTOUCHED_LISTS", "untouched title lists left out of submissions")
-}
-
-/// `LARP_EARLY_COPY_SIGNAL=1`: the copy queue's fence is signalled right after a submission's
-/// small and heap copies, so the copies start while the rest is prepared (larpcity/larp #1161).
-pub(crate) fn early_copy_signal() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_EARLY_COPY_SIGNAL", "copy queue signalled right after the small copies")
-}
-
-/// `LARP_UNMAP_AFTER_COPIES=1`: tile unmaps of reserved buffers wait for every copy-queue write
-/// sent so far (vanya890, larpcity/larp #2378).
-pub(crate) fn unmap_after_copies() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_UNMAP_AFTER_COPIES", "tile unmaps behind the copy queue's writes")
-}
-
 /// `LARP_INDIRECT_CLAMP_FAST=1`: the indirect clamp's compute pass charges a group whose records
 /// all fit in one step and counts its diagnostics per group (eyyun, larpcity/larp #1477).
 pub(crate) fn indirect_clamp_fast() -> bool {
@@ -218,12 +167,6 @@ pub(crate) fn indirect_clamp_fast() -> bool {
 pub(crate) fn big_card_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_opt_in(&ON, "LARP_BIG_CARD_COPIES", "more title copies and windows in the card's memory")
-}
-
-/// `LARP_SWEEP_BEHIND=1`: the sweep of idle host copies runs behind flights, with no settle every 5 s.
-pub(crate) fn sweep_behind() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_SWEEP_BEHIND", "idle copies swept behind flights, no settle")
 }
 
 /// `LARP_RELAY_PRIORITY=1`: the thread that lands flights and frame generation's pacer above normal priority.

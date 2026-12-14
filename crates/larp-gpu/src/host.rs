@@ -1005,6 +1005,18 @@ pub(crate) fn retire<T: 'static>(object: T) {
         .push((started, Retired(Box::new(object))));
 }
 
+/// `objects`, let go of by a send or a sweep: each by [`retire`].
+pub(crate) fn retire_all<T: 'static>(_bytes: usize, objects: Vec<T>) {
+    for object in objects {
+        retire(object);
+    }
+}
+
+/// [`retire`], for one object whose drop does nothing but release.
+pub(crate) fn retire_one<T: 'static>(_bytes: usize, object: T) {
+    retire(object);
+}
+
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
 /// never completion side effects such as `rt::Remake`.
@@ -1033,14 +1045,12 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
     TX.get_or_init(|| {
-        // (`LARP_SUBMIT_TRIMS=1`: room for 256 batches, at normal priority, PR #272)
-        let trims = crate::perf_flags::submit_trims();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(if trims { 256 } else { 64 });
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
                 #[cfg(windows)]
-                if !trims {
+                {
                     use windows::Win32::System::Threading::{
                         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
                     };
@@ -1085,16 +1095,11 @@ fn bury(finished: u64) {
         if !retired.iter().any(|(at, ..)| *at <= finished) {
             return;
         }
-        // (`LARP_SUBMIT_TRIMS=1`: all of it finished, taken whole)
-        if crate::perf_flags::submit_trims() && retired.iter().all(|(at, ..)| *at <= finished) {
-            std::mem::take(&mut *retired)
-        } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, ..)| *at <= finished);
-            *retired = keep;
-            done
-        }
+        let (done, keep) = std::mem::take(&mut *retired)
+            .into_iter()
+            .partition(|(at, ..)| *at <= finished);
+        *retired = keep;
+        done
     };
     if release_done.is_empty() {
         return;
@@ -1103,11 +1108,11 @@ fn bury(finished: u64) {
         .iter()
         .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
     if crate::perf_flags::opt_release_held()
-        && batch_bytes <= reaper_budget()
+        && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
         let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
-        if prev.saturating_add(batch_bytes) <= reaper_budget() {
+        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
             if let Err(
                 std::sync::mpsc::TrySendError::Full((bytes, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
@@ -1129,11 +1134,11 @@ fn bury(finished: u64) {
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     if crate::perf_flags::opt_release_held()
-        && bytes <= reaper_budget()
+        && bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
         let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= reaper_budget() {
+        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
             let entry: ReleaseEntry = (0, bytes, Box::new(object));
             if let Err(
                 std::sync::mpsc::TrySendError::Full((b, batch))
@@ -2297,12 +2302,6 @@ pub(crate) struct HostList {
     /// True when `away` may be non-empty, so `own_back` skips locking `away`
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
-    /// A buffer or global barrier was recorded on the list since it was cleared, so
-    /// `LARP_OPT_SKIP_UNTOUCHED_LISTS` keeps it in its submission (Logan, larpcity/larp #1230).
-    has_barrier: std::sync::atomic::AtomicBool,
-    /// The host side of a title list (`crate::list`): the layer's own lists are never left
-    /// out of a submission.
-    title: bool,
     /// The allocator kind it, its prelude and its list behind are recorded
     /// from (`crate::allocators`): direct, or compute for a list that runs
     /// on the compute host queue with `LARP_ASYNC_COMPUTE=1`.
@@ -6444,8 +6443,6 @@ impl Host {
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
-                has_barrier: std::sync::atomic::AtomicBool::new(false),
-                title: false,
                 kind,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -6692,7 +6689,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: send.at,
+                    at: 0,
                     len: send.len,
                 });
             }
@@ -6766,7 +6763,7 @@ impl Host {
                     ..Default::default()
                 }]);
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -6813,7 +6810,7 @@ impl Host {
                     from: send.upload.clone(),
                     upload: None,
                     offset: send.offset,
-                    at: send.at,
+                    at: 0,
                     len: send.len,
                 })
                 .collect();
@@ -6822,24 +6819,11 @@ impl Host {
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
             // by its arena until then).
-            // (`LARP_SUBMIT_TRIMS=1`: one reaper entry for the send, PR #272)
-            if crate::perf_flags::submit_trims() {
-                let bytes = up.iter().filter(|s| s.own_buffer()).fold(0usize, |n, s| n.saturating_add(s.len as usize));
-                let (mut uploads, mut copies) = (Vec::new(), Vec::with_capacity(up.len()));
-                for send in up {
-                    if send.own_buffer() {
-                        uploads.push(send.upload);
-                    }
-                    copies.push(send.copy);
+            for send in up {
+                if send.own_buffer() {
+                    retire(send.upload);
                 }
-                retire_release(bytes, (uploads, copies));
-            } else {
-                for send in up {
-                    if send.own_buffer() {
-                        retire(send.upload);
-                    }
-                    retire(send.copy);
-                }
+                retire(send.copy);
             }
         }
         if owned.is_empty() {
@@ -6858,7 +6842,7 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -6964,10 +6948,6 @@ impl Host {
         let opt = crate::perf_flags::opt_copy_batch();
         let mut runs = copy_runs(copies);
         if runs.is_empty() {
-            return;
-        }
-        // `LARP_COPY_PARALLEL=1`: a large first run recorded on four threads (`copyrec`).
-        if opt && !direct && crate::perf_flags::copy_parallel() && copyrec::try_send(self, number, copies, &mut runs) {
             return;
         }
         let take = || if direct { self.small_list() } else { self.copy_list() };
@@ -7082,7 +7062,6 @@ impl Host {
             first_list = Some((lease, list));
         }
         for run in &mut runs {
-            // (a first run `copyrec` sent already)
             if run.is_empty() {
                 continue;
             }
@@ -7185,9 +7164,7 @@ impl Host {
         // written (a piece's own buffer is let go when its piece's release
         // has settled, which can be before the copy has run).
         if crate::perf_flags::opt_copy_batch() {
-            // (`LARP_SUBMIT_TRIMS=1`: dropped on the reaper thread)
-            let bytes = copies.iter().fold(0usize, |n, c| n.saturating_add(c.len as usize));
-            retire_one(bytes, copies);
+            retire(copies);
         } else {
             for c in copies {
                 retire(c.from);
@@ -7608,16 +7585,9 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        if crate::perf_flags::submit_trims() {
-            if !uploads.is_empty() {
-                let pairs: Vec<_> = uploads.into_iter().map(|u| (u.buffer, u.host)).collect();
-                retire_release(0, pairs);
-            }
-        } else {
-            for u in uploads {
-                retire(u.buffer);
-                retire(u.host);
-            }
+        for u in uploads {
+            retire(u.buffer);
+            retire(u.host);
         }
     }
 
@@ -7825,7 +7795,7 @@ impl Host {
         let declared: Vec<Declared> = match gathered {
             Some(gathered) => gathered.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect(),
             None => {
-                let mut declared = lean::Declared::<crate::shadow::Shadow>::new();
+                let mut declared = lean::Declared::<crate::shadow::Shadow>::with(false);
                 for list in runs {
                     for step in &list.deferred().copies {
                         if let Step::GpuWrite(shadow, address, len) = step
@@ -9195,14 +9165,8 @@ impl Host {
     /// may still run there. New mappings need no wait: nothing sent before
     /// them reaches their tiles. Either way the send is marked, so that every
     /// compute submission from here on goes behind it ([`Host::sends_signal`]).
-    ///
-    /// `LARP_UNMAP_AFTER_COPIES=1`: unmaps also go behind every copy-queue write sent so far
-    /// ([`Host::behind_copies`]), which may still land in the tiles (vanya890, larpcity/larp #2378).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
-            if crate::perf_flags::unmap_after_copies() {
-                self.behind_copies(crate::queues::GRAPHICS);
-            }
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
@@ -9563,8 +9527,7 @@ impl Host {
         tick();
         let behind = late && flying();
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        // (`LARP_SWEEP_BEHIND`) Or with flights in the air: what it lets go of is retired behind them.
-        if !behind || crate::perf_flags::sweep_behind() {
+        if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
@@ -9851,8 +9814,6 @@ impl Host {
                     }
                 }
             }
-            // (Before its steps run, which empty what it holds.)
-            let skippable = !list.released() && list.skippable(own);
             list.run_deferred(&mut batch);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
@@ -9873,12 +9834,6 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else if skippable {
-                // `LARP_OPT_SKIP_UNTOUCHED_LISTS=1`: an untouched title list is not run; it stays
-                // in `runs` for its allocator's reset (Logan, larpcity/larp #1230).
-                crate::allocators::skipped_untouched();
-                crate::cardzones::discard(list);
-                crate::hudless::submitted(list.take_hudless());
             } else {
                 #[cfg(feature = "diagnostics")]
                 if list.untouched() {
@@ -9975,12 +9930,6 @@ impl Host {
         // `LARP_HEAP_DIRECT`: past the last take of the fed heap's copies, the
         // cut its writes in place are numbered by (nothing with it off).
         crate::heapfeed::cut(this_submission);
-        // `LARP_EARLY_COPY_SIGNAL=1`: the copy queue's fence signalled right after the small
-        // and heap copies, so the copy engine starts on them while `sparse::send`,
-        // `card_before` and the ordering are prepared (larpcity/larp #1161).
-        if crate::perf_flags::early_copy_signal() {
-            self.signal_copies();
-        }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -10691,13 +10640,7 @@ impl HostList {
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
         self.clear();
-        if crate::perf_flags::submit_trims() {
-            // (`LARP_SUBMIT_TRIMS=1`: the allocators given back with the lock let go, PR #272)
-            let old = std::mem::take(&mut *self.leases.lock().unwrap_or_else(|e| e.into_inner()));
-            drop(old);
-        } else {
-            *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
-        }
+        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
@@ -10750,7 +10693,6 @@ impl HostList {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
-        self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -11244,11 +11186,6 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Marks the list as a title list's host side (`crate::list`).
-    pub(crate) fn mark_title(&mut self) {
-        self.title = true;
-    }
-
     /// The allocator kind the list is recorded from (`crate::allocators`).
     pub(crate) fn kind(&self) -> usize {
         self.kind
@@ -11260,24 +11197,10 @@ impl HostList {
         self.kind == crate::allocators::COMPUTE
     }
 
-    /// A buffer or global barrier was recorded on the list.
-    pub(crate) fn noted_barrier(&self) {
-        self.has_barrier.store(true, Ordering::Relaxed);
-    }
+    /// A buffer or global barrier was recorded on the list (`crate::barriers`): nothing is
+    /// kept of it since `LARP_OPT_SKIP_UNTOUCHED_LISTS`, which read it, went.
+    pub(crate) fn noted_barrier(&self) {}
 
-    /// `LARP_OPT_SKIP_UNTOUCHED_LISTS=1` (larpcity/larp #1230, Logan): whether the title list
-    /// may be left out of its submission: nothing recorded on it does any work
-    /// ([`HostList::untouched`]), and no buffer or global barrier and no occlusion query was
-    /// recorded either. Asked before its steps run.
-    fn skippable(&self, own: bool) -> bool {
-        crate::perf_flags::skip_untouched_lists()
-            && self.title
-            && !own
-            && !crate::pix::capturing()
-            && !self.has_barrier.load(Ordering::Relaxed)
-            && !self.queries.has_work()
-            && self.untouched()
-    }
 
     /// Notes a pipeline the list binds, by a copy of its name.
     pub(crate) fn used_pipeline(&self, name: &str) {
@@ -11680,19 +11603,6 @@ impl HostList {
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_view(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
         let (place, gpu, data) = self.scratch_at(len, 256, true)?;
-        let (buffer, offset) = place?;
-        Some((buffer, offset, gpu, data))
-    }
-
-    /// As [`Self::scratch_view`], the offset in the chunk on `align` bytes (256 at least; 512
-    /// for a texture copy's footprint, `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`).
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn scratch_view_aligned(
-        &self,
-        len: u64,
-        align: u64,
-    ) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(len, align, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
     }
@@ -13505,14 +13415,8 @@ pub use window_mode::alt_enter;
 mod cardwait;
 /// `LARP_COPY_SCATTER`: the fed heap's copies as dispatches.
 pub(crate) mod scatter;
-/// `LARP_COPY_PARALLEL`: large runs of copy-queue copies recorded on four threads (PR #272).
-mod copyrec;
-/// `LARP_SUBMIT_TRIMS` (PR #272): retirements in batches, the reaper's budget.
-mod trims;
-pub(crate) use trims::{retire_all, retire_one};
 /// `LARP_UPLOAD_POOL` (Atlas v1.9 C54/C60, as dilih-stable 1.4 has it): upload buffers kept for reuse.
 pub(crate) mod uploadpool;
-use trims::reaper_budget;
 mod copykick;
 pub(crate) mod heapspans;
 use copykick::retire_copy_batch;

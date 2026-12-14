@@ -114,24 +114,6 @@ pub(super) fn line(frames: f64) {
         .map(|(&now, last)| now.saturating_sub(last.swap(now, Relaxed)) as f64 / frames)
         .collect();
     let s: Vec<f64> = SKIPPED.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
-    if crate::perf_flags::page_sends() {
-        static PAGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-        let p: Vec<f64> = crate::shadow::PAGE_SENDS
-            .iter()
-            .zip(&PAGES)
-            .map(|(c, last)| {
-                let now = c.load(Relaxed);
-                now.saturating_sub(last.swap(now, Relaxed)) as f64 / frames
-            })
-            .collect();
-        tracing::info!(
-            "LARP_PAGE_SENDS a frame: buffer object closes with no page changed {:.1}, sent by pages {:.1} ({:.2} MB of {:.2} MB whole)",
-            p[0],
-            p[1],
-            p[2] / 1e6,
-            p[3] / 1e6,
-        );
-    }
     // A send at a submission counts as a close's too (`crate::bufobj::sent`).
     tracing::info!(
         "whole-buffer uploads a frame: buffer objects at a write lock's close {:.1} ({:.2} MB), at a submission of a list \

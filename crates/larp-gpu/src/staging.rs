@@ -28,16 +28,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
 
-/// Bytes of an upload arena ([`arena`]).
+/// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
-/// [`ARENA`] with `LARP_SUBMIT_TRIMS=1`: as a heap of placed buffers (`crate::heaps`), so
-/// arenas still place cleanly (PR #272).
-const ARENA_TRIMS: u64 = 32 << 20;
-
-/// Bytes of an upload arena: [`ARENA`], or [`ARENA_TRIMS`] with `LARP_SUBMIT_TRIMS=1`.
-fn arena() -> u64 {
-    if crate::perf_flags::submit_trims() { ARENA_TRIMS } else { ARENA }
-}
 /// Spare upload arenas idle this long are given back ([`Staging::trim`]).
 const IDLE_MS: u64 = 5_000;
 
@@ -52,14 +44,8 @@ pub(crate) fn trim_on() -> bool {
         on
     })
 }
-/// An upload of more than this gets a buffer of its own ([`arena_piece_most`]).
+/// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-
-/// [`ARENA_PIECE_MOST`], or 16 MiB with `LARP_SUBMIT_TRIMS=1` (fewer upload buffers of their
-/// own, PR #272).
-fn arena_piece_most() -> u64 {
-    if crate::perf_flags::submit_trims() { 16 << 20 } else { ARENA_PIECE_MOST }
-}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -143,7 +129,7 @@ impl Staging {
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
-        if len > arena_piece_most() {
+        if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
@@ -179,7 +165,7 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > arena_piece_most() {
+        if len > ARENA_PIECE_MOST {
             return Err(made);
         }
         let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
@@ -239,17 +225,6 @@ impl Staging {
         }
     }
 
-    /// (`LARP_PAGE_SENDS`) A piece cut from `arena` is sent as one more
-    /// upload (another run of a buffer object's changed pages): each send is
-    /// [`Staging::taken`] on its own, so the arena waits for one more.
-    pub(crate) fn shared(&mut self, arena: Option<usize>) {
-        if let Some(i) = arena
-            && let Some(a) = self.arenas[i].as_mut()
-        {
-            a.usage.waiting += 1;
-        }
-    }
-
     /// (`LARP_HEAPFEED_COALESCE`, after NoneNameDev/SomeRandomGame) Grows the
     /// last piece cut from `arena`, whose bytes end at `end`, by `len` bytes
     /// right after them, for the same copy: where they are written. None
@@ -267,7 +242,7 @@ impl Staging {
 
     /// Whether the current arena has room for `piece` bytes.
     fn has_room(&self, piece: u64) -> bool {
-        self.current.is_some_and(|i| self.arenas[i].as_ref().is_some_and(|a| a.used + piece <= arena()))
+        self.current.is_some_and(|i| self.arenas[i].as_ref().is_some_and(|a| a.used + piece <= ARENA))
     }
 
     /// (`LARP_UPLOAD_TRIM`) Takes the spare arenas no upload has used for
@@ -298,7 +273,7 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { arena() };
+        let bytes = if self.own { self.len } else { ARENA };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
@@ -322,7 +297,7 @@ pub(crate) struct Made {
 /// last 16-byte padding) and it fits.
 fn grown(used: u64, end: u64, len: u64) -> Option<u64> {
     let after = end.checked_add(len)?.next_multiple_of(16);
-    (len > 0 && used == end.next_multiple_of(16) && after <= arena()).then_some(after)
+    (len > 0 && used == end.next_multiple_of(16) && after <= ARENA).then_some(after)
 }
 
 #[cfg(test)]
