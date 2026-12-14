@@ -77,15 +77,6 @@ fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
 
 // Ports from other larp forks (GPL-3.0-or-later), each off by default for one A/B.
 
-/// `LARP_LAZY_TOUCH=1`: a flight's [`crate::host`] `Touch` (what its lists touch, for the
-/// other host queue's order) is made only when the other queue asks, or at once when that
-/// queue has flights in the air; the declared ranges gathered once, by a map (ExzoTikStyle,
-/// larpcity #1447).
-pub(crate) fn lazy_touch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_LAZY_TOUCH", "cross-queue touch made only when asked (LARP_LAZY_TOUCH)")
-}
-
 /// `LARP_SHORT_SPIN` (on; `=0` the wait as up to 1.2.4): the frame cap's
 /// paced wait sleeps to [`SHORT_TAIL`] short of its time and yields the
 /// processor for the rest ([`wait_until`]), instead

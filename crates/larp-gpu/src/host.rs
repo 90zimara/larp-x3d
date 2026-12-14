@@ -4403,7 +4403,7 @@ struct Sent {
     writes: Vec<(usize, crate::queue::Written, usize, u64)>,
     /// What its lists touch, for the other host queue's work sent while
     /// it may run.
-    touch: Option<FlightTouch>,
+    touch: Option<Box<Touch>>,
     /// The marks of its lists of the layer's own (`crate::cardzones`).
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
@@ -4426,7 +4426,7 @@ struct Flight {
     closed: Vec<Closed>,
     backs: Vec<(usize, usize)>,
     /// As [`Sent`]'s.
-    touch: Option<FlightTouch>,
+    touch: Option<Box<Touch>>,
     /// As [`Sent`]'s, landed with its lists.
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
@@ -6107,16 +6107,6 @@ fn relay_hand_back(back: &[Declared]) {
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
-    declared_writes_with(runs, false)
-}
-
-/// [`declared_writes`]; `by_map`: each copy found by a map of those
-/// gathered so far, not a search of them (`LARP_LAZY_TOUCH`, ExzoTikStyle,
-/// larpcity #1447): the same list in the same order.
-fn declared_writes_with(runs: &[&HostList], by_map: bool) -> Vec<Declared> {
-    if by_map {
-        return lazytouch::declared_by_map(runs);
-    }
     let mut back: Vec<Declared> = Vec::new();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         let range = (address, address + len);
@@ -7675,34 +7665,29 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, runs: &[&HostList], gathered: Option<&[Declared]>, flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, runs: &[&HostList], flown: bool) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
-        // The ranges this submission's shaders may write, per copy; with
-        // `gathered` ([`declared_writes`] of the same lists, made just
-        // before: the same ranges in the same order) those of its copies in
-        // the card's memory.
-        let declared: Vec<Declared> = match gathered {
-            Some(gathered) => gathered.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect(),
-            None => {
-                let mut declared = lean::Declared::<crate::shadow::Shadow>::with(false);
-                for list in runs {
-                    for step in &list.deferred().copies {
-                        if let Step::GpuWrite(shadow, address, len) = step
-                            && shadow.carded()
-                        {
-                            declared.add(shadow, (*address, *address + *len));
-                        }
-                    }
-                    // What the list's card copies write ([`copy_late`]).
-                    for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                        if shadow.carded() {
-                            declared.add(shadow, (*address, *address + *len));
-                        }
+        // The ranges this submission's shaders may write, per copy in the
+        // card's memory.
+        let declared: Vec<Declared> = {
+            let mut declared = lean::Declared::<crate::shadow::Shadow>::with(false);
+            for list in runs {
+                for step in &list.deferred().copies {
+                    if let Step::GpuWrite(shadow, address, len) = step
+                        && shadow.carded()
+                    {
+                        declared.add(shadow, (*address, *address + *len));
                     }
                 }
-                declared.list
+                // What the list's card copies write ([`copy_late`]).
+                for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    if shadow.carded() {
+                        declared.add(shadow, (*address, *address + *len));
+                    }
+                }
             }
+            declared.list
         };
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
@@ -8971,7 +8956,7 @@ impl Host {
             .line
             .iter()
             .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
+                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch.as_deref())),
                 _ => None,
             })
             .collect();
@@ -9767,11 +9752,7 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        // `LARP_LAZY_TOUCH`: the ranges the shaders may write gathered once,
-        // here, for the compare and the flight (nothing changes them between).
-        let lazy = late && crate::perf_flags::lazy_touch();
-        let mut gathered = lazy.then(|| declared_writes_with(runs, true));
-        let card = self.card_before(runs, gathered.as_deref(), flown);
+        let card = self.card_before(runs, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -9781,16 +9762,8 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        // With `LARP_LAZY_TOUCH` ([`FlightTouch`]) made only if the other
-        // queue has flights in the air now, else when it first asks.
-        let other = crate::queues::other(queue);
         let touch = if !late {
             None
-        } else if lazy && !own && !self.flies_above(other, floor) {
-            if queue == crate::queues::COMPUTE {
-                self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup);
-            }
-            Some(FlightTouch::Later { noted, from: submitted[queue], made: std::sync::OnceLock::new() })
         } else {
             let t = Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue]));
             if queue == crate::queues::GRAPHICS {
@@ -9798,7 +9771,7 @@ impl Host {
             } else {
                 self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
             }
-            Some(FlightTouch::Ready(t))
+            Some(t)
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
@@ -9826,7 +9799,7 @@ impl Host {
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             crate::copyback::signalled(this_submission, queue, fence);
-            let back = gathered.take().unwrap_or_else(|| declared_writes(runs));
+            let back = declared_writes(runs);
             let closed = closed_ranges(runs);
             // (No vector per list: SomeRandomGame.)
             let mut backs: Vec<(usize, usize)> = Vec::new();
@@ -13231,13 +13204,10 @@ mod opensend;
 /// `LARP_SUBMIT_TIMES`: the mip handles' counts a frame (#238).
 mod mipstat;
 mod lean;
-/// `LARP_LAZY_TOUCH` (ExzoTikStyle, larpcity #1447).
-mod lazytouch;
 /// `LARP_PRESENT_FAST` (ExzoTikStyle, larpcity #1448): the present's own list sent the short way.
 mod presentfast;
 /// `LARP_WDDM_BATCH` (Atlas Loom C63, by way of dilih-stable 1.4.1): the texture events' graphics lists in one call.
 pub(crate) mod preludes;
-use lazytouch::FlightTouch;
 /// The grey stand-in for 2D texture views not made yet (larpcity #1818).
 mod neutral;
 pub(crate) use neutral::make_neutral_texture;

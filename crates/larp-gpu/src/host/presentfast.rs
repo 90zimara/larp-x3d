@@ -20,7 +20,7 @@
 use std::sync::atomic::Ordering;
 
 use super::{
-    FlightTouch, Flight, Host, HostList, LATE_STATS, LINE_MOVED, Late, PreludeNotes, RELAY_MOVED, STARTED, Touch, fail,
+    Flight, Host, HostList, LATE_STATS, LINE_MOVED, Late, PreludeNotes, RELAY_MOVED, STARTED, Touch, fail,
     line, submitting, working,
 };
 
@@ -105,7 +105,7 @@ impl Host {
                 back: Vec::new(),
                 closed: Vec::new(),
                 backs: Vec::new(),
-                touch: Some(FlightTouch::Ready(touch)),
+                touch: Some(touch),
                 layers,
                 sent_at,
             }));

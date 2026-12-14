@@ -200,30 +200,7 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
-    if writeback_skip() {
-        // The function itself is only a `clwb` loop over the range, for
-        // the console's card; the host card reads copies of it.
-        return 0;
-    }
     original(address, len)
-}
-
-/// `LARP_WRITEBACK_SKIP=1` (off; A/B; with the fed heap only): the title's
-/// `xmem_cache_writeback_range` is not run after the range is announced, and
-/// 0 is returned. On the console it writes the range's cache lines back to
-/// memory (`clwb`, up to several MB a frame) for the card; here the card never
-/// reads that memory (the fed heap copies it), and the loop only pushes hot
-/// lines out of the processor's caches. Hosts without `clwb` already jump over
-/// the instruction, not the loop. From LarpCeption (c884a22, GPL-3.0).
-fn writeback_skip() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_WRITEBACK_SKIP").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("heap events: xmem_cache_writeback_range skipped after its range is announced (LARP_WRITEBACK_SKIP=1)");
-        }
-        on
-    })
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up

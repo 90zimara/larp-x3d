@@ -777,7 +777,7 @@ by hand, one commit each naming it:
   default: `LARP_SUBRENDER_LPT` (`apps/larp/src/subrender/lpt.rs`; its `lpt_*` in
   `apps/larp/src/subrender.rs`, c884a22 and 5794626, without its lighting split), `LARP_JOIN_WAKE`
   (`crates/larp-hle/src/joinwake.rs`, 274567a, which REA ported from GimzzyLarp V4; the 60 s count line is ours),
-  `LARP_WRITEBACK_SKIP` (`apps/larp/src/heap_events.rs` `written_back`, c884a22), `LARP_VIEW_PASS_PRIORITY`
+  `LARP_VIEW_PASS_PRIORITY`
   (`viewpass.rs` `raised`, after 2a03005's pass thread), `LARP_CORES=spread`
   (`crates/larp-hle/src/modules/spreadcores.rs`, dc1fbbe) and `LARP_BCPACK_BC7=fast`
   (`crates/larp-formats/src/bcpack/bc7_fast.rs`, 9b9beb9, which REA took from larp-xmem-gfx1031). The tests are ours.
@@ -857,10 +857,6 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
 - DriifterSelf, larpcity #2697 (head 5a96916775): the per-thread direct-mapped caches and 64 sharded maps of the
   recording threads' record cells and shadow views, and the address mix (`LARP_CELL_CACHE`;
   `apps/larp/src/subrender.rs`).
-- ExzoTikStyle, larpcity #1447 (merged as 0bc14e6fd): the flight's touch made when first asked (`FlightTouch`), the
-  no-flights checks (`flies_above`, `compute_lists_no_flights`) and the declared ranges gathered once by a map
-  (`LARP_LAZY_TOUCH`; `crates/larp-gpu/src/host/lazytouch.rs`). Not ported: its `plan_card_order` and fused per-list loops
-  (ours has the latter already).
 - larping-clanker, larpcity #3740 (head 80b85a3fc6): the pipeline workers held to two in play, here a third tier of
   `active_workers` once the world is in (`LARP_PLAY_COMPILERS`; `crates/larp-gpu/src/pipeline/make.rs`).
 - JiaTonyL33t, larpcity #4396 (head 8afbbacdd6): a remembered writable region kept until its slot is taken, and why
