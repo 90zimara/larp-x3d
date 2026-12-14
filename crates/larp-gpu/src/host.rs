@@ -496,15 +496,13 @@ mod copy_runs_tests;
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    let d = copykick::take();
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] && d == [0; 5] {
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
-    let direct = copykick::note(d, frames);
     // With `LARP_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
     macro_rules! copy_say {
         ($($t:tt)*) => {
@@ -514,7 +512,7 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached{direct}",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
         h.0,
         h.1,
         o.0,
@@ -6617,15 +6615,7 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    ///
-    /// `LARP_DIRECT_COPY_KB` (with `can_direct`: a graphics queue submission
-    /// with no compute work in the air): a send of at most that many bytes is
-    /// copied on the graphics queue ([`Host::direct_copy_send_refs`]); so are
-    /// the pieces' copies when their tile mappings, just sent, are not mapped
-    /// yet, so the copy queue does not wait for the graphics queue's work.
-    /// `readback`: readback objects' sends an early kick took
-    /// ([`Host::early_copy_send`]), sent ahead of those taken here.
-    fn small_and_heap_send(&self, number: u64, can_direct: bool, mut readback: Vec<crate::shadow::OwnedSend>) {
+    fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         crate::submitzones::to(crate::submitzones::Place::SmallTake);
         let pieces = crate::pieces::take();
@@ -6635,44 +6625,25 @@ impl Host {
         } else {
             Vec::new()
         };
-        let (owned_now, up): (Vec<_>, Vec<_>) = owned_all
+        let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
-        readback.extend(owned_now);
-        let owned = readback;
         crate::submitzones::to(crate::submitzones::Place::TakeHeap);
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
-        let direct_limit = if can_direct && !self.has_flights(crate::queues::COMPUTE) {
-            crate::perf_flags::direct_copy_limit_bytes()
-        } else {
-            0
-        };
-        let mut pieces_direct = false;
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             crate::submitzones::to(crate::submitzones::Place::SmallTiles);
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-                if direct_limit > 0 && self.tiles_fence_pending() {
-                    // Behind their mappings on the same queue: no graphics -> copy -> graphics round trip.
-                    let refs: Vec<CopyRef<'_>> = pieces
-                        .iter()
-                        .map(|c| CopyRef { class: c.class, to: &c.to, from: &c.from, offset: c.offset, at: c.at, len: c.len })
-                        .collect();
-                    self.direct_copy_send_refs(number, &refs);
-                    copykick::tiles_direct();
-                    pieces_direct = true;
-                } else {
-                    self.copies_behind_tiles();
-                }
+                self.copies_behind_tiles();
             }
             crate::submitzones::to(crate::submitzones::Place::SmallCopies);
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in pieces.iter().filter(|_| !pieces_direct) {
+            for c in &pieces {
                 copies.push(CopyRef {
                     class: c.class,
                     to: &c.to,
@@ -6723,12 +6694,7 @@ impl Host {
                 }
             }
             crate::submitzones::to(crate::submitzones::Place::SmallCopies);
-            let bytes = copies.iter().fold(0u64, |acc, c| acc.saturating_add(c.len));
-            if direct_limit > 0 && scattered.is_empty() && bytes <= direct_limit {
-                self.direct_copy_send_refs(number, &copies);
-            } else {
-                self.copy_send_refs(number, &copies);
-            }
+            self.copy_send_refs(number, &copies);
             if let Some((_, ref buffer)) = heap {
                 crate::submitzones::to(crate::submitzones::Place::SmallScatter);
                 self.scatter_send(number, buffer, &mut scattered);
@@ -6935,12 +6901,11 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
-        self.copies_send(number, copies, false);
+        self.copies_send(number, copies);
     }
 
-    /// The copies in runs, on the copy queue, or with `direct` on the
-    /// graphics queue in the host's own lists.
-    fn copies_send(&self, number: u64, copies: &[CopyRef<'_>], direct: bool) {
+    /// The copies in runs, on the copy queue.
+    fn copies_send(&self, number: u64, copies: &[CopyRef<'_>]) {
         if copies.is_empty() {
             return;
         }
@@ -6949,15 +6914,9 @@ impl Host {
         if runs.is_empty() {
             return;
         }
-        let take = || if direct { self.small_list() } else { self.copy_list() };
-        let queue = if direct { &self.queues[crate::queues::GRAPHICS] } else { &self.copy_queue };
+        let take = || self.copy_list();
+        let queue = &self.copy_queue;
         let finish = |small: Small, local: [u64; 2 * COPY_CLASSES]| {
-            if direct {
-                self.card_sent(crate::queues::GRAPHICS);
-                keep_small(number, small, Vec::new());
-                copykick::counted(&local);
-                return;
-            }
             keep_copy(number, small);
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
@@ -7034,17 +6993,11 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        if direct {
-                            crate::cardzones::layer(&list, true, "layer: uploads on the graphics queue");
-                        }
                         for (r_idx, run) in runs.iter_mut().enumerate() {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
                             emit_run(&list, run, &mut local);
-                        }
-                        if direct {
-                            crate::cardzones::layer_close(&list);
                         }
                         list.Close()?;
                         queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -7052,7 +7005,7 @@ impl Host {
                     })
                 };
                 if let Err(e) = sent {
-                    fail(format_args!("copies could not be sent (on the graphics queue: {direct}) ({e})"));
+                    fail(format_args!("copies could not be sent ({e})"));
                 }
                 finish((lease, list), local);
                 return;
@@ -7072,20 +7025,14 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    if direct {
-                        crate::cardzones::layer(&list, true, "layer: uploads on the graphics queue");
-                    }
                     emit_run(&list, run, &mut local);
-                    if direct {
-                        crate::cardzones::layer_close(&list);
-                    }
                     list.Close()?;
                     queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
             };
             if let Err(e) = sent {
-                fail(format_args!("copies could not be sent (on the graphics queue: {direct}) ({e})"));
+                fail(format_args!("copies could not be sent ({e})"));
             }
             finish((lease, list), local);
         }
@@ -9672,13 +9619,6 @@ impl Host {
         self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
-        // `LARP_DIRECT_COPY_KB` may copy this submission's uploads on its own queue.
-        let can_direct_copies = late && queue == crate::queues::GRAPHICS && !self.has_flights(crate::queues::COMPUTE);
-        let early_readback = if crate::perf_flags::opt_copy_batch() && crate::perf_flags::early_copy_kick() {
-            self.early_copy_send(this_submission, can_direct_copies)
-        } else {
-            Vec::new()
-        };
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
@@ -9913,7 +9853,7 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission, can_direct_copies, early_readback);
+            self.small_and_heap_send(this_submission);
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
         } else {
             if crate::shadow::owned_sends_waiting() {

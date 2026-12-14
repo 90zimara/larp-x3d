@@ -1453,10 +1453,6 @@ against it); a run whose game gives another value than its console's warns once.
 - `LARP_FED_LEAD=0` (on by default; 1.3): the fed graphics heap's copy lies 15 lines of 64 KiB into its host heap, so
   a typed buffer view in its first lines that is not on an element is made on a buffer placed before the copy instead
   of being left null (`crate::fedlead`; NoneNameDev/SomeRandomGame). `0`: the copy at the heap's start, as before.
-- `LARP_HEAPFEED_COALESCE=1` (off; 1.3): a fed heap upload that follows the last one queued in both the card buffer
-  and its upload arena grows that copy instead of cutting a piece and queuing a copy of its own, and an announcement
-  that meets none of the card's own ranges takes no vector (fewer `CopyBufferRegion` calls; SomeRandomGame). Not with
-  `LARP_HEAPFEED_SHARDS`, whose lanes queue their own.
 - `LARP_DXIL_OPT=1` (off; 1.3): two more clean-up passes of the translator, pass bits 256 (arithmetic made only of
   values from outside a loop moved to the block that enters it; no memory read and no division moves) and 512 (`x-x`,
   `x^x`, constants of the same operation in a row, a select tested again). Part of the shader cache's key: turning it
@@ -1797,8 +1793,6 @@ and the PR's defaults that turned switches on (`LARP_VRS`, which lowers the shad
 | `LARP_RT_TOP_BATCH=1` | The top levels of one build call share one upload of the bottom levels' table and one barrier before their instance passes. |
 | `LARP_RT_FEWER_BARRIERS=1` | The ray-tracing builds leave out three barriers others cover: the one before a call of top levels alone (not with `LARP_RT_NARROW_BARRIERS`), the one beside the post-build transition, and the last one when no compacted size was copied. |
 | `LARP_BARRIER_SUBSUME=1` | A global barrier that another of the same title barrier call covers (every stage and access it orders) is left out, with or without `LARP_BARRIER_DEDUP`. |
-| `LARP_INDIRECT_CLAMP_FAST=1` | The indirect-argument clamp's compute pass charges a group whose records all fit in one step and counts its diagnostics once a group (eyyun, larpcity/larp #1477 with its saturation fix). |
-| `LARP_BIG_CARD_COPIES=1` | Host copies of the game's buffers in the card's memory up to 4 GiB (from 1) and mapped windows up to 8 GiB (from 4), still under the card's budget: for 16-24 GB cards. |
 | `LARP_DETILE_LUT=1` | Textures copy a mip outside the tail one 64 KB/4 KB/256 B block at a time with precomputed swizzle tables, rows sharing a 64-byte line copied together (upstream #1716). The same bytes as the row copy (tested); falls back to it when a block lies past the memory given. |
 | `LARP_FILES_FAST_DRIVES=0` | On by default since 1.3 (`=0` turns it off). A game path on a drive letter nothing mounted is passed on without taking the drives' lock or converting it (RussianSanta12, #1952). |
 | `LARP_DEFER_UNUSED_COMPUTE=1` | The PR's `LARP_PIPELINE_TIERS` is the same change as PR #261, already in 1.3, so it is not a switch of its own: `LARP_DEFER_UNUSED_COMPUTE=1` makes the compute pipelines no earlier run dispatched with in the background after the hold, and the listed pipelines are always queued largest first (a cold first start went from 13.0 to 8.4 min in the PR). 1.3's worker tiers (menu, play, `LARP_PLAY_COMPILERS`) set the worker count. `LARP_PSO_CSV=<file>`: one row per program from the offline `larp translate --pipelines`. |

@@ -257,14 +257,6 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
-/// [`CARD_MOST`] with `LARP_BIG_CARD_COPIES=1`: 4 GiB, for 16-24 GB cards (PR #272; still under
-/// the card budget, `crate::cardmem::may_place`).
-const CARD_MOST_BIG: u64 = 4096 << 20;
-
-/// [`CARD_MOST`], or [`CARD_MOST_BIG`] with `LARP_BIG_CARD_COPIES=1`.
-fn card_most() -> u64 {
-    if crate::perf_flags::big_card_copies() { CARD_MOST_BIG } else { CARD_MOST }
-}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -302,7 +294,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, card_most());
+    let (least, most) = (CARD_LEAST, CARD_MOST);
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -349,9 +341,6 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
-/// [`WINDOW_MAPPED_MOST`] with `LARP_BIG_CARD_COPIES=1`: 8 GiB (PR #272), so a 16-24 GB card keeps
-/// the title's windows in its memory (still under the card budget).
-const WINDOW_MAPPED_MOST_BIG: u64 = 8192 << 20;
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -416,7 +405,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size
-        > if crate::perf_flags::big_card_copies() { WINDOW_MAPPED_MOST_BIG } else { WINDOW_MAPPED_MOST }
+        > WINDOW_MAPPED_MOST
     {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
@@ -4081,16 +4070,6 @@ fn slab_fill_held(
 /// submission ([`owned_sends`]).
 pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
-}
-
-/// (`LARP_EARLY_COPY_KICK`) The bytes of the uploads waiting that are not
-/// readback objects', not taken.
-pub(crate) fn owned_pending_bytes() -> u64 {
-    if !owned_sends_waiting() {
-        return 0;
-    }
-    let s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    s.sends.iter().filter(|send| send.copy.readback().is_none()).fold(0u64, |acc, send| acc.saturating_add(send.len))
 }
 
 /// The uploads waiting, in the order they were made, taken by submission

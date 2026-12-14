@@ -456,22 +456,8 @@ impl Feed {
     ) -> Result<(), Want> {
         let len = (to - from) as u64;
         let at = (from - start) as u64;
-        // `LARP_HEAPFEED_COALESCE`: right after the last copy queued, in both
-        // the card buffer and its arena, that copy grows instead (SomeRandomGame).
-        let grown = match self.queued.last_mut() {
-            Some(last) if crate::perf_flags::heapfeed_coalesce() && last.at + last.len == at => last
-                .arena
-                .and_then(|arena| self.staging.try_extend(arena, last.offset + last.len, len))
-                .inspect(|_| last.len += len),
-            _ => None,
-        };
-        let (data, new) = match grown {
-            Some(data) => (data, None),
-            None => {
-                let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-                (data, Some(Queued { buffer, offset, arena, at, len }))
-            }
-        };
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let new = Queued { buffer, offset, arena, at, len };
         if self.direct != 0 {
             direct::queued(from - start, to - start);
         }
@@ -484,7 +470,7 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.extend(new);
+            self.queued.push(new);
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
@@ -492,7 +478,7 @@ impl Feed {
             Some(later) => later.push((from, data, to - from)),
             None => take(from, data, to - from),
         }
-        self.queued.extend(new);
+        self.queued.push(new);
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -723,20 +709,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            // (`LARP_HEAPFEED_COALESCE`) No vector where none of the card's own ranges is met.
-            let own = &feed.cards_own;
-            let clear = crate::perf_flags::heapfeed_coalesce()
-                && own.get(own.partition_point(|&(_, b)| b <= from)).is_none_or(|&(a, _)| a >= to);
-            let (whole, cut);
-            let pieces: &[(usize, usize)] = if clear {
-                whole = [(from, to)];
-                &whole
-            } else {
-                cut = outside(from, to, own);
-                &cut
-            };
+            let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for &(a, b) in pieces {
+            for &(a, b) in &pieces {
                 let later = if unlocked() { Some(&mut later) } else { None };
                 let done = if feed.put_direct(start, a, b, &mut in_place) { Ok(()) } else { feed.queue(start, a, b, &mut made, later) };
                 match done {
@@ -1947,15 +1922,6 @@ fn lie_line(frames: f64) {
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
-}
-
-/// (`LARP_EARLY_COPY_KICK`, `LARP_DIRECT_COPY_KB`) The bytes of the copies
-/// waiting ([`queued`]), not taken.
-pub(crate) fn queued_bytes() -> u64 {
-    if !queued() {
-        return 0;
-    }
-    feed().queued.iter().fold(0u64, |acc, q| acc.saturating_add(q.len))
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`

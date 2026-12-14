@@ -225,21 +225,6 @@ impl Staging {
         }
     }
 
-    /// (`LARP_HEAPFEED_COALESCE`, after NoneNameDev/SomeRandomGame) Grows the
-    /// last piece cut from `arena`, whose bytes end at `end`, by `len` bytes
-    /// right after them, for the same copy: where they are written. None
-    /// where `arena` is not the current one, a piece was cut after it, or
-    /// there is no room; nothing changed then.
-    pub(crate) fn try_extend(&mut self, arena: usize, end: u64, len: u64) -> Option<*mut u8> {
-        if self.current != Some(arena) {
-            return None;
-        }
-        let a = self.arenas[arena].as_mut()?;
-        a.used = grown(a.used, end, len)?;
-        // SAFETY: `[end, end + len)` lies inside the arena's mapping (`ARENA` bytes, [`grown`]).
-        Some(unsafe { a.data.add(end as usize) })
-    }
-
     /// Whether the current arena has room for `piece` bytes.
     fn has_room(&self, piece: u64) -> bool {
         self.current.is_some_and(|i| self.arenas[i].as_ref().is_some_and(|a| a.used + piece <= ARENA))
@@ -292,30 +277,9 @@ pub(crate) struct Made {
     len: u64,
 }
 
-/// [`Staging::try_extend`]'s arena use after growing the piece that ends at
-/// `end` by `len`, where the arena's use `used` ends with that piece (its
-/// last 16-byte padding) and it fits.
-fn grown(used: u64, end: u64, len: u64) -> Option<u64> {
-    let after = end.checked_add(len)?.next_multiple_of(16);
-    (len > 0 && used == end.next_multiple_of(16) && after <= ARENA).then_some(after)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_piece_grows_only_at_the_arena_end() {
-        // A piece [32, 40): use padded to 48; 24 bytes more end at 64.
-        assert_eq!(grown(48, 40, 24), Some(64));
-        assert_eq!(grown(48, 48, 8), Some(64));
-        // Another piece was cut after it, or nothing to add.
-        assert_eq!(grown(64, 40, 8), None);
-        assert_eq!(grown(48, 40, 0), None);
-        // Past the arena.
-        assert_eq!(grown(ARENA - 16, ARENA - 20, 24), None);
-        assert_eq!(grown(ARENA - 16, ARENA - 20, 20), Some(ARENA));
-    }
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {

@@ -460,13 +460,13 @@ From sozialamt's pull request #272 on the public repository (RicerBoy/DropItLike
 branch `port/pr272`, for 1.3), read from its commits and ported by hand, every switch off by default; README "PR #272
 ports" lists them. By sozialamt: the exact DXIL folds and lowering (`LARP_DXIL_EXACT`, `crates/larp-shader/src/emit/
 bitcode/opt.rs`, `lower.rs`), the ray-tracing build stats, top batch and barrier trims (`crates/larp-gpu/src/rtbuilds.rs`,
-`rt.rs`), `LARP_BARRIER_SUBSUME` (`barriers.rs`), `LARP_BIG_CARD_COPIES`,
+`rt.rs`), `LARP_BARRIER_SUBSUME` (`barriers.rs`),
 the pipeline tiers (in 1.3 as PR #261's `LARP_DEFER_UNUSED_COMPUTE`) and `LARP_PSO_CSV` (`pipeline/make.rs`, `apps/larp/src/translate.rs`), and the paired bench
 (`scripts/bench-ab.ps1`, `bench-read.ps1`, PowerShell here). The community work it carried, each named in its commit:
-- eyyun: #1477 and its saturation fix (`LARP_INDIRECT_CLAMP_FAST`, `indirect.rs`); #1450 (residency priorities) was here
+- eyyun: #1450 (residency priorities) was here
   already (`LARP_RESIDENCY_PRIORITY`); #1526 and #1566 (seqlocks in `regions.rs`, `finals.rs`) are not ported (the
-  heap-range checks are lock-free here already with `LARP_HEAP_RANGES_LOCKFREE`); #1602 (heap-feed copies joined) was
-  here already as `LARP_HEAPFEED_COALESCE`;
+  heap-range checks are lock-free here already with `LARP_HEAP_RANGES_LOCKFREE`); #1602 (heap-feed copies joined) is
+  not here;
 - vanya890: #2389 was here already;
 - RussianSanta12: #1952 (`crates/larp-hle/src/modules/files.rs`: the path fixes, `LARP_FILES_FAST_DRIVES`);
 - RedactedMule / Bad3r: #1836 (`draw.rs` `forget_heap`, `memory.rs`, `descriptor.rs`);
@@ -712,10 +712,9 @@ From cuddlyblanket/larp-frontier v2026.12.07.RC1 (the release's source, GPL-3.0-
   via CNF's larp 2026-12-07 and frontier.
 
 From funkyraptorzz/funk-larp (github.com/funkyraptorzz/funk-larp, GPL-3.0-or-later), by finn, for 1.3 (branch
-`port/remaining-125`), off by default here: the copy queue's early kick, uploads on the graphics queue and the
-high-priority copy queue (`LARP_EARLY_COPY_KICK`, `LARP_DIRECT_COPY_KB`, `LARP_COPY_QUEUE_HIGH_PRIO`;
-`crates/larp-gpu/src/host/copykick.rs`, `small_and_heap_send` and `copies_send` in `host.rs`, `perf_flags.rs`), its
-13fdf3c, made opt-in in its ae1b13f, fitted to larp-dilih's copy path; the frame clock held to the frame-rate cap
+`port/remaining-125`), off by default here: from its 13fdf3c (made opt-in in its ae1b13f), fitted to larp-dilih's copy
+path, what `crates/larp-gpu/src/host/copykick.rs` still holds (its switches, `LARP_EARLY_COPY_KICK`,
+`LARP_DIRECT_COPY_KB` and `LARP_COPY_QUEUE_HIGH_PRIO`, are no longer here); the frame clock held to the frame-rate cap
 (`LARP_RATE_FLOOR`; `crates/larp-gpu/src/frame.rs`, the apply hook in `crates/larp-hle/src/settings.rs`), its c705f19.
 
 From GIMZZY's guide fixes patch (2026-12-07, GPL-3.0-or-later, made on GIMZZY's larp fork), for 1.3 (branch
@@ -729,8 +728,7 @@ v3 text, its README says "or later"; by Nikz, a fork of larp with a launcher), r
 `port/srg`), fitted to larp-dilih: the fed graphics heap's lead lines for typed views in its first lines
 (`LARP_FED_LEAD`, on; `crates/larp-gpu/src/fedlead.rs`, `shadow.rs` `on_element`/`fed_copy`, `Host::uav_buffer_in_heap`),
 and off by default: the
-declared ranges by map (`crates/larp-gpu/src/host/lean.rs`, now in `LARP_LAZY_TOUCH`'s gathering only), adjacent fed heap uploads in one copy
-(`LARP_HEAPFEED_COALESCE`; `heapfeed.rs` `Feed::queue`, `staging.rs` `try_extend`), staged
+declared ranges by map (`crates/larp-gpu/src/host/lean.rs`, now in `LARP_LAZY_TOUCH`'s gathering only), staged
 view slots back after the running submissions (`LARP_STAGED_FENCE`; `descriptor/stage.rs`); and, always on, no vector
 per list for the submission's backs and writes and no move of the retired list when nothing finished (`host.rs`). Reviewed
 again for 1.3 (branch `perf/srg2`), on by default: a finer texture level shown only once its copy ran on the card

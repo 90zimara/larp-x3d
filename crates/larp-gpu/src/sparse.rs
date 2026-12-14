@@ -182,11 +182,6 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
-/// (`LARP_EARLY_COPY_KICK`) Whether tile mappings wait for [`send`].
-pub(crate) fn pending() -> bool {
-    PENDING.load(Ordering::Acquire)
-}
-
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
 
