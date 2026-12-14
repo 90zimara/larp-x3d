@@ -176,6 +176,36 @@ pub unsafe fn scrub_env() {
     }
 }
 
+/// Other forks' names for switches of ours, no longer read (14-dic-2026): `(old, use)`.
+pub const RENAMED: &[(&str, &str)] = &[
+    ("DARNER_HDR", "LARP_HDR"),
+    ("DARNER_HDR_PAPER_WHITE", "LARP_HDR_PAPER_WHITE"),
+    ("DARNER_HDR_MAX_NITS", "LARP_HDR_MAX_NITS"),
+    ("DARNER_DSTORAGE_STAGING_MB", "LARP_DSTORAGE_STAGING_MB"),
+    ("DARNER_DSTORAGE_WORKERS", "LARP_DSTORAGE_WORKERS"),
+    ("DARNER_TRAINER", "LARP_TRAINER"),
+    ("DARNER_CONTROLS", "LARP_CONTROLS"),
+    ("DARNER_DARK_TITLE", "LARP_DARK_TITLE"),
+    ("DARNER_MOUSE_SENS", "LARP_MOUSE_SENS"),
+    ("DARNER_MOUSE_INVERT_Y", "LARP_MOUSE_INVERT_Y"),
+    ("DARNER_WHEEL_SCROLL_INVERT", "LARP_WHEEL_SCROLL_INVERT"),
+    ("DARNER_CONTROL_SCHEME", "LARP_CONTROL_SCHEME"),
+    ("DARNER_DS_TRIGGER_RUMBLE", "LARP_DS_TRIGGER_RUMBLE"),
+    ("VICTORY_OWNED_DURABLES", "LARP_OWNED"),
+];
+
+/// One warning at the start for each name of [`RENAMED`] the environment still sets.
+pub fn say_renamed() {
+    for (old, new) in renamed_set(|n| std::env::var_os(n).is_some()) {
+        tracing::warn!("{old} is no longer read: use {new}");
+    }
+}
+
+/// The entries of [`RENAMED`] whose old name `is_set` says is set.
+fn renamed_set(is_set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+    RENAMED.iter().copied().filter(|(old, _)| is_set(old)).collect()
+}
+
 /// Switches from dilih-stable 1.4.1 that are on by default there and that this fork keeps off unless
 /// asked (noche141, 13-dic-2026): `(name, why)`. Measured on an RTX 5080 at 4K DLSS Quality (the
 /// bench's scene, two rounds each, `larp-tools\notas\noche141.md`). `LARP_FAST_FP` and
@@ -266,6 +296,15 @@ mod tests {
         assert_eq!(names(&[("LARP_RT_FAST_TRACE", "3")]), ["LARP_RT_FAST_TRACE"]);
         assert_eq!(names(&[("LARP_RT_FAST_TRACE", " 4 ")]), ["LARP_RT_FAST_TRACE"]);
         assert!(names(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_renamed_switch_is_said_with_its_new_name() {
+        assert_eq!(renamed_set(|n| n == "DARNER_HDR"), [("DARNER_HDR", "LARP_HDR")]);
+        assert!(renamed_set(|n| n == "LARP_HDR").is_empty());
+        for (old, new) in RENAMED {
+            assert!(!old.starts_with("LARP_") && new.starts_with("LARP_"), "{old}");
+        }
     }
 
     #[test]

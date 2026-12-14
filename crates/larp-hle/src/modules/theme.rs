@@ -59,9 +59,7 @@ mod imp {
     }
 
     pub(crate) fn apply(hwnd: HWND) {
-        let setting = std::env::var("LARP_DARK_TITLE")
-            .or_else(|_| std::env::var("DARNER_DARK_TITLE"))
-            .ok();
+        let setting = std::env::var("LARP_DARK_TITLE").ok();
         let Some(dark) = wants_dark(Mode::parse(setting.as_deref()), apps_use_light_theme()) else {
             return;
         };

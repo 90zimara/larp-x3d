@@ -960,7 +960,7 @@ pub fn chosen(key: &str) -> Option<&'static str> {
 
 /// settings.ini's `owned_addons`: the store ids of add-ons the user owns, as
 /// text (no list of choices; `modules::xstore` reads it once, at the start,
-/// after `LARP_OWNED_DURABLES`, `LARP_OWNED` and `VICTORY_OWNED_DURABLES`).
+/// after `LARP_OWNED_DURABLES` and `LARP_OWNED`).
 const OWNED_ADDONS_KEY: &str = "owned_addons";
 static OWNED_ADDONS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 

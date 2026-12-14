@@ -1,7 +1,7 @@
 //! XStore as an offline console answers it: the game's own licence is
 //! local and active (a full, owned game); the user owns no add-ons but
 //! those named in `LARP_OWNED_DURABLES`, `LARP_OWNED` (the launcher's Owned
-//! add-ons row), `VICTORY_OWNED_DURABLES` or settings.ini's `owned_addons`
+//! add-ons row) or settings.ini's `owned_addons`
 //! (durables the user bought on their console account, whose licences are
 //! then valid); what
 //! needs the store service (catalog, consumables, purchase and update
@@ -172,9 +172,8 @@ fn parse_owned(raw: &str) -> (Vec<String>, Vec<String>) {
 }
 
 /// Where the owned ids come from, the first set of: `LARP_OWNED_DURABLES`,
-/// `LARP_OWNED`, `VICTORY_OWNED_DURABLES` (Bad3r's alias, from larp-linux
-/// 8c32f20), settings.ini's `owned_addons`. Its name and its text.
-fn owned_source<'a>(given: [(&'static str, Option<&'a str>); 4]) -> Option<(&'static str, &'a str)> {
+/// `LARP_OWNED`, settings.ini's `owned_addons`. Its name and its text.
+fn owned_source<'a>(given: [(&'static str, Option<&'a str>); 3]) -> Option<(&'static str, &'a str)> {
     given.into_iter().find_map(|(name, text)| text.map(|t| (name, t)))
 }
 
@@ -186,12 +185,11 @@ fn owned_ids() -> &'static [String] {
     static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     OWNED.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();
-        let (durables, owned, victory) = (var("LARP_OWNED_DURABLES"), var("LARP_OWNED"), var("VICTORY_OWNED_DURABLES"));
+        let (durables, owned) = (var("LARP_OWNED_DURABLES"), var("LARP_OWNED"));
         let file = crate::settings::owned_addons();
         let Some((from, text)) = owned_source([
             ("LARP_OWNED_DURABLES", durables.as_deref()),
             ("LARP_OWNED", owned.as_deref()),
-            ("VICTORY_OWNED_DURABLES", victory.as_deref()),
             ("owned_addons in settings.ini", file),
         ]) else {
             return Vec::new();
@@ -524,14 +522,13 @@ mod owned_tests {
 
     #[test]
     fn the_first_list_given_wins_the_file_last() {
-        let given = |d, o, v, f| owned_source([("LARP_OWNED_DURABLES", d), ("LARP_OWNED", o), ("VICTORY_OWNED_DURABLES", v), ("file", f)]);
-        assert_eq!(given(Some("A"), Some("B"), Some("C"), Some("D")), Some(("LARP_OWNED_DURABLES", "A")));
-        assert_eq!(given(None, Some("B"), Some("C"), Some("D")), Some(("LARP_OWNED", "B")));
-        assert_eq!(given(None, None, Some("C"), Some("D")), Some(("VICTORY_OWNED_DURABLES", "C")));
-        assert_eq!(given(None, None, None, Some("D")), Some(("file", "D")));
-        assert_eq!(given(None, None, None, None), None);
+        let given = |d, o, f| owned_source([("LARP_OWNED_DURABLES", d), ("LARP_OWNED", o), ("file", f)]);
+        assert_eq!(given(Some("A"), Some("B"), Some("D")), Some(("LARP_OWNED_DURABLES", "A")));
+        assert_eq!(given(None, Some("B"), Some("D")), Some(("LARP_OWNED", "B")));
+        assert_eq!(given(None, None, Some("D")), Some(("file", "D")));
+        assert_eq!(given(None, None, None), None);
         // Set but empty still wins: an empty LARP_OWNED turns the file's list off.
-        assert_eq!(given(None, Some(""), None, Some("D")), Some(("LARP_OWNED", "")));
+        assert_eq!(given(None, Some(""), Some("D")), Some(("LARP_OWNED", "")));
     }
 
     #[test]

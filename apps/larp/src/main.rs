@@ -223,6 +223,7 @@ fn main() -> Result<()> {
     // SAFETY: no other thread runs yet.
     unsafe { larp_core::sense::fork_defaults() };
     larp_core::sense::say_dev();
+    larp_core::sense::say_renamed();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();

@@ -565,7 +565,7 @@ pub(super) fn set_levels(left: f32, right: f32) {
 
 /// Maps a scalar trigger rumble level (`0.0..=1.0`) to DualSense adaptive-trigger
 /// vibration (`0x26`) with dynamic frequency (`28..=80` Hz), or `0x21` rigid wall
-/// when `DARNER_DS_TRIGGER_RUMBLE=wall`.
+/// when `LARP_DS_TRIGGER_RUMBLE=wall` (Darner's `DARNER_DS_TRIGGER_RUMBLE`).
 fn vibration(level: f32) -> Trigger {
     if level <= 0.0 {
         return [0u8; 11];
@@ -576,7 +576,7 @@ fn vibration(level: f32) -> Trigger {
     if force == 0 {
         return [0u8; 11];
     }
-    if std::env::var("DARNER_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall") {
+    if std::env::var("LARP_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall") {
         zone_effect(0x21, force, 0)
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;
@@ -2639,10 +2639,10 @@ mod tests {
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then
-    /// prints every change of state for `DARNER_PAD_SECONDS` (default 20).
+    /// prints every change of state for `LARP_PAD_SECONDS` (default 20).
     #[cfg(windows)]
     #[test]
-    #[ignore = "needs a pad: cargo test -p darner-hle connected_playstation_pads -- --ignored --nocapture"]
+    #[ignore = "needs a pad: cargo test -p larp-hle connected_playstation_pads -- --ignored --nocapture"]
     fn connected_playstation_pads() {
         use std::time::{Duration, Instant};
         let found = Instant::now();
@@ -2658,7 +2658,7 @@ mod tests {
         for &id in &ids {
             rumble(id, 0, 0);
         }
-        let seconds = std::env::var("DARNER_PAD_SECONDS")
+        let seconds = std::env::var("LARP_PAD_SECONDS")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(20);

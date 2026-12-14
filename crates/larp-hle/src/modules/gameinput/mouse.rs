@@ -41,7 +41,6 @@ pub(super) fn controls_mode() -> ControlsMode {
     static MODE: OnceLock<ControlsMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let v = std::env::var("LARP_CONTROLS")
-            .or_else(|_| std::env::var("DARNER_CONTROLS"))
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
@@ -493,24 +492,23 @@ fn first_config() -> Loaded {
                 );
             }
         }
-        let env = |name: &str| std::env::var(name).or_else(|_| std::env::var(name.replacen("LARP_", "DARNER_", 1)));
         let truthy = |v: &str| v == "1" || v.eq_ignore_ascii_case("true");
 
         let custom = binds::parse_ini(&text);
         // The launcher's mouse rows (the environment) over controls.ini: the package
         // ships the keymap as controls.ini, with its own sensitivity and invert_y.
-        let sens = env("LARP_MOUSE_SENS")
+        let sens = std::env::var("LARP_MOUSE_SENS")
             .ok()
             .or_else(|| custom.get("sensitivity").cloned())
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
-        let invert_y = env("LARP_MOUSE_INVERT_Y").map_or_else(
+        let invert_y = std::env::var("LARP_MOUSE_INVERT_Y").map_or_else(
             |_| custom.get("invert_y").is_some_and(|v| truthy(v.trim())),
             |v| v.trim() == "1",
         );
         let wheel_inv = custom.get("wheel_invert").map_or_else(
-            || env("LARP_WHEEL_SCROLL_INVERT").is_ok_and(|v| v.trim() == "1"),
+            || std::env::var("LARP_WHEEL_SCROLL_INVERT").is_ok_and(|v| v.trim() == "1"),
             |v| truthy(v),
         );
         INI_SENS[0].store(sens.to_bits(), Ordering::Relaxed);
@@ -523,7 +521,7 @@ fn first_config() -> Loaded {
         let mut binds = Binds::from_text(&text);
         // The game's control scheme the pad is laid out for: its default, or Classic as up to 1.2.4.2
         // (the variable over controls.ini, as the rows above).
-        let scheme = binds::scheme(env("LARP_CONTROL_SCHEME").ok().or_else(|| custom.get("control_scheme").cloned()).as_deref());
+        let scheme = binds::scheme(std::env::var("LARP_CONTROL_SCHEME").ok().or_else(|| custom.get("control_scheme").cloned()).as_deref());
         binds.use_scheme(scheme);
         let _ = SCHEME.set(scheme);
         tracing::info!(

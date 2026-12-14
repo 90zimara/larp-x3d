@@ -255,7 +255,12 @@ launcher's Controls page too. The log names each pad at the start (`host pads: c
   game's trigger rumble (gunfire, the engine, the road) buzzes over a resistance the game holds on that trigger, and
   the resistance comes back when it stops (`ds_trigger_buzz = off` keeps the resistance alone).
   `ds_trigger_strength` (`LARP_DS_TRIGGER_STRENGTH`): 100% (the game's), 75%, 50%, 25%. `LARP_PAD_EFFECTS_LOG=1` logs
-  the R2 notch's decisions.
+  the R2 notch's decisions. `LARP_DS_TRIGGER_RUMBLE=wall` (Darner's `DARNER_DS_TRIGGER_RUMBLE`): the trigger rumble as
+  a rigid wall instead of a vibration.
+
+Other forks' names for these switches (`DARNER_HDR`, `DARNER_CONTROLS`, `DARNER_MOUSE_SENS`, `VICTORY_OWNED_DURABLES`...)
+are no longer read (14-dic-2026): the log warns at the start for each one set and names the `LARP_` switch to use
+(`larp_core::sense::RENAMED`).
 - `LARP_DS_HID` (on by default since 1.3; `LARP_DS_HID=0` gives these pads back to SDL as in 1.2.4): a DualSense or
   DualShock 4 is read and driven by larp's own HID reader even with SDL3.dll there; SDL keeps the other pads. The
   log says `host pads: left to larp's HID reader` for each. The reader's output report: the motors (legacy rumble emulation, full range), the trigger effects (every mode,
@@ -643,7 +648,7 @@ Ported from other larp repositories (GPL-3.0-or-later), each credited in `CREDIT
   game) before it is kept (the idea of hawttawtyprincess's launcher 1.0.6/1.0.7 setup checks; our code).
 - Owned add-ons (DLC you own): the launcher's Owned add-ons row (Advanced page) gives `LARP_OWNED`; without the
   launcher, settings.ini's `owned_addons = 9PN4LLBR8RCH, ...` (read once at the start). The first set of
-  `LARP_OWNED_DURABLES`, `LARP_OWNED`, `VICTORY_OWNED_DURABLES`, `owned_addons` wins (an empty one too); `none`
+  `LARP_OWNED_DURABLES`, `LARP_OWNED`, `owned_addons` wins (an empty one too); `none`
   turns it off. Store IDs are 12 letters and digits; other words are logged and skipped. Only the listed durables
   get a licence. Each add-on the game asks about is logged once with the answer, then one line with all asked so
   far and the granted ones, commas between, ready for the row; the F10 About page's Owned add-ons row shows them.
