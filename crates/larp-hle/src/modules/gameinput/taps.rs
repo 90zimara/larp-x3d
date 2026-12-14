@@ -1,8 +1,10 @@
 //! A short key or mouse-button tap (bindings.ini, `mnk`) kept pressed until
 //! the title reads the pad once. With an 8 ms poll, a press and its release
 //! can both fall between two of the title's frames, and the title never saw
-//! the tap. A tap is kept at most 100 ms, and only for the pad's own reading;
-//! sticks are left as they are.
+//! the tap. A tap is kept until the title reads it, at most 500 ms, and only
+//! for the pad's own reading; sticks are left as they are. 100 ms (the value
+//! taken from larpcity) dropped clicks during hitches of 100–260 ms: the tap
+//! expired before the title's next frame read the pad.
 //!
 //! From gamingwithhomie's larp (1.1.8, `gameinput/taps.rs`, GPL-3.0), by way of
 //! cuddlyblanket/larp-frontier (9f414d87d). `LARP_KEY_TAPS=0` turns it off.
@@ -10,7 +12,7 @@
 use super::PadState;
 
 /// How long an unread tap is kept, microseconds.
-const KEEP_US: u64 = 100_000;
+const KEEP_US: u64 = 500_000;
 
 #[derive(Default)]
 pub(super) struct Taps {
@@ -94,10 +96,21 @@ mod tests {
         let rest = PadState::default();
         t.poll(PadState { left_trigger: 1., right_x: 0.8, ..rest }, true, 5);
         let second = PadState { buttons: A, ..rest };
-        t.poll(second, true, 80_005);
-        // The trigger's tap expired at 100 ms; A's (from 80 ms) is still kept.
-        assert_eq!(t.poll(rest, true, 100_005), second);
-        assert_eq!(t.poll(rest, false, 105_005), rest);
-        assert_eq!(t.poll(rest, true, 115_005), rest);
+        t.poll(second, true, 400_005);
+        // The trigger's tap expired at 500 ms; A's (from 400 ms) is still kept.
+        assert_eq!(t.poll(rest, true, 500_005), second);
+        assert_eq!(t.poll(rest, false, 505_005), rest);
+        assert_eq!(t.poll(rest, true, 515_005), rest);
+    }
+
+    #[test]
+    fn a_click_survives_a_260ms_hitch() {
+        let rest = PadState::default();
+        let click = PadState { buttons: A, ..rest };
+        let mut t = Taps::default();
+        t.poll(click, true, 1_000);
+        // Released 60 ms later, read by the title only after a 260 ms frame.
+        t.poll(rest, true, 61_000);
+        assert_eq!(t.poll(rest, true, 261_000), click);
     }
 }
