@@ -2005,7 +2005,7 @@ fn create() -> windows::core::Result<Host> {
         // those threads ran, the same shot took 1,000-1,200 ms a frame, and
         // 830-950 ms from the moment they stopped (one run); the owner's A/B
         // with the other RC4 defaults: 1 % lows 24.3 -> 33.3 fps, no long
-        // frames. `LARP_D3D12_BACKGROUND=1` leaves it as it is.
+        // frames.
         crate::background::at_device(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

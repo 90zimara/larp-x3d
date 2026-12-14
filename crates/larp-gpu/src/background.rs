@@ -1,11 +1,11 @@
-//! `LARP_D3D12_BACKGROUND` (since 1.3 RC4 the background work is off by
-//! default; `=1` leaves the runtime's background work as it is): the D3D12
-//! runtime's background processing (the driver
+//! The D3D12 runtime's background processing (the driver
 //! compiling shaders again on its "D3D Background Thread"s, for minutes after
 //! pipelines were made or loaded, 30 to 150 ms of processor a frame in a
 //! traced heavy scene) is switched off for the run with
-//! `ID3D12Device6::SetBackgroundProcessingMode`. From dsvk/bandaid
-//! (GPL-3.0-or-later), after Darner's `DARNER_D3D12_BACKGROUND`.
+//! `ID3D12Device6::SetBackgroundProcessingMode`, always (off by default
+//! since 1.3 RC4; `LARP_D3D12_BACKGROUND=1`, which left it on, is gone).
+//! From dsvk/bandaid (GPL-3.0-or-later), after Darner's
+//! `DARNER_D3D12_BACKGROUND`.
 //!
 //! The call only works with **Windows Developer Mode** on (the registry value
 //! [`DEV_MODE_VALUE`] under [`DEV_MODE_KEY`]); without it the runtime refuses
@@ -32,8 +32,6 @@ pub const DEV_MODE_VALUE: &str = "AllowDevelopmentWithoutDevLicense";
 pub(crate) enum Outcome {
     /// Switched off.
     Off,
-    /// Left on by `LARP_D3D12_BACKGROUND=1`.
-    LeftOn,
     /// The device has no `ID3D12Device6`.
     NoDevice6,
     /// The runtime refused the call (Windows Developer Mode off, as a rule).
@@ -42,7 +40,7 @@ pub(crate) enum Outcome {
 
 impl Outcome {
     /// Whether the driver's background threads still run because the call
-    /// could not switch them off (not because a switch asked for them).
+    /// could not switch them off.
     pub(crate) fn still_running_unasked(self) -> bool {
         matches!(self, Outcome::NoDevice6 | Outcome::Refused)
     }
@@ -55,12 +53,8 @@ pub(crate) fn at_device(device: &ID3D12Device) {
 }
 
 fn switch_off(device: &ID3D12Device) -> Outcome {
-    if larp_core::switch::on("LARP_D3D12_BACKGROUND") {
-        tracing::info!("the runtime's background shader work is left as it is (LARP_D3D12_BACKGROUND=1)");
-        return Outcome::LeftOn;
-    }
     let Ok(device6) = device.cast::<ID3D12Device6>() else {
-        tracing::warn!("LARP_D3D12_BACKGROUND: the device has no ID3D12Device6; background work left as it is");
+        tracing::warn!("the runtime's background shader work: the device has no ID3D12Device6; left as it is");
         return Outcome::NoDevice6;
     };
     // SAFETY: a plain device setting; no event or out value.
@@ -74,10 +68,7 @@ fn switch_off(device: &ID3D12Device) -> Outcome {
     };
     match set {
         Ok(()) => {
-            tracing::info!(
-                ok = true,
-                "the runtime's background shader work is switched off, off by default (LARP_D3D12_BACKGROUND=1 turns it back on)"
-            );
+            tracing::info!(ok = true, "the runtime's background shader work is switched off");
             Outcome::Off
         }
         Err(e) => {
@@ -229,7 +220,6 @@ mod tests {
         assert!(Outcome::Refused.still_running_unasked());
         assert!(Outcome::NoDevice6.still_running_unasked());
         assert!(!Outcome::Off.still_running_unasked());
-        assert!(!Outcome::LeftOn.still_running_unasked(), "LARP_D3D12_BACKGROUND=1 asked for them");
     }
 
     #[test]

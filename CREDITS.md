@@ -765,7 +765,7 @@ by hand, one commit each naming it:
 - From dsvk/bandaid (github.com/dsvk/bandaid, commit a0dd1ec, GPL-3.0-or-later; itself a modified larp carrying
   larp-dilih 1.2.3), fitted to larp-dilih, all off by default: `LARP_MESH_WARM` (`crates/larp-gpu/src/pipeline/make/meshwarm.rs`,
   its `warm_mesh`), `LARP_TEX_AHEAD` (`mips.rs` `tex_ahead`),
-  `LARP_D3D12_BACKGROUND=0` (`background.rs`; bandaid after Darner's `DARNER_D3D12_BACKGROUND`), `LARP_QOS=high` (`crates/larp-hle/src/runtime.rs`),
+  the D3D12 runtime's background work off (`background.rs`, always, no longer behind `LARP_D3D12_BACKGROUND`; bandaid after Darner's `DARNER_D3D12_BACKGROUND`), `LARP_QOS=high` (`crates/larp-hle/src/runtime.rs`),
   `LARP_ARENA_KEEP` (`pager.rs` `keep_pages`, `Kept`; the test is ours),
   `LARP_VIEW_PASS_AHEAD` (bandaid's `LARP_HEAP_AHEAD`, `heapahead.rs`: `viewpass.rs`, `draw.rs` `State::heap_pass`, `queue.rs`
   `submit_own`), `LARP_TRIM` (`heapfeed.rs` `trim`).
@@ -948,8 +948,8 @@ each, with 1.4.1's switches and defaults (`docs/SWITCHES.md`, "dilih-stable 1.4.
 - The Atlas package's Loom C50A, C65A, C66 and C67A (`LARP_RT_PARALLEL_BLAS` there), by way of WhoTookCiips'
   `1.4-atlas` and 1.4.1: `LARP_RT_PARALLEL_BUILDS` (`crates/larp-gpu/src/barriers/rtpar.rs` whole, its hooks in
   `barriers/loom.rs` and `list.rs` `with_recording`, the call's choice and ranges in `rt.rs`).
-- 1.2's Loom C24 and C51C (the Atlas package), as 1.4.1 has them: `LARP_NARROW_INDIRECT` and
-  `LARP_CLAMP_WAIT_NARROW` (`crates/larp-gpu/src/barriers/clampwait.rs`, without 1.4.1's `LARP_SYNC_AFTER_COPY`;
+- 1.2's Loom C24 (the Atlas package), as 1.4.1 has it: `LARP_NARROW_INDIRECT`
+  (`crates/larp-gpu/src/barriers/clampwait.rs`, without 1.4.1's C51C `LARP_CLAMP_WAIT_NARROW` and `LARP_SYNC_AFTER_COPY`;
   `Wait::ClampBefore` in `barriers.rs` and its use in `indirect.rs` `clamp_into_at`).
 - The Atlas package's Loom C63, narrowed as in 1.4.1: `LARP_WDDM_BATCH` (`crates/larp-gpu/src/host/preludes.rs`
   whole and its use in `host.rs` `texture_send`, `texture_drain`, `mips_send`).

@@ -81,7 +81,7 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
-/// `LARP_D3D12_BACKGROUND`: the runtime's background shader work off unless `=1` (since 1.3 RC4).
+/// The runtime's background shader work off (since 1.3 RC4; always since `LARP_D3D12_BACKGROUND` went).
 pub mod background;
 /// `LARP_D3D_BG_IDLE` (dilih-stable 1.4): the driver's background compile threads at idle priority when the runtime refused to stop them.
 mod bgidle;
