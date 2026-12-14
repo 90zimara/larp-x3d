@@ -1291,12 +1291,17 @@ a `larp run` option asks. The nearest safe or sensible value runs instead and th
 
 | Setting or switch | Bad value | What it breaks | Evidence | Now |
 |---|---|---|---|---|
-| `LARP_NVIDIA_SHADOW_REPLACE` | `1` | 16 x 16 shadow blocks above Low soft and lamp shadows (#180); NVIDIA 616.x drivers run out of memory compiling it | 6049d96b2, gamingwithhomie/larp #249 | ignored unless `LARP_DEV=1` |
 | `LARP_AMD_GLASS_PREPASS` | `1` | AMD cards: amdxc64 crashes compiling the breakable-glass prepass | c4d9f9c4f | ignored unless `LARP_DEV=1` |
 | `LARP_NO_SCREEN_GRADIENT` (the launcher's Screen gradient Off) | `1` | the sky: blocks around the sun for some players | #203 | ignored unless `LARP_DEV=1`; the launcher row is held On |
 | `LARP_SHIFT_CLAMP`, `LARP_CLAMP_RANGE` (perf/shader-overhead, not in 1.2.4) | on | the card: device removed at load | runs PERF-SO-arm1, PERF-SO-arm2 | ignored unless `LARP_DEV=1` |
 | `LARP_RT_FAST_TRACE` | `3`, `4` | reflections: PREFER_FAST_BUILD on bottom levels gives possibly blocky reflections | BLAS FAST_BUILD, run AO177 | ignored unless `LARP_DEV=1` |
 | `rt_clarity` (`LARP_RT_CLARITY`) | `rr_passthrough` | reflections: the game's reflection denoiser off feeds raw one-sample noise into Ray Reconstruction and frame generation (grain, smearing in motion) | PR #282 (sov87) | off unless `LARP_DEV=1` |
+
+`LARP_NVIDIA_SHADOW_REPLACE=1` (off; the hand-written replacement of `CS_ShadowRenderTiledCascades`, 191ecaed66eea3b1,
+in place of its translation) left this list on 14-dic-2026 and takes effect without `LARP_DEV=1`: about -2.7 % frame
+time on an RTX 5080. With soft or lamp shadows above Low it can give 16 x 16 shadow blocks (#180), and NVIDIA 616.x
+drivers ran out of memory compiling it (6049d96b2, gamingwithhomie/larp #249). The log says
+`shader replaced hash="191ecaed66eea3b1"` when it is in.
 
 **For developers:** `LARP_DEV=1` (the launcher: `DEV=1` in Advanced → Further switches) turns every guard off,
 for testing a fix; not for normal play. The switches above take effect, and F10 shows every row, the experimental

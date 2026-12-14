@@ -111,13 +111,10 @@ pub struct Breaking {
 }
 
 /// The switches that take effect only with `LARP_DEV=1` (README, "Safe settings").
+/// (`LARP_NVIDIA_SHADOW_REPLACE=1`, the hand-written replacement of 191ecaed66eea3b1, left this list
+/// on 14-dic-2026: it is off unless set, and a player's run that sets it gets it without `LARP_DEV=1`,
+/// which turns every guard off; played with it since x3d-8, -2.7 % frame time.)
 pub const BREAKING: &[Breaking] = &[
-    Breaking {
-        name: "LARP_NVIDIA_SHADOW_REPLACE",
-        bad: &["1"],
-        breaks: "the shadows: 16 x 16 blocks with soft or lamp shadows above Low; NVIDIA 616.x drivers run out of memory compiling it",
-        evidence: "#180, 6049d96b2, gamingwithhomie/larp #249",
-    },
     Breaking {
         name: "LARP_AMD_GLASS_PREPASS",
         bad: &["1"],
@@ -266,10 +263,11 @@ mod tests {
 
     #[test]
     fn breaking_values_are_held_back_and_others_pass() {
-        assert_eq!(names(&[("LARP_NVIDIA_SHADOW_REPLACE", "1")]), ["LARP_NVIDIA_SHADOW_REPLACE"]);
-        assert_eq!(names(&[("LARP_NVIDIA_SHADOW_REPLACE", " 1 ")]), ["LARP_NVIDIA_SHADOW_REPLACE"]);
-        assert!(names(&[("LARP_NVIDIA_SHADOW_REPLACE", "0")]).is_empty());
+        // Off the list: a player's run takes it as it is.
+        assert!(names(&[("LARP_NVIDIA_SHADOW_REPLACE", "1")]).is_empty());
         assert_eq!(names(&[("LARP_AMD_GLASS_PREPASS", "1")]), ["LARP_AMD_GLASS_PREPASS"]);
+        assert_eq!(names(&[("LARP_AMD_GLASS_PREPASS", " 1 ")]), ["LARP_AMD_GLASS_PREPASS"]);
+        assert!(names(&[("LARP_AMD_GLASS_PREPASS", "0")]).is_empty());
         assert_eq!(names(&[("LARP_NO_SCREEN_GRADIENT", "1")]), ["LARP_NO_SCREEN_GRADIENT"]);
         assert!(names(&[("LARP_NO_SCREEN_GRADIENT", "0")]).is_empty());
         // Any on word of a plain switch.

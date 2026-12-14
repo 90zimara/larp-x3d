@@ -991,7 +991,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 hash,
                 driver = ?version,
                 "shader replacement left out: the translation runs (16 x 16 shadow blocks above Low soft and local \
-                 shadows with the replacement, #180; LARP_NVIDIA_SHADOW_REPLACE=1 with LARP_DEV=1 keeps it)"
+                 shadows with the replacement, #180; LARP_NVIDIA_SHADOW_REPLACE=1 keeps it)"
             );
             return None;
         }
