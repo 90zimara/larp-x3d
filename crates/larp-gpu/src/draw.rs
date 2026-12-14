@@ -486,9 +486,6 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
-    /// The refreshes the list's draws asked for under its refresh key (`LARP_DRAW_DEDUP`,
-    /// [`RefreshCache`]).
-    refreshes: RefreshCache,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -566,75 +563,6 @@ impl Asker {
 
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
-
-/// Slots of a [`RefreshCache`].
-const REFRESH_SLOTS: usize = 64;
-
-/// `LARP_DRAW_DEDUP=1` (PR #272): the refreshes of copies that are not only held a list's draws
-/// asked for under the list's [`HostList::refresh_key`], one per slot by a hash (a later ask
-/// takes the slot). While the key stands, an ask in it is in the list's `refreshed` already, and
-/// [`HostList::defer_refresh`] would do nothing: such an ask skips the list's lock and its set.
-/// Off: every ask goes to the copy, as before.
-struct RefreshCache {
-    key: (u64, u64),
-    slots: [(usize, u64, u64); REFRESH_SLOTS],
-}
-
-impl Default for RefreshCache {
-    fn default() -> Self {
-        Self { key: (u64::MAX, u64::MAX), slots: [(0, 0, 0); REFRESH_SLOTS] }
-    }
-}
-
-impl RefreshCache {
-    fn clear(&mut self) {
-        self.key = (u64::MAX, u64::MAX);
-        self.slots.fill((0, 0, 0));
-    }
-
-    fn slot(ptr: usize, address: u64, tag: u64) -> usize {
-        let h = (ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ address.rotate_left(17) ^ tag.rotate_left(37);
-        ((h ^ (h >> 32)) as usize) & (REFRESH_SLOTS - 1)
-    }
-
-    /// Whether `(ptr, address, tag)` was asked under `key` already; noted if not.
-    fn hit_or_record(&mut self, key: (u64, u64), ptr: usize, address: u64, tag: u64) -> bool {
-        if self.key != key {
-            self.key = key;
-            self.slots.fill((0, 0, 0));
-        }
-        let entry = (ptr, address, tag);
-        let slot = &mut self.slots[Self::slot(ptr, address, tag)];
-        if *slot == entry {
-            return true;
-        }
-        *slot = entry;
-        false
-    }
-
-    /// [`crate::shadow::Shadow::refresh`], skipped when asked already under the list's key.
-    fn refresh(&mut self, list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
-        if crate::perf_flags::draw_dedup() && !shadow.only_held() {
-            let len = len.min(shadow.left(address));
-            if self.hit_or_record(list.refresh_key(), std::sync::Arc::as_ptr(shadow) as usize, address, len) {
-                return;
-            }
-        }
-        shadow.refresh(list, address, len, ask);
-    }
-
-    /// [`crate::shadow::Shadow::refresh_exact`], skipped when asked already under the list's key.
-    fn refresh_exact(&mut self, list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
-        if crate::perf_flags::draw_dedup() && !shadow.only_held() {
-            let len = len.min(shadow.left(address));
-            // (apart from a plain refresh of the same range, as `defer_exact` keys it)
-            if self.hit_or_record(list.refresh_key(), std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63) {
-                return;
-            }
-        }
-        shadow.refresh_exact(list, address, len, ask);
-    }
-}
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
@@ -1802,7 +1730,7 @@ struct Picks {
     slots: crate::host::FastMap<u32, Picked>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
-    /// The slots of each watched range (`LARP_WATCH_INDEX`: also in order).
+    /// The slots of each watched range.
     by_watch: watches::Watches,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
@@ -1829,20 +1757,6 @@ impl Span {
     /// The copy, the lowest beginning and the highest end.
     fn ends(&self) -> Option<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
         Some((&self.shadow, *self.from.keys().next()?, *self.to.keys().next_back()?))
-    }
-}
-
-impl Picked {
-    /// (`LARP_PICKS_SAME`) The same entry, watched range and copy span:
-    /// [`Picks`]' maps need no change (SomeRandomGame).
-    fn same(&self, other: &Picked) -> bool {
-        self.entry == other.entry
-            && self.watch == other.watch
-            && match (&self.copy, &other.copy) {
-                (None, None) => true,
-                (Some((a, af, at)), Some((b, bf, bt))) => (af, at) == (bf, bt) && std::sync::Arc::ptr_eq(a, b),
-                _ => false,
-            }
     }
 }
 
@@ -1993,7 +1907,7 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
-fn root_view(list: &HostList, memo: &mut Memo, refreshes: &mut RefreshCache, address: u64, size: u64) -> Option<u64> {
+fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
@@ -2005,13 +1919,13 @@ fn root_view(list: &HostList, memo: &mut Memo, refreshes: &mut RefreshCache, add
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
-        refreshes.refresh(list, &shadow, address, len, ask);
+        shadow.refresh(list, address, len, ask);
         return Some(gpu);
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
     if shadow.owned() {
-        refreshes.refresh(list, &shadow, address, len, ask);
+        shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
@@ -2051,7 +1965,6 @@ fn view_bias(
 /// as root views always were. Counted either way (diagnostics).
 fn refresh_root_srv(
     list: &HostList,
-    refreshes: &mut RefreshCache,
     shadow: &std::sync::Arc<crate::shadow::Shadow>,
     address: u64,
     size: u64,
@@ -2065,12 +1978,12 @@ fn refresh_root_srv(
             crate::rootsize::used(false, address, size, len, left);
             crate::finals::view_bound(address as usize, len as usize);
         }
-        refreshes.refresh_exact(list, shadow, address, len, Ask::sized(Who::RootSrvSized, size));
+        shadow.refresh_exact(list, address, len, Ask::sized(Who::RootSrvSized, size));
         return;
     }
     #[cfg(feature = "diagnostics")]
     crate::rootsize::used(false, address, size, len, left);
-    refreshes.refresh(list, shadow, address, len, Ask::sizeless(Who::RootSrv));
+    shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
 /// Binds host address `gpu` as the root SRV at `param`, or with none the
@@ -2196,30 +2109,17 @@ impl Sent {
             add(N::RootConstantsSame, 1);
             return;
         }
-        // `LARP_DRAW_DEDUP=1`: over constants of the same count, only the words from the first
-        // that changed to the last that did (gamingwithhomie #1065, by way of PR #272).
-        let (first, count) = if crate::perf_flags::draw_dedup()
-            && had.kind == Arg::Constants as u8
-            && had.words.len() == values.len()
-        {
-            let first = had.words.iter().zip(values).position(|(a, b)| a != b).unwrap_or(0);
-            let last = had.words.iter().zip(values).rposition(|(a, b)| a != b).unwrap_or(first);
-            had.words[first..=last].copy_from_slice(&values[first..=last]);
-            (first, last + 1 - first)
-        } else {
-            had.kind = Arg::Constants as u8;
-            had.words.clear();
-            had.words.extend_from_slice(values);
-            (0, values.len())
-        };
+        had.kind = Arg::Constants as u8;
+        had.words.clear();
+        had.words.extend_from_slice(values);
         add(N::RootConstants, 1);
-        let (l, words) = (&list.list, values[first..first + count].as_ptr().cast());
-        // SAFETY: the caller's; `first..first + count` lies within `values`.
+        let (l, count, words) = (&list.list, values.len() as u32, values.as_ptr().cast());
+        // SAFETY: the caller's.
         unsafe {
             if compute {
-                l.SetComputeRoot32BitConstants(param, count as u32, words, first as u32);
+                l.SetComputeRoot32BitConstants(param, count, words, 0);
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count as u32, words, first as u32);
+                l.SetGraphicsRoot32BitConstants(param, count, words, 0);
             }
         }
     }
@@ -2363,7 +2263,6 @@ impl State {
             part,
             scratch,
             memo,
-            refreshes,
             input_vertex,
             input_index,
             input_copies,
@@ -2430,7 +2329,6 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
-        refreshes.clear();
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
@@ -2474,10 +2372,6 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
-        // (`LARP_DRAW_DEDUP=1`: not sent again as it stands, larpcity/larp #1557)
-        if crate::perf_flags::draw_dedup() && self.topology_set && self.topology == topology {
-            return;
-        }
         self.topology = topology;
         self.topology_set = true;
         self.emit_topology(list, topology);
@@ -2690,40 +2584,24 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        // (`LARP_DRAW_DEDUP=1`: what the host list was given stands while no view changes)
-        let mut changed = !crate::perf_flags::draw_dedup();
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i)
-                && *slot != *v
-            {
+            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
                 *slot = *v;
-                changed = true;
             }
         }
-        if changed {
-            self.input_vertex = None;
-        }
+        self.input_vertex = None;
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        let mut changed = !crate::perf_flags::draw_dedup();
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            if *slot != VertexView::default() {
-                *slot = VertexView::default();
-                changed = true;
-            }
+            *slot = VertexView::default();
         }
-        if changed {
-            self.input_vertex = None;
-        }
+        self.input_vertex = None;
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        let next = view.copied().unwrap_or_default();
-        if !crate::perf_flags::draw_dedup() || self.index != next {
-            self.input_index = None;
-        }
-        self.index = next;
+        self.index = view.copied().unwrap_or_default();
+        self.input_index = None;
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -2867,66 +2745,34 @@ impl State {
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-        // (`LARP_DRAW_DEDUP=1`: not sent again as they stand, bit for bit; larpcity/larp #1557)
-        let same = |a: &D3D12_VIEWPORT, b: &D3D12_VIEWPORT| {
-            [a.TopLeftX, a.TopLeftY, a.Width, a.Height, a.MinDepth, a.MaxDepth].map(f32::to_bits)
-                == [b.TopLeftX, b.TopLeftY, b.Width, b.Height, b.MinDepth, b.MaxDepth].map(f32::to_bits)
-        };
-        if crate::perf_flags::draw_dedup()
-            && !viewports.is_empty()
-            && self.viewports.len() == viewports.len()
-            && self.viewports.iter().zip(viewports).all(|(a, b)| same(a, b))
-        {
-            return;
-        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if crate::perf_flags::draw_dedup() && !rects.is_empty() && self.scissors.as_slice() == rects {
-            return;
-        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        if crate::perf_flags::draw_dedup()
-            && let (Some(f), Some(had)) = (factor, self.blend)
-            && had.map(f32::to_bits) == f.map(f32::to_bits)
-        {
-            return;
-        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
-        if crate::perf_flags::draw_dedup() && self.stencil == Some(reference) {
-            return;
-        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        if crate::perf_flags::draw_dedup()
-            && self.depth_bounds.is_some_and(|had| had.map(f32::to_bits) == [min, max].map(f32::to_bits))
-        {
-            return;
-        }
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
     }
 
     pub(crate) fn set_shading_rate(&mut self, list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
         if !crate::vrs::active() {
-            return;
-        }
-        if crate::perf_flags::draw_dedup() && self.vrs_rate == Some((base_rate, combiners)) {
             return;
         }
         self.vrs_rate = Some((base_rate, combiners));
@@ -3389,7 +3235,7 @@ impl State {
                     whole = false;
                     continue;
                 };
-                self.refreshes.refresh(list, &shadow, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: v.size,
@@ -3414,7 +3260,7 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            self.refreshes.refresh(list, &shadow, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size,
@@ -3803,7 +3649,7 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, &mut self.refreshes, address, size)) else {
+                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
@@ -3895,11 +3741,11 @@ impl State {
             }
             Some(s)
         };
-        let ready = |refreshes: &mut RefreshCache, a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a);
             #[cfg(feature = "diagnostics")]
             crate::rootsize::used(true, a, 0, len, s.left(a));
-            refreshes.refresh(list, s, a, len, Ask::sizeless(Who::RootUav));
+            s.refresh(list, a, len, Ask::sizeless(Who::RootUav));
             if writes {
                 s.gpu_writes(list, a, len);
             }
@@ -3947,7 +3793,7 @@ impl State {
             }
         };
         if let Some((a, s)) = &shadow {
-            ready(&mut self.refreshes, *a, s);
+            ready(*a, s);
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -3999,7 +3845,7 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &mut self.refreshes, &s, address, size, s.left(address));
+            refresh_root_srv(list, &s, address, size, s.left(address));
             let gpu = s.gpu(address);
             (gpu, gpu - s.gpu_base())
         };
@@ -4226,9 +4072,8 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        let same = crate::perf_flags::picks_same();
         for (n, &index) in slots.iter().enumerate() {
-            let mut _before = if same { None } else { picks.take(index) };
+            let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -4269,14 +4114,6 @@ impl State {
                 }
                 _ => None,
             };
-            if same {
-                // (`LARP_PICKS_SAME`) Resolved as before: left in place.
-                match (picks.slots.get(&index), &now) {
-                    (Some(was), Some(now)) if was.same(now) => continue,
-                    (None, None) => continue,
-                    _ => _before = picks.take(index),
-                }
-            }
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
                 && let before = &_before
@@ -7418,9 +7255,9 @@ impl State {
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (bounded, at) = {
-            self.refreshes.refresh(list, &args, arguments, len, Ask::sized(Who::Indirect, len));
+            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
-                self.refreshes.refresh(list, s, *at, 4, Ask::sized(Who::Indirect, 4));
+                s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
             }
             // The title's own record is executed where it is, in its host
             // copy: an indirect execution as the title made it. By the
@@ -8312,23 +8149,6 @@ mod pr272_tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
-    }
-
-    /// `LARP_DRAW_DEDUP`'s refresh cache: a repeat under one key hits, an exact refresh is apart
-    /// from a plain one of the same range, and a new key forgets what was asked.
-    #[test]
-    fn refresh_cache_dedups_and_forgets_on_a_new_key() {
-        let mut cache = RefreshCache::default();
-        let (k1, k2) = ((1, 0), (1, 1));
-        let (ptr, address, len) = (0x1234_5678usize, 0x7FFF_0000u64, 4096u64);
-        assert!(!cache.hit_or_record(k1, ptr, address, len));
-        assert!(cache.hit_or_record(k1, ptr, address, len));
-        assert!(!cache.hit_or_record(k1, ptr, address, len | 1 << 63));
-        assert!(cache.hit_or_record(k1, ptr, address, len | 1 << 63));
-        assert!(!cache.hit_or_record(k2, ptr, address, len));
-        assert!(cache.hit_or_record(k2, ptr, address, len));
-        cache.clear();
-        assert!(!cache.hit_or_record(k2, ptr, address, len));
     }
 }
 

@@ -153,12 +153,6 @@ pub(crate) fn heapfeed_coalesce() -> bool {
     env_opt_in(&ON, "LARP_HEAPFEED_COALESCE", "adjacent fed heap uploads in one copy")
 }
 
-/// `LARP_PICKS_SAME=1`: the heap buffer pass leaves a slot that resolved as before in place (`crate::draw`).
-pub(crate) fn picks_same() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_PICKS_SAME", "unchanged picked buffer slots left in place")
-}
-
 /// `LARP_FG_PACE_SMOOTH=1`: frame generation's interval 3/4 history, 1/4 the last step, held to 8-67 ms.
 pub(crate) fn fg_pace_smooth() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -211,16 +205,6 @@ pub(crate) fn unmap_after_copies() -> bool {
     env_opt_in(&ON, "LARP_UNMAP_AFTER_COPIES", "tile unmaps behind the copy queue's writes")
 }
 
-/// `LARP_DRAW_DEDUP=1`: a draw's state set again as it stands is not sent again (topology,
-/// viewports, scissors, blend factor, stencil reference, depth bounds, shading rate, vertex and
-/// index buffers: larpcity/larp #1557), root constants send only the words that changed
-/// (gamingwithhomie #1065), and a list's draws skip refreshes they already asked for under the
-/// same refresh key (PR #272).
-pub(crate) fn draw_dedup() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_DRAW_DEDUP", "draw state and refreshes sent again only when changed")
-}
-
 /// `LARP_INDIRECT_CLAMP_FAST=1`: the indirect clamp's compute pass charges a group whose records
 /// all fit in one step and counts its diagnostics per group (eyyun, larpcity/larp #1477).
 pub(crate) fn indirect_clamp_fast() -> bool {
@@ -240,13 +224,6 @@ pub(crate) fn big_card_copies() -> bool {
 pub(crate) fn sweep_behind() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_opt_in(&ON, "LARP_SWEEP_BEHIND", "idle copies swept behind flights, no settle")
-}
-
-/// `LARP_WATCH_INDEX=1`: the heap buffer pass finds the watched ranges a change meets in an ordered
-/// index, not by asking every range (`crate::draw`'s `Watches`; Dan's Nerr fork, GPL-3.0-or-later).
-pub(crate) fn watch_index() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_WATCH_INDEX", "watched ranges of the heap buffer pass looked up in an index")
 }
 
 /// `LARP_RELAY_PRIORITY=1`: the thread that lands flights and frame generation's pacer above normal priority.

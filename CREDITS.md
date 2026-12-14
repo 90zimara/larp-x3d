@@ -461,7 +461,7 @@ branch `port/pr272`, for 1.3), read from its commits and ported by hand, every s
 ports" lists them. By sozialamt: the exact DXIL folds and lowering (`LARP_DXIL_EXACT`, `crates/larp-shader/src/emit/
 bitcode/opt.rs`, `lower.rs`), the ray-tracing build stats, top batch and barrier trims (`crates/larp-gpu/src/rtbuilds.rs`,
 `rt.rs`), `LARP_BARRIER_SUBSUME` (`barriers.rs`), `LARP_SUBMIT_TRIMS` (`host/trims.rs`, `staging.rs`, the retirements),
-`LARP_COPY_PARALLEL` (`host/copyrec.rs`), `LARP_DRAW_DEDUP`'s refresh cache (`draw.rs`), `LARP_BIG_CARD_COPIES`,
+`LARP_COPY_PARALLEL` (`host/copyrec.rs`), `LARP_BIG_CARD_COPIES`,
 the pipeline tiers (in 1.3 as PR #261's `LARP_DEFER_UNUSED_COMPUTE`) and `LARP_PSO_CSV` (`pipeline/make.rs`, `apps/larp/src/translate.rs`), and the paired bench
 (`scripts/bench-ab.ps1`, `bench-read.ps1`, PowerShell here). The community work it carried, each named in its commit:
 - eyyun: #1477 and its saturation fix (`LARP_INDIRECT_CLAMP_FAST`, `indirect.rs`); #1450 (residency priorities) was here
@@ -477,9 +477,8 @@ the pipeline tiers (in 1.3 as PR #261's `LARP_DEFER_UNUSED_COMPUTE`) and `LARP_P
 - Pavan Rikhi: #2537 (`copystat.rs` `realloc`);
 - egemego: #3033, here already (`FenceRef`);
 - GIMZZY: the exact `f16_short` path (with `LARP_DXIL_EXACT` and `LARP_F16_NATIVE`);
-- gamingwithhomie/larp: #1065 (root constants by changed words, `LARP_DRAW_DEDUP`); #1537 (buffer-object bounds) not
-  ported;
-- larpcity/larp: #1557 (draw state set once, `LARP_DRAW_DEDUP`; the List7 calls), #1161 (`LARP_EARLY_COPY_SIGNAL`),
+- gamingwithhomie/larp: #1537 (buffer-object bounds) not ported;
+- larpcity/larp: #1557 (the List7 calls), #1161 (`LARP_EARLY_COPY_SIGNAL`),
   #1716 (macro-tile detile, `LARP_DETILE_LUT`, `crates/larp-formats/src/texture.rs`); #484 (`LARP_HOST_FLOAT`) not
   ported (the PR withdrew it).
 
@@ -733,8 +732,7 @@ v3 text, its README says "or later"; by Nikz, a fork of larp with a launcher), r
 (`LARP_FED_LEAD`, on; `crates/larp-gpu/src/fedlead.rs`, `shadow.rs` `on_element`/`fed_copy`, `Host::uav_buffer_in_heap`),
 and off by default: the base and interface planes in one draw (`LARP_FUSED_COMPOSITE`; `planes.rs` `fused`), the
 declared ranges by map (`LARP_SUBMIT_LEAN`; `crates/larp-gpu/src/host/lean.rs`), adjacent fed heap uploads in one copy
-(`LARP_HEAPFEED_COALESCE`; `heapfeed.rs` `Feed::queue`, `staging.rs` `try_extend`), unchanged picked slots left in place
-(`LARP_PICKS_SAME`; `draw.rs` `Picked::same`), the 75/25 frame generation interval and the sleep-then-spin waits
+(`LARP_HEAPFEED_COALESCE`; `heapfeed.rs` `Feed::queue`, `staging.rs` `try_extend`), the 75/25 frame generation interval and the sleep-then-spin waits
 (`LARP_FG_PACE_SMOOTH`, `LARP_PRECISE_WAIT`; `dlssfg.rs`, `frame.rs`, `perf_flags.rs`), the sweep behind flights
 (`LARP_SWEEP_BEHIND`; its 8dbf8b5), the relay and pacer threads above normal (`LARP_RELAY_PRIORITY`; its c96c663), staged
 view slots back after the running submissions (`LARP_STAGED_FENCE`; `descriptor/stage.rs`); and, always on, no vector
@@ -874,10 +872,9 @@ For 1.3 (branch `port/nerr-audio`):
 For 1.3 (branch `port/nerr-r5`):
 - Dan's Nerr fork (github.com/larp-dan/nerr-fork, commit ec2f05e "perf: the index-picked view pass looks up the
   ranges a change meets", GPL-3.0-or-later), as carried in Nerr 4.0 r5 (a community integration of CNF's larp,
-  GPL-3.0-or-later), with Nerr's refinement that names a range once when it meets several changes:
-  `LARP_WATCH_INDEX`, the ordered index of the heap buffer pass's watched ranges (`crates/larp-gpu/src/draw/watches.rs`
-  `Watches`, its two tests taken from there and run with the switch off and on). The switch, the unchanged path when
-  it is unset and the test of changes that only touch a range are ours.
+  GPL-3.0-or-later): the two tests of the heap buffer pass's watched ranges (`crates/larp-gpu/src/draw/watches.rs`
+  `Watches`), run on the look at every range; the test of changes that only touch a range is ours. Its ordered index
+  (`LARP_WATCH_INDEX`, off by default) is no longer here.
 For 1.3 (branch `port/pr261`):
 - sozialamt, PR #261 (RicerBoy/DropItLikeItsHot, on 1.2.4.2, commit 844a85043): the listed pipelines compiled
   compute first and largest first (`crates/larp-gpu/src/pipeline/make.rs` `listed`), one pipeline worker per logical

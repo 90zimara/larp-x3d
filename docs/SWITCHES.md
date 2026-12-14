@@ -1447,7 +1447,6 @@ against it); a run whose game gives another value than its console's warns once.
   shadow-copy lookups while it binds, cleared at list close or reset, a new stage sequence or a new frame. It is
   a descriptor-path lookup cache and does not touch `LARP_COPY_SCATTER`'s copies; the two can be on together.
   Not measured here.
-- `LARP_FED_LEAD=0` (on by default; 1.3): the fed graphics heap's copy lies 15 lines of 64 KiB into its host heap, so
 - `LARP_PLANE_FILTER=0` (on by default; 1.3): a present plane larger than the window's picture (the 4K interface
   plane at 1440p, 1.5 texels a pixel) is averaged over each pixel's footprint with four bilinear taps, not sampled
   with one (`planes` `fetch`). 2:1 (1080p) and 1:1 draw as before. `0`: one tap, as in 1.2.4.
@@ -1460,15 +1459,6 @@ against it); a run whose game gives another value than its console's warns once.
   and its upload arena grows that copy instead of cutting a piece and queuing a copy of its own, and an announcement
   that meets none of the card's own ranges takes no vector (fewer `CopyBufferRegion` calls; SomeRandomGame). Not with
   `LARP_HEAPFEED_SHARDS`, whose lanes queue their own.
-- `LARP_PICKS_SAME=1` (off; 1.3): the pass over buffer views picked by index leaves a slot whose entry, watched range
-  and copy span came out as before in place instead of taking it out of its maps and putting it back (SomeRandomGame).
-- `LARP_WATCH_INDEX=1` (off; 1.3): the same pass finds the slots whose watched range of title memory a copy change
-  since the last pass meets in an index of the ranges kept in order by where they begin (the few over 1 MiB are still
-  asked each), instead of asking all of them (some 70,000 to 85,000 ranges for about twenty changes a pass). The same
-  slots are looked at again; only the finding is faster. The pass's first look, and one after more changes or releases
-  than their logs keep, still takes every slot. Works with `LARP_VIEW_PASS_AHEAD` (the pass ahead is the same pass)
-  and `LARP_PICKS_SAME`. Log at start: `perf: watched ranges of the heap buffer pass looked up in an index`. CPU only:
-  the pass's thread (Dan measured the pass 12.0 to 7.6 ms a frame in a drive benchmark).
 - `LARP_DXIL_OPT=1` (off; 1.3): two more clean-up passes of the translator, pass bits 256 (arithmetic made only of
   values from outside a loop moved to the block that enters it; no memory read and no division moves) and 512 (`x-x`,
   `x^x`, constants of the same operation in a row, a select tested again). Part of the shader cache's key: turning it
@@ -1833,7 +1823,6 @@ and the PR's defaults that turned switches on (`LARP_VRS`, which lowers the shad
 | `LARP_OPT_SKIP_UNTOUCHED_LISTS=1` | A title command list with nothing recorded on it (no work, no barrier, no occlusion query) is left out of its submission (Logan, larpcity/larp #1230). |
 | `LARP_EARLY_COPY_SIGNAL=1` | The copy queue is signalled right after a submission's small and heap copies, so it starts on them while the rest is prepared (larpcity/larp #1161). |
 | `LARP_UNMAP_AFTER_COPIES=1` | Tile unmaps of reserved buffers wait for every copy-queue write sent so far (vanya890, larpcity/larp #2378). |
-| `LARP_DRAW_DEDUP=1` | Draw state set again as it stands is not sent again (topology, viewports, scissors, blend factor, stencil reference, depth bounds, shading rate, vertex and index buffers; larpcity/larp #1557), root constants send only the words that changed (gamingwithhomie #1065), and a list's repeated refresh asks skip its lock. |
 | `LARP_INDIRECT_CLAMP_FAST=1` | The indirect-argument clamp's compute pass charges a group whose records all fit in one step and counts its diagnostics once a group (eyyun, larpcity/larp #1477 with its saturation fix). |
 | `LARP_BIG_CARD_COPIES=1` | Host copies of the game's buffers in the card's memory up to 4 GiB (from 1) and mapped windows up to 8 GiB (from 4), still under the card's budget: for 16-24 GB cards. |
 | `LARP_DETILE_LUT=1` | Textures copy a mip outside the tail one 64 KB/4 KB/256 B block at a time with precomputed swizzle tables, rows sharing a 64-byte line copied together (upstream #1716). The same bytes as the row copy (tested); falls back to it when a block lies past the memory given. |

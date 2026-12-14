@@ -161,7 +161,6 @@ $Submit = @{
     LARP_OPT_SKIP_UNTOUCHED_LISTS = '1'
     LARP_EARLY_COPY_SIGNAL        = '1'
     LARP_UNMAP_AFTER_COPIES       = '1'
-    LARP_DRAW_DEDUP               = '1'
     LARP_INDIRECT_CLAMP_FAST      = '1'
     LARP_BIND_FAST                = '1'
 }
