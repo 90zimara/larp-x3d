@@ -135,32 +135,6 @@ const OWN: u64 = LARGE / 2;
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
 
-/// The chunk a large buffer's memory is mapped in: [`CHUNK`], or with
-/// `LARP_GEOMETRY_CHUNK_MB=1|2` that many MiB (`4` or anything else: [`CHUNK`]).
-/// A chunk is held while any piece lies on it, so smaller chunks hold less of
-/// the card's memory beyond the pieces alive (Nerr measured a drive at 4 MiB
-/// holding up to 537 MB of the geometry pool for 471 MB of pieces), at the cost
-/// of more tile mappings, which [`CHUNK`]'s size is there to keep few. From
-/// GIMZZY's larp V4.7 (`pieces.rs` `chunk`, GPL-3.0-or-later), where 1 MiB is
-/// the default; here off until measured.
-fn chunk() -> u64 {
-    static CHOSEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CHOSEN.get_or_init(|| {
-        let chunk = chunk_asked(std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref());
-        if chunk != CHUNK {
-            tracing::info!(chunk_mb = chunk >> 20, "pieces: large buffers mapped in smaller chunks (LARP_GEOMETRY_CHUNK_MB)");
-        }
-        chunk
-    })
-}
-
-/// [`chunk`] for the switch's value.
-fn chunk_asked(asked: Option<&str>) -> u64 {
-    match asked.and_then(|v| v.trim().parse::<u64>().ok()) {
-        Some(mb @ (1 | 2)) => mb << 20,
-        _ => CHUNK,
-    }
-}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -455,7 +429,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                chunk(),
+                CHUNK,
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -1638,15 +1612,9 @@ pub(crate) fn report(frames: f64) {
 mod tests {
     use super::*;
 
-    /// `LARP_GEOMETRY_CHUNK_MB`: 1 or 2 MiB when asked, else today's 4.
+    /// A large buffer is whole MiB, and a MiB whole 64 KiB tiles.
     #[test]
-    fn the_geometry_chunk_is_four_mib_unless_asked() {
-        assert_eq!(chunk_asked(None), CHUNK);
-        assert_eq!(chunk_asked(Some("1")), 1 << 20);
-        assert_eq!(chunk_asked(Some(" 2 ")), 2 << 20);
-        assert_eq!(chunk_asked(Some("4")), CHUNK);
-        assert_eq!(chunk_asked(Some("3")), CHUNK);
-        assert_eq!(chunk_asked(Some("0")), CHUNK);
+    fn large_buffers_are_whole_tiles() {
         assert!(LARGE.is_multiple_of(1 << 20) && (1u64 << 20).is_multiple_of(64 << 10));
     }
     use std::ffi::c_void;
