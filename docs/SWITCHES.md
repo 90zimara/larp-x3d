@@ -2208,3 +2208,13 @@ Position fetch stays off and its preview runtime (`D3D12-sm610`,
 `shader-replace-610`) is never packaged; neither are game files, saves,
 caches or logs. The script checks every file against an allowlist before it
 zips.
+
+## skuza-oss/vodka 0.6.2-0.7.1 stability fixes (cand/vodka, 14-dic-2026)
+
+Ported by hand from skuza-oss/vodka (GPL-3.0-or-later) releases 0.6.2 (bc10254), 0.7.0 (ad61e45) and 0.7.1
+(0585b40), one commit each. Each is on by default; `=0` gives the behaviour before the port.
+
+| Switch | What it does |
+|---|---|
+| `LARP_PAIR_HAZARDS` (on; `=0` off) | A compute program of one 64-lane console wave per group whose chosen form runs it as two 32-lane host waves with a group barrier inside a loop each lane leaves on its own (the halves can reach different numbers of barriers: a possible GPU hang), or with two or more returning LDS counter atomics (each half takes them in its own order: particle emitters matched to the wrong textures and positions, blinking or wrong-textured smoke) is translated once more as lane pairs, one host wave carrying the whole console wave; the pairing now carries a one-wave group's group memory lane by lane and its barriers as they are (`bitcode/pairs.rs`). Where it cannot pair, a host of 32-lane waves refuses the program (`... lane pairs refused: <why>` in the log); a replacement with an `.interface` still runs. Part of the translation (the shader cache keys on it). vodka 0.7.1, after larpcity #4326, #6131 and #6509. |
+

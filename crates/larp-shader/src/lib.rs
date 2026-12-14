@@ -146,6 +146,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_NAN_SCRUB",
     "LARP_NO_LIVE_QUADS",
     "LARP_NV_USER_ZERO",
+    "LARP_PAIR_HAZARDS",
     "LARP_RCP_ROUNDED",
     "LARP_RT_TMIN_BIAS",
     "LARP_RT_TMIN_CLAMP",

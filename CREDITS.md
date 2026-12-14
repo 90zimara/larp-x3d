@@ -1028,6 +1028,16 @@ by hand to larp-dilih, one commit each:
   in `lower.rs`, the writer's flags in `bitcode.rs` and the strict outputs in `shader.rs`.
 - VODKA's compute replacements (`LARP_VODKA_SHADERS`): the reading of `<hash>.compute.vodka.dxil` in
   `crates/larp-gpu/src/shader_replace.rs` after 1.4.1's, ours kept where the folder has a replacement of ours.
+From skuza-oss/vodka 0.6.2-0.7.1 (github.com/skuza-oss/vodka, GPL-3.0-or-later; release commits bc10254, ad61e45
+and 0585b40; branch `cand/vodka`), fitted by hand to larp-dilih, one commit each:
+- `LARP_PAIR_HAZARDS` (0.7.1: "keep particle emitters matched to their own textures on 32-lane GPUs" and "avoid a
+  possible GPU hang when two halves of a compute wave reach different numbers of barriers in a loop", which VODKA
+  credits to brunofgmag (larpcity #4326), lysergia25 and christopear (larpcity #6131) and Yahiake (larpcity #6509)):
+  `crates/larp-shader/src/emit/bitcode/pairs.rs` whole as in 0.7.1 (group memory of one console wave carried lane
+  by lane, its barriers kept, and its tests), `Shader::pair_lanes`, `lower.rs` (`own_loop_blocks`, the
+  `loop_barriers` and `split_lds_atomics` of `Lowered`, lane numbers through the pairing) and `mod.rs`
+  (`emit_forms` checking the form that stands, `paired_or_refused`, `kept_text`); the form's hazards are looked up
+  by its DXIL's digest instead of VODKA's `Form` carried through every form.
 
 ## larp-x3d (this fork's public release, 13-Dec-2026)
 

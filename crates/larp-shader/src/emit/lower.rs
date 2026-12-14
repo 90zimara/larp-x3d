@@ -116,6 +116,16 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// A group of one console wave run as two 32-lane host waves with a group barrier in a
+    /// loop each lane leaves on its own: the halves can reach different numbers of barriers
+    /// and wait for each other forever (`LARP_PAIR_HAZARDS`; larpcity #6131, via
+    /// skuza-oss/vodka 0.7.1).
+    pub loop_barriers: bool,
+    /// A group of one console wave run as two 32-lane host waves, whose group memory takes two
+    /// or more returning counter atomics: each host wave's atomics come in their own order,
+    /// so two counters can hand out matching slots to different lanes (`LARP_PAIR_HAZARDS`;
+    /// CS_Visibility `369cbe906ea72764`, particle emitters and their textures; vodka 0.7.1).
+    pub split_lds_atomics: bool,
     /// For tests: each user-data `cbufferLoadLegacy` of the lowered IR, before clean-up, as
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
@@ -939,6 +949,23 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
         tests[d] = again && rejoin;
     }
     Some(tests)
+}
+
+/// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a block
+/// of its region, which only the lanes still going around run (the loop's other blocks). The
+/// threads of a group pass through each of them a different number of times. None with an
+/// indirect exit. (skuza-oss/vodka 0.7.1, for `LARP_PAIR_HAZARDS`.)
+pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
 }
 
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
@@ -1965,8 +1992,11 @@ impl<'a> Lower<'a> {
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
-                // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                // (a branch the wave takes together asks the wave; lane pairs with group memory
+                // (`LARP_PAIR_HAZARDS`) map every thread id through `FLAT_THREAD_ID` and
+                // `WAVE_LANE_INDEX`)
+                || !x.st.wide.is_empty()
+                || (LANE_PAIRS.get() && super::pair_hazards_on());
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -3146,6 +3176,31 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        // (`LARP_PAIR_HAZARDS`, from skuza-oss/vodka 0.7.1 after larpcity #6131 and #6509) When
+        // the lanes leave a loop on their own, the two halves can wait for each other forever,
+        // also at an exchange in the loop's own test.
+        let one_wave = super::one_console_wave(self.x.native);
+        let loop_barriers = self.halves.is_some()
+            && !self.meets.is_empty()
+            && one_wave
+            && own_loop_blocks(self.x.st)
+                .is_some_and(|blocks| self.meets.iter().any(|&b| blocks.get(b) == Some(&true)));
+        // Two 32-lane host waves running one 64-lane console wave each race on every returning
+        // LDS counter atomic, so successive atomics can interleave in different orders
+        // (CS_Visibility 369cbe906ea72764 hands out emitter sort-key prefixes and sorted-buffer
+        // offsets through two `ds_add_rtn_u32`).
+        let split_lds_atomics = self.halves.is_some()
+            && self.split_lds
+            && one_wave
+            && self
+                .x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.insts)
+                .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
+                .count()
+                >= 2;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3164,6 +3219,8 @@ impl<'a> Lower<'a> {
             self.s.finish()
         };
         Ok(Lowered {
+            loop_barriers,
+            split_lds_atomics,
             #[cfg(test)]
             user_rows,
             #[cfg(all(test, windows))]

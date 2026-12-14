@@ -445,6 +445,60 @@ pub(crate) fn fast_fp() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// For tests on this thread: [`pair_hazards_on`] as if `LARP_PAIR_HAZARDS` were unset
+    /// (`Some(true)`) or `0` (`Some(false)`), whatever the environment says.
+    pub(crate) static TEST_PAIR_HAZARDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_PAIR_HAZARDS` (on; `0` or `off` turns it off, [`on_by_default`]), from skuza-oss/vodka
+/// 0.7.1 (after larpcity #4326, #6131 and #6509): a compute program of one console wave whose
+/// chosen form runs it as two 32-lane host waves with a group barrier in a loop each lane leaves
+/// on its own (the halves can reach different numbers of barriers: a possible GPU hang), or
+/// with two or more returning LDS counter atomics (each half takes them in its own order:
+/// particle emitters matched to the wrong textures, blinking smoke), is translated once more as
+/// lane pairs ([`lane_pairs`], one host wave carrying the whole console wave, its group memory
+/// now carried lane by lane, `bitcode::pairs`); where that cannot be done, a host of 32-lane
+/// waves refuses the program (a replacement with an `.interface` still runs). With `0`, every
+/// translation is the same, byte for byte, as before. Part of the translation: in
+/// [`crate::SWITCHES`].
+pub(crate) fn pair_hazards_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PAIR_HAZARDS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LARP_PAIR_HAZARDS").ok().as_deref()))
+}
+
+/// A compute program of one 64-lane console wave per group.
+fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64 && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+}
+
+/// The hazards of a form ([`lower::Lowered::loop_barriers`], `split_lds_atomics`).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Hazards {
+    loop_barriers: bool,
+    split_lds_atomics: bool,
+}
+
+thread_local! {
+    /// `LARP_PAIR_HAZARDS`: the hazards of each form [`emit_program`] made of the program now
+    /// translated on this thread, by its DXIL's length and digest: [`emit_forms`] looks up the
+    /// form that stands (only the winning attempt matters; an earlier one may have had a
+    /// divergent barrier, as 2cc4c197ee29e291's).
+    static FORM_HAZARDS: std::cell::RefCell<Vec<((usize, u64), Hazards)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn dxil_key(dxil: &[u8]) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    dxil.hash(&mut h);
+    (dxil.len(), h.finish())
+}
+
+#[cfg(test)]
+thread_local! {
     /// The passes [`shader_opt`] gives on this thread, over the switches (tests).
     pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
@@ -1229,8 +1283,82 @@ pub fn last_approximate() -> bool {
     APPROXIMATE.get()
 }
 
-/// [`emit`]: the forms tried.
+/// [`emit`]: the forms tried ([`choose_form`]), and with `LARP_PAIR_HAZARDS` the form that
+/// stands checked for the hazards of two 32-lane host waves running one console wave: then lane
+/// pairs, or on a host of 32-lane waves no translation (adapted from skuza-oss/vodka 0.7.1).
 fn emit_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    if !pair_hazards_on() {
+        return choose_form(c, native, p, st, io, res);
+    }
+    let outer = FORM_HAZARDS.with_borrow_mut(std::mem::take);
+    let chosen = choose_form(c, native, p, st, io, res);
+    let made = FORM_HAZARDS.with_borrow_mut(|f| std::mem::replace(f, outer));
+    let Ok(shader) = chosen else { return chosen };
+    let key = dxil_key(&shader.dxil);
+    let hazards = made.iter().rev().find(|(k, _)| *k == key).map(|&(_, h)| h).unwrap_or_default();
+    if hazards == Hazards::default() {
+        return Ok(shader);
+    }
+    let paired = lane_pairs(c, native, p);
+    let hazard = if hazards.loop_barriers {
+        "a group barrier in a loop each lane leaves on its own"
+    } else {
+        "multiple returning LDS counter atomics"
+    };
+    paired_or_refused(shader, paired, by_hash::current_hash(), host_uses_wave32(), hazard)
+}
+
+/// `LARP_PAIR_HAZARDS` (skuza-oss/vodka 0.7.1, after larpcity #6131 and #6509): the lane-pair
+/// form of a program whose chosen form has a hazard, or the chosen form on a host of 64-lane
+/// waves (where the console wave is one host wave already), or no translation: never a known
+/// unsafe split form on a 32-lane host.
+fn paired_or_refused(
+    chosen: HostShader,
+    paired: Result<(HostShader, Option<u32>), ShaderError>,
+    hash: u64,
+    host_wave32: bool,
+    hazard: &str,
+) -> Result<HostShader, ShaderError> {
+    let why = match paired {
+        Ok((shader, wave)) if wave != Some(64) => return Ok(shader),
+        _ if !host_wave32 => return Ok(chosen),
+        Err(e @ ShaderError::Unsupported { what: lower::ONLY_DATA, .. }) => return Err(e),
+        Ok(_) => "the paired form asks for 64-lane waves".to_owned(),
+        Err(ShaderError::Unsupported { what, .. }) => what.to_owned(),
+        Err(e) => e.to_string(),
+    };
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: kept_text(format!(
+            "program {hash:016x}: {hazard}, in a group of one console wave run as two 32-lane host \
+             waves; lane pairs refused: {why}"
+        )),
+    })
+}
+
+/// `text` as the `&'static str` a [`ShaderError`] holds: each distinct text is allocated once
+/// and kept for the life of the process (one per program [`paired_or_refused`] refuses).
+fn kept_text(text: String) -> &'static str {
+    static KEPT: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = kept.get(text.as_str()) {
+        return known;
+    }
+    let new: &'static str = Box::leak(text.into_boxed_str());
+    kept.insert(new);
+    new
+}
+
+/// [`emit_forms`]: the forms tried.
+fn choose_form(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -1487,7 +1615,7 @@ fn emit_forms(
                 ir::note_still_wide();
             } else {
                 let (again, wide) =
-                    ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res));
+                    ir::without_stall_guard(|| choose_form(c, native, p, st, io, res));
                 if again.is_ok() && !wide {
                     return again;
                 }
@@ -1767,6 +1895,7 @@ fn emit_program(
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     let wave_size = l.wave_size;
+    let hazards = Hazards { loop_barriers: l.loop_barriers, split_lds_atomics: l.split_lds_atomics };
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -1795,6 +1924,9 @@ fn emit_program(
         slot_views: l.slot_views,
         direct_constants: l.direct_constants,
     };
+    if hazards != Hazards::default() {
+        FORM_HAZARDS.with_borrow_mut(|f| f.push((dxil_key(&shader.dxil), hazards)));
+    }
     Ok((shader, wave_size))
 }
 
@@ -2110,4 +2242,91 @@ pub fn smem_vec() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_SMEM_VEC").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `LARP_PAIR_HAZARDS`: which result stands for a program whose chosen form has a hazard
+/// (after skuza-oss/vodka 0.7.1's `paired_retry_tests`).
+#[cfg(test)]
+mod pair_hazard_tests {
+    use super::*;
+
+    fn host_shader(stage: HwStage) -> HostShader {
+        HostShader {
+            stage,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            direct_constants: Vec::new(),
+        }
+    }
+
+    const HAZARD: &str = "multiple returning LDS counter atomics";
+
+    #[test]
+    fn a_paired_form_of_32_lanes_stands_in_for_the_split_one() {
+        let paired = Ok((host_shader(HwStage::Ps), Some(32)));
+        let r = paired_or_refused(host_shader(HwStage::Cs), paired, 0x1234, true, HAZARD);
+        assert_eq!(r.map(|s| s.stage), Ok(HwStage::Ps), "the paired form");
+    }
+
+    #[test]
+    fn on_a_32_lane_host_a_program_that_does_not_pair_is_refused() {
+        let paired = Err(ShaderError::Unsupported { offset: 0, what: "lane pairs: a per-lane loop" });
+        let Err(ShaderError::Unsupported { what, .. }) =
+            paired_or_refused(host_shader(HwStage::Cs), paired, 0x369c_be90_6ea7_2764, true, HAZARD)
+        else {
+            panic!("refused")
+        };
+        assert!(what.starts_with("program 369cbe906ea72764: multiple returning LDS counter atomics"), "{what}");
+        assert!(what.ends_with("lane pairs refused: lane pairs: a per-lane loop"), "{what}");
+        // a form that still asks for 64 lanes is no pairing either
+        let wide = Ok((host_shader(HwStage::Cs), Some(64)));
+        assert!(paired_or_refused(host_shader(HwStage::Cs), wide, 1, true, HAZARD).is_err());
+    }
+
+    #[test]
+    fn a_64_lane_host_keeps_the_chosen_form() {
+        let paired = Err(ShaderError::Unsupported { offset: 0, what: "lane pairs: a per-lane loop" });
+        let r = paired_or_refused(host_shader(HwStage::Cs), paired, 1, false, HAZARD);
+        assert_eq!(r.map(|s| s.stage), Ok(HwStage::Cs));
+    }
+
+    #[test]
+    fn a_data_refusal_of_the_paired_form_stands_for_the_measured_retry() {
+        let paired = Err(ShaderError::Unsupported { offset: 0x2F, what: lower::ONLY_DATA });
+        assert_eq!(
+            paired_or_refused(host_shader(HwStage::Cs), paired, 1, true, HAZARD),
+            Err(ShaderError::Unsupported { offset: 0x2F, what: lower::ONLY_DATA })
+        );
+    }
+
+    /// With the switch off, a group of one console wave keeps refusing group memory in the
+    /// pairing, as before 0.7.1.
+    #[test]
+    fn off_one_wave_pairs_refuse_group_memory_as_before() {
+        use super::bitcode::{Module, Term};
+        let was = TEST_PAIR_HAZARDS.replace(Some(false));
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let arr = m.array(4, i32t);
+        let _lds = m.global("lds", arr, 3);
+        let entry = m.new_block();
+        m.terminate(entry, Term::Ret);
+        let off = m.pair_lanes(None);
+        TEST_PAIR_HAZARDS.set(Some(true));
+        let on = m.pair_lanes(None);
+        TEST_PAIR_HAZARDS.set(was);
+        assert_eq!(off, Err("lane pairs: thread-group memory"));
+        assert!(on.is_ok(), "{on:?}");
+    }
 }
