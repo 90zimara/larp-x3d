@@ -120,12 +120,12 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
   - `LARP_COLOUR_GUARD` (its `colour_guard.rs`: `DILIH_NAN_GUARD` with `DILIH_HDR_CLAMP`, the bound after Darner);
   - `LARP_BARRIER_UAV` (its `barrier_uav.rs`, after Tidewalk's `barrier_uav` by jarvixaiassistant-glitch, GPL-3.0-or-later);
   - `Module::float_k` in `emit/bitcode/opt.rs` (its `bitcode/opt.rs`).
-- Keeping the XMA rings full (`LARP_AUDIO_PRIORITY`, `LARP_AUDIO_BUFFER_MS`, `LARP_XMA_HOLD_MS`, `LARP_XMA_REFILL`:
+- Keeping the XMA rings full (`LARP_AUDIO_PRIORITY`, the 60 ms decoded ahead, the 50 ms hold and the refill:
   `crates/larp-hle/src/modules/audio.rs`) is ours, ported from DropItLikeItsHot's crackle fix (commit a5bf04829,
   defaults from caa712a1b; `dilih-hle` `modules/audio.rs`), fitted to larp's two locks per context.
-- An XMA frame read on across the end of its input buffer (`LARP_XMA_CARRY`, `LARP_XMA_KEEP_DRY`;
-  `xma::read_frame_across` in `crates/larp-formats/src/xma.rs`, `modules/audio.rs`): ported from DropItLikeItsHot
-  4da900355 and 1fa25c727 (`victory-formats` `xma.rs`, `victory-hle` `modules/audio.rs`), with their tests.
+- An XMA frame read on across the end of its input buffer (`xma::read_frame_across` in
+  `crates/larp-formats/src/xma.rs`, `modules/audio.rs`): ported from DropItLikeItsHot 4da900355 and 1fa25c727
+  (`victory-formats` `xma.rs`, `victory-hle` `modules/audio.rs`), with their tests.
 - The audio DSP's submissions in turn per stream, its status block of atomics (`crates/larp-hle/src/modules/dsp.rs`):
   ported from DropItLikeItsHot fba29a4a9 by fuzeofficial.
 - DirectStorage (`crates/larp-hle/src/modules/dstorage/`) is ours where ported from DropItLikeItsHot: the
@@ -868,12 +868,10 @@ For 1.3 (branch `port/nerr-audio`):
 - Dan's Nerr fork (github.com/larp-dan/nerr-fork, commit eb8337b "fix: audio crackle when many sounds play at once",
   GPL-3.0-or-later), fitted to larp-dilih's audio and off by default: the audio decoder's worker threads
   (`LARP_APU_WORKERS`; `crates/larp-hle/src/modules/apu/workers.rs`, its batched-commands test), the DSP's convolution
-  thread (`LARP_DSP_THREAD`; `crates/larp-hle/src/modules/dsp/thread.rs`), and from larp-dan's `larp-dan-src` 5842903
-  and 6f43247 as Dan carries them (the pool after gamingwithhomie's larp PR #763 by DavidDsz) the XMA voice buffer
-  pool and the enable rescan (`LARP_XMA_POOL`, `LARP_XMA_RESCAN`; `crates/larp-hle/src/modules/audio/pool.rs`, its
-  reuse test). Ours: the switches, the unchanged paths when unset, the queue-full and threaded-reverb tests. Not
-  ported: its converter rewrite without per-packet vectors, its hand-over and title-thread cadence counters (the
-  minute line's gap counts here cover the latter) and mimalloc (it changed neither the crackle nor the frame times).
+  thread (`LARP_DSP_THREAD`; `crates/larp-hle/src/modules/dsp/thread.rs`). Ours: the switches, the unchanged paths
+  when unset, the queue-full and threaded-reverb tests. Not ported: its converter rewrite without per-packet vectors,
+  its hand-over and title-thread cadence counters (the minute line's gap counts here cover the latter) and mimalloc
+  (it changed neither the crackle nor the frame times).
 
 For 1.3 (branch `port/nerr-r5`):
 - Dan's Nerr fork (github.com/larp-dan/nerr-fork, commit ec2f05e "perf: the index-picked view pass looks up the

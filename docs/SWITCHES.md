@@ -1009,25 +1009,20 @@ each filter would show its inputs and outputs.
 ## Audio at low frame rates
 
 The XMA decoder keeps the title's audio rings full when every core is busy
-(DropItLikeItsHot's fix for the crackling at 15-30 fps, ported).
-On by default; each switch's `0` turns it off:
-`LARP_AUDIO_PRIORITY` (the decoding thread runs time critical in the
-"Pro Audio" class), `LARP_AUDIO_BUFFER_MS` (60: PCM decoded ahead of each
-ring, refilled at once when the title reads; up to 500), `LARP_XMA_HOLD_MS`
-(50: a stream whose input ran dry waits this long for a refill before it
-restarts cold; up to 1000) and `LARP_XMA_REFILL` (a voice whose input ran
-out plays on when the title refills it), and `LARP_XMA_CARRY` (an XMA
+(DropItLikeItsHot's fix for the crackling at 15-30 fps, ported): 60 ms of
+PCM decoded ahead of each ring, refilled at once when the title reads; a
+stream whose input ran dry waits 50 ms for a refill before it restarts cold;
+a voice whose input ran out plays on when the title refills it; and an XMA
 frame that runs past the end of its input buffer is read on into the next
-one instead of dropped: a 10 ms click at buffer edges). `LARP_XMA_KEEP_DRY=1`
-(off) holds a voice that ran dry in the middle of a frame until it is
-refilled. The log's "audio switches" line says what is in effect; "XMA
-inputs since the start" counts frames read across and dry spells.
+one instead of dropped (a 10 ms click at buffer edges). Always on, no
+switches. `LARP_AUDIO_PRIORITY` (on; `=0` off): the decoding thread runs
+time critical in the "Pro Audio" class. The log's "audio switches" line
+says what is in effect; "XMA inputs since the start" counts frames read
+across and dry spells.
 Once a minute the log's "audio, last minute" line says how many XMA voices
 are enabled and how many are stuck (input used up, drained, still enabled),
 how full the rings are, how many reads found a ring empty, and how long the
 decoder's passes take, to show what grows in a long session.
-`LARP_XMA_PAD_END=1` (off) keeps an ended voice that the title leaves
-enabled going in silence, so the title can finish it.
 
 Two audio options, off by default: `LARP_AUDIO_GAIN=<0.25..4>` (1:
 unchanged) scales every voice the layer decodes, peaks above 3/4 of full
@@ -1045,8 +1040,8 @@ Crackle when many sounds play at once (1.3; Dan's Nerr fork): the console
 decodes Opus and computes the reverb on its audio hardware, beside the
 title's processors; here they ran on the title's own audio thread (Dan
 sampled it at 78 % of a processor, a third of it Opus and a seventh the
-reverb, its passes late). Four switches, all off by default, for A/B (try
-all four together first):
+reverb, its passes late). Two switches, both off by default, for A/B (try
+both together first):
 `LARP_APU_WORKERS=1` runs the audio decoder's commands (Opus decoding and
 the sample-rate converter) on three threads of ours per connection, a
 stream's in their order, the results in the order queued; a dequeue whose
@@ -1054,12 +1049,7 @@ command no thread has begun runs it itself, and one a thread is at waits
 for it. `LARP_DSP_THREAD=1` computes the reverb's convolutions on a thread
 of ours (the submission copies the input block; the ticket completes when
 the output is written; a deactivation waits for the stream's blocks on
-their way). `LARP_XMA_POOL=1` keeps XMA voices' sample buffers in a pool
-made with the context array and decodes each frame into a buffer the voice
-keeps, so the audio threads do not allocate (the samples are the same).
-`LARP_XMA_RESCAN=1` takes a voice enabled during a decoding pass into that
-pass instead of the next (a voice's first block sooner). With the first two
-on, the minute line is followed by "audio decoder workers" (results there,
+their way). With them on, the minute line is followed by "audio decoder workers" (results there,
 run by the dequeue, waited for) and "audio DSP thread" (submission to
 completion, against a 21.3 ms block) lines; the minute line's Opus and DSP
 times on the title's threads should drop.
