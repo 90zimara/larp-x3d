@@ -55,8 +55,6 @@ mod memwatch;
 #[cfg(not(feature = "diagnostics"))]
 mod heapcount;
 mod poolheap;
-// Host copies of memory the GPU owns placed in shared heaps (`LARP_OWNED_SLABS`; LarpCity 1.2.6-rc.1).
-mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -114,7 +112,6 @@ mod copystat;
 mod cpusample;
 pub mod descriptor;
 pub mod device;
-mod bindfast;
 mod listnames;
 mod draw;
 mod perf_flags;

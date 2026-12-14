@@ -160,9 +160,6 @@ pub(crate) struct Shadow {
     /// `LARP_COPY_SLABS`: a small committed card copy a card slab would
     /// serve, counted alive (`crate::copyslab::card_made`).
     card_small: bool,
-    /// `LARP_OWNED_SLABS`: its place in a heap shared with other copies of
-    /// memory the GPU owns (`crate::ownedslab`): counted until the copy goes.
-    shared: Option<crate::ownedslab::Placed>,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -1772,18 +1769,6 @@ impl Shadow {
         self.owned
     }
 
-    /// The buffer object whose copy this is (`crate::bufobj`), if it is one.
-    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
-    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
-        self.uploaded.as_ref()
-    }
-
-    /// `asked` bytes at `address`, cut at the copy's end (as [`Shadow::refresh`] does).
-    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
-    pub(crate) fn clamp_len(&self, address: u64, asked: u64) -> u64 {
-        asked.min(self.start + self.len - address)
-    }
-
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the
@@ -1889,7 +1874,6 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             card_small: false,
-            shared: None,
         }
     }
 
@@ -1938,7 +1922,6 @@ impl Shadow {
         let counting = crate::copyslab::card_counting();
         let mut card_made = None;
         let mut slab = None;
-        let mut shared = None;
         let buffer = match pooled {
             Some(buffer) => {
                 if counting {
@@ -1954,26 +1937,10 @@ impl Shadow {
                     buffer
                 }
                 None => {
-                    // `LARP_OWNED_SLABS=1`: placed with other copies in a heap made already
-                    // (`crate::ownedslab`): microseconds, where a committed buffer of its own is a
-                    // kernel call of 1 to 3 ms on the render thread. A range of such a heap is
-                    // placed once only, so the copy starts zeroed as a committed one does.
-                    let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
-                        let buffer = host()?.owned_title_buffer(size, Some((&heap, offset)))?;
-                        crate::poolheap::hold(&buffer, &heap).then_some((buffer, placed))
-                    });
-                    match placed {
-                        Some((buffer, placed)) => {
-                            shared = Some(placed);
-                            buffer
-                        }
-                        None => {
-                            let at = counting.then(std::time::Instant::now);
-                            let buffer = host()?.owned_title_buffer(size, None)?;
-                            card_made = at.map(|at| at.elapsed().as_nanos() as u64);
-                            buffer
-                        }
-                    }
+                    let at = counting.then(std::time::Instant::now);
+                    let buffer = host()?.owned_title_buffer(size, None)?;
+                    card_made = at.map(|at| at.elapsed().as_nanos() as u64);
+                    buffer
                 }
             },
         };
@@ -1985,7 +1952,6 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.shared = shared;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         if let Some(ns) = card_made {
             if window {

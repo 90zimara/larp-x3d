@@ -62,7 +62,6 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 /// `LARP_HEAPFEED_SHARDS`: announcements under several locks by stripe.
 mod lanes;
-mod takewait;
 /// Diagnostics: announcements to stripes the card may still read.
 #[cfg(feature = "diagnostics")]
 mod air;
@@ -378,9 +377,6 @@ static TAKING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Waits until the copies of `epoch` hold their bytes: a short spin, then yields.
 fn wait_taking(epoch: usize) {
     let taking = &TAKING[epoch & 1];
-    if takewait::on() {
-        return takewait::wait(taking);
-    }
     for _ in 0..2_000 {
         if taking.load(Ordering::Acquire) == 0 {
             return;
@@ -763,11 +759,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             for &(from, data, len) in &later {
                 take(from, data, len);
             }
-            if takewait::on() {
-                takewait::taken(&TAKING[epoch & 1], later.len() as u64);
-            } else {
-                TAKING[epoch & 1].fetch_sub(later.len() as u64, Ordering::Release);
-            }
+            TAKING[epoch & 1].fetch_sub(later.len() as u64, Ordering::Release);
             later.clear();
         }
         // Made for a range that came out otherwise: dropped unlocked.

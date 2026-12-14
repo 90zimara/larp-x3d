@@ -295,20 +295,6 @@ impl Entries {
         }
     }
 
-    /// Every entry's generation, by index (`super::keptsweep`).
-    pub(super) fn generations(&self) -> Vec<u32> {
-        let len = self.len as usize;
-        let mut all = Vec::with_capacity(len);
-        for (p, page) in self.pages.iter().enumerate() {
-            let n = (len - p * PAGE).min(PAGE);
-            match page {
-                Page::Made { slots, .. } => all.extend(slots[..n].iter().map(|s| s.generation)),
-                &Page::Given(start) => all.extend(std::iter::repeat_n(start, n)),
-            }
-        }
-        all
-    }
-
     /// Notes entry `i` used if it holds the view of `generation`.
     #[cfg(test)]
     pub(super) fn touch(&mut self, i: u32, generation: u32) {

@@ -260,9 +260,6 @@ the fork's commit and keeps its author:
   the card has room (b776ea1bf; `crates/larp-gpu/d3d12ma/` changes marked `larp:`, `cardmem.rs`, `texheap.rs`).
 - tomasoft/larp, by Tom Stefanou: 64-bit integer compares dword by dword (1c7f13e89, after
   Victory-Nvidia-optimized), here `LARP_I64_COMPARE_DWORDS`, on by default on AMD cards.
-- larpcity/larp pull request #905 (open), by Lakanya, as TrinityForever15/larp-rdna2 carries it (9132ea6d1 port,
-  75e58a00f type-safety fix, 69fcca0fd opt-in; by TrinityForever15): `LARP_KEPT_SWEEP`, stale view-heap slots let
-  go of released buffers (`crates/larp-gpu/src/descriptor/keptsweep.rs`, `HostHeap::sweep_stale_kept`).
 - TrinityForever15/larp-rdna2, by TrinityForever15: no global barrier from a texture access to COMMON
   (56861f089, `Global::global_takes`).
 - java1202/larp (gamingwithhomie/larp PR #716), by java1202: oversized indirect dispatches split in four parts
@@ -637,10 +634,9 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
   `LARP_TILES_AFTER_COPIES`), the driver compiler guard and compile log (`crates/larp-gpu/d3d12ma/seh_guard.cpp`
   taken whole, `src/pipeline/blobs/guard.rs`; here `LARP_COMPILER_GUARD` on by default on AMD and Intel cards, off on NVIDIA),
   `LARP_DSTORAGE_FILE_READS` (`crates/larp-hle/src/modules/dstorage/reads.rs`). From LarpCity 1.2.6-rc.1
-  (larpcity/larp, GPL-3.0-or-later) as frontier carries it: the owned copies' shared heaps
-  (`crates/larp-gpu/src/ownedslab.rs`, taken whole with its tests; here `LARP_OWNED_SLABS=1`, off by default),
-  the shader-cache publish race (`crates/larp-pipeline/src/cache.rs`, #2219), the `LARP_STACKS` clamp
-  (`crates/larp-loader/src/stacks.rs`, #3250) and the other replacement folders named (`shader_replace.rs`, #2918).
+  (larpcity/larp, GPL-3.0-or-later) as frontier carries it: the shader-cache publish race
+  (`crates/larp-pipeline/src/cache.rs`, #2219), the `LARP_STACKS` clamp (`crates/larp-loader/src/stacks.rs`, #3250)
+  and the other replacement folders named (`shader_replace.rs`, #2918).
 - For 1.3 (branch `port/frontier-rc7`), from v2026.12.09.RC7 (tag v2026.12.09.RC7, 2c32b54; its fixes in 78119f6,
   "2026.12.09 RC1"), each read from the diff and ported by hand, off by default: the PQ output's rebuilt hash
   `76cf21306691cd0c` and its finding that hdr-larp's shoulder bypass (sov87, GPL-3.0-or-later) never loaded under
@@ -699,10 +695,7 @@ For 1.3 (branch `perf/cpu-ports`), each ported by hand:
 
 From cuddlyblanket/larp-frontier v2026.12.07.RC1 (the release's source, GPL-3.0-or-later), for 1.3 (branch
 `port/remaining-125`), each ported by hand and off by default here:
-- `LARP_VIEW_SHAPES` (`crates/larp-gpu/src/descriptor/setnames.rs`, taken nearly whole, and its hooks in
-  `descriptor.rs` and `descriptor/stage.rs` `per_frame`), which frontier ports from cnf-extras by MackarelGhost
-  (`public-package-7dec`, GPL-3.0-or-later); `LARP_OWNERLESS_VIEWS` (`descriptor.rs` `entry_kept`,
-  `free_ownerless`), frontier's.
+- `LARP_OWNERLESS_VIEWS` (`descriptor.rs` `entry_kept`, `free_ownerless`), frontier's.
 - `LARP_BLOB_QUEUE_MB` (`crates/larp-gpu/src/pipeline/blobs.rs` `writer_cap`, `reserve_bytes`), `LARP_UPLOAD_TRIM`
   (`crates/larp-gpu/src/staging.rs` `trim`, `Usage`, with its test; `trim_uploads` in `shadow.rs` and `heapfeed.rs`)
   and `LARP_SNAPSHOT_POOL_CAP` (`shadow.rs` `give_back`, `trim_pool`): as frontier carries them from DelusionFix
@@ -799,15 +792,12 @@ by hand, one commit each naming it:
   default: `LARP_SUBRENDER_LPT` and `LARP_LIGHTING_BOOST` (`apps/larp/src/subrender/lpt.rs`; its `lpt_*` in
   `apps/larp/src/subrender.rs`, c884a22 and 5794626, without its lighting split), `LARP_JOIN_WAKE`
   (`crates/larp-hle/src/joinwake.rs`, 274567a, which REA ported from GimzzyLarp V4; the 60 s count line is ours),
-  `LARP_WRITEBACK_SKIP` (`apps/larp/src/heap_events.rs` `written_back`, c884a22), `LARP_HEAPFEED_WAIT=block`
-  (`crates/larp-gpu/src/heapfeed/takewait.rs`, after c884a22's `wait_in_flight`), `LARP_VIEW_PASS_PRIORITY`
+  `LARP_WRITEBACK_SKIP` (`apps/larp/src/heap_events.rs` `written_back`, c884a22), `LARP_VIEW_PASS_PRIORITY`
   (`viewpass.rs` `raised`, after 2a03005's pass thread), `LARP_CORES=spread`
   (`crates/larp-hle/src/modules/spreadcores.rs`, dc1fbbe) and `LARP_BCPACK_BC7=fast`
   (`crates/larp-formats/src/bcpack/bc7_fast.rs`, 9b9beb9, which REA took from larp-xmem-gfx1031). The tests are ours.
-  Second batch: `LARP_FAST_HEAP_PASS` and `LARP_HEAP_HELD_SNAP` (`crates/larp-gpu/src/heappass.rs`,
-  `crates/larp-gpu/src/host/heapspans.rs`; 53abddc `WatchIndex`, `spans_vec`, `refresh_heap_spans` and f4064c7
-  `WatchSlots`, `HeapHeldSet`, `refresh_heap_held`, kept beside our `Picks` maps), and from REA's ports of NoxVI
-  (f23fa82): `LARP_TEXHEAP_FAST` (`d3d12ma/shim.cpp` `requirements_of`, `larp_d3d12ma_texture_late`; `texheap.rs`),
+  Second batch, from REA's ports of NoxVI (f23fa82): `LARP_TEXHEAP_FAST` (`d3d12ma/shim.cpp` `requirements_of`,
+  `larp_d3d12ma_texture_late`; `texheap.rs`),
   `LARP_SRV_EXACT_OFFSET` (`byteviews.rs` `srv_at_bytes`), `LARP_PLACE_ATOMIC` (`cardmem.rs` `place_counted`; an
   atomic step where LarpCeption moved the count under the look's lock), `LARP_SHADER_FLAGS_EXACT`
   (`larp-shader` `emit/shader.rs` `flags_exact`, the `rovs` use in `bitcode/opt.rs`); and `LARP_RT_NULL_GUARD`

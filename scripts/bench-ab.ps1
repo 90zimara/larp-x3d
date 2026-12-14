@@ -155,9 +155,6 @@ $Rt = @{
     LARP_SCOPED_COPY_BARRIER = '1'
     LARP_BATCH_TRANSITIONS   = '1'
 }
-$Submit = @{
-    LARP_BIND_FAST                = '1'
-}
 $Rest = @{
     LARP_KEPT_MAX_MB        = '5120'
     LARP_RESIDENCY_PRIORITY = '1'
@@ -184,7 +181,7 @@ $Experiments = @{
     # The whole PR #272 stack against the build as it ships.
     'pr272'        = [ordered]@{
         'A-rc'    = @{ Env = @{} }
-        'B-pr272' = @{ Env = (With @($Shader, $Rt, $Submit, $Rest)) }
+        'B-pr272' = @{ Env = (With @($Shader, $Rt, $Rest)) }
     }
     # One group at a time, to see where a difference comes from.
     'pr272-shader' = [ordered]@{
@@ -194,10 +191,6 @@ $Experiments = @{
     'pr272-rt'     = [ordered]@{
         'A-rc'  = @{ Env = @{} }
         'B-rt'  = @{ Env = (With @($Rt)) }
-    }
-    'pr272-submit' = [ordered]@{
-        'A-rc'     = @{ Env = @{} }
-        'B-submit' = @{ Env = (With @($Submit)) }
     }
 }
 

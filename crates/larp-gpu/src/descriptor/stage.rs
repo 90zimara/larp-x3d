@@ -422,16 +422,6 @@ struct Order {
 
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
-/// The last list serial given ([`Order`]), for `super::keptsweep`.
-pub(super) fn order_serial() -> u64 {
-    ORDER.lock().unwrap_or_else(|e| e.into_inner()).serial
-}
-
-/// Whether every list live at serial `stamp` or before has ended.
-pub(super) fn order_passed(stamp: u64) -> bool {
-    ORDER.lock().unwrap_or_else(|e| e.into_inner()).live.first().is_none_or(|&oldest| oldest > stamp)
-}
-
 impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
@@ -2022,17 +2012,6 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         used: AtomicU64::new(0),
     });
     Ok((kept, mip_stamp))
-}
-
-/// (`LARP_VIEW_SHAPES`, `super::setnames`) Whether `view`, a placed buffer
-/// view, lies in the title's graphics heap (per-frame memory, as [`carry`]
-/// makes its slot). From larp frontier RC1 (after cnf-extras by MackarelGhost).
-pub(super) fn per_frame(view: &View) -> bool {
-    let Some((start, end)) = range(view) else { return false };
-    with_mine(|m| {
-        m.begin();
-        within(&m.heap, start, end)
-    })
 }
 
 /// At the title's making of `view`, a placed view whose record words are

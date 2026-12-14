@@ -694,7 +694,6 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
-    crate::descriptor::keptsweep::sweep();
     crate::staging::sweep(finished(), now);
 }
 
@@ -3782,8 +3781,6 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
-    /// Held sets of the heap pass (`LARP_HEAP_HELD_SNAP`, [`heapspans`]).
-    heap_held: Vec<std::sync::Arc<heapspans::HeapHeldSet>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -3875,7 +3872,6 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
-            heap_held,
             held,
             refreshed,
             textures,
@@ -3906,7 +3902,6 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
-        heap_held.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -4497,8 +4492,6 @@ struct Touch {
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
-    /// Held sets of the heap pass ([`heapspans`]).
-    held_sets: Vec<std::sync::Arc<heapspans::HeapHeldSet>>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
@@ -4540,7 +4533,6 @@ impl Touch {
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
-                heapspans::touch_sets(&mut t, &deferred);
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
@@ -4646,7 +4638,7 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k)) || heapspans::sets_meet(a, b);
+    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
     s
 }
 
@@ -7772,8 +7764,7 @@ impl Host {
                 for (_, t) in &live {
                     match (t, named.as_mut()) {
                         (Some(t), Some(n)) => n.extend(
-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied()
-                                .chain(t.held_sets.iter().flat_map(|s| s.keys())),
+                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
                         ),
                         _ => named = None,
                     }
@@ -11112,7 +11103,6 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
-                && deferred.heap_held.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -13357,7 +13347,6 @@ pub(crate) mod scatter;
 /// `LARP_UPLOAD_POOL` (Atlas v1.9 C54/C60, as dilih-stable 1.4 has it): upload buffers kept for reuse.
 pub(crate) mod uploadpool;
 mod copykick;
-pub(crate) mod heapspans;
 use copykick::retire_copy_batch;
 /// `LARP_SEND_AS_PREPARED` (cnf-extras, by way of CNF's larp source of 2026-12-07).
 pub(crate) mod sendprep;

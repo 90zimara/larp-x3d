@@ -10,10 +10,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-// `LARP_FAST_HEAP_PASS`, `LARP_HEAP_HELD_SNAP`: the heap pass's index and lists beside `Picks`.
-#[path = "heappass.rs"]
-mod heappass;
-
 use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::askwhy::{Ask, Who};
@@ -421,8 +417,6 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// The depth bias set on the host list (`LARP_DYNAMIC_DEPTH_BIAS`).
     host_depth_bias: Option<[f32; 3]>,
-    /// `LARP_BIND_FAST`: the pipelines the host list was told of.
-    noted: crate::bindfast::Noted,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -1740,8 +1734,6 @@ struct Picks {
     spans: crate::host::FastMap<usize, Span>,
     /// The slots whose view reads a copy.
     views: u32,
-    /// `LARP_FAST_HEAP_PASS` ([`heappass`]): kept beside the maps above from the first pass.
-    fast: Option<Box<heappass::Fast>>,
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -1751,13 +1743,6 @@ struct Span {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
-}
-
-impl Span {
-    /// The copy, the lowest beginning and the highest end.
-    fn ends(&self) -> Option<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-        Some((&self.shadow, *self.from.keys().next()?, *self.to.keys().next_back()?))
-    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -1808,14 +1793,8 @@ impl Picks {
                 }
                 self.views -= 1;
             }
-            if let Some(fast) = &mut self.fast {
-                fast.span(key, self.spans.get(&key).and_then(Span::ends));
-            }
         }
         self.by_watch.remove(was.watch, slot);
-        if let Some(fast) = &mut self.fast {
-            fast.watch_take(was.watch, slot);
-        }
         Some(was)
     }
 
@@ -1832,15 +1811,8 @@ impl Picks {
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
-            if let Some(fast) = &mut self.fast {
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                fast.span(key, self.spans.get(&key).and_then(Span::ends));
-            }
         }
         self.by_watch.insert(picked.watch, slot);
-        if let Some(fast) = &mut self.fast {
-            fast.watch_put(picked.watch, slot);
-        }
         self.slots.insert(slot, picked);
     }
 
@@ -2243,7 +2215,6 @@ impl State {
             views,
             host_pipeline,
             host_depth_bias,
-            noted,
             host_roots,
             sent: _,
             host_heaps,
@@ -2308,8 +2279,6 @@ impl State {
         views.reuse();
         *host_pipeline = 0;
         *host_depth_bias = None;
-        // (Keyed by the host list's number: emptied at its next bind.)
-        let _ = noted;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -3403,13 +3372,10 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            // (Once per list each: `crate::bindfast`.)
-            if !crate::bindfast::on() || self.noted.first(list.id(), self.host_pipeline, root, &p.name) {
-                list.used_host_pipeline(&p.name, &p.listed);
-                // The title may release the pipeline before it submits the list.
-                list.keep(&p.pso);
-                list.keep(&p.root);
-            }
+            list.used_host_pipeline(&p.name, &p.listed);
+            // The title may release the pipeline before it submits the list.
+            list.keep(&p.pso);
+            list.keep(&p.root);
         }
         // `LARP_DYNAMIC_DEPTH_BIAS`: biased shadow pipelines share one host
         // pipeline, the bias set on the list. Checked at every draw, not only
@@ -3994,9 +3960,6 @@ impl State {
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
-        if picks.passes == 0 && picks.fast.is_none() && heappass::on() {
-            picks.fast = Some(Box::new(heappass::Fast::new()));
-        }
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
         // its slots at the next pass.
@@ -4015,11 +3978,7 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    if let Some(fast) = &picks.fast {
-                        fast.meeting(&changes, &mut slots);
-                    } else {
-                        picks.by_watch.meeting(&changes, &mut slots);
-                    }
+                    picks.by_watch.meeting(&changes, &mut slots);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -4162,12 +4121,6 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        if let Some(fast) = picks.fast.as_deref_mut() {
-            let (copies, bytes) = Self::heap_pass_fast(fast, list, frame);
-            drop(kept);
-            Self::heap_pass_said(slots.len(), views, copies, bytes, started);
-            return;
-        }
         let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
             .spans
             .values()

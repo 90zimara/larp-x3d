@@ -29,11 +29,6 @@ fn forget(views: &mut Views, resource: usize) {
     views.forget_resource(resource, |_, _| {});
 }
 
-/// Every entry's generation (`super::keptsweep`, once a second).
-fn generations(views: &Views) -> Vec<u32> {
-    views.list.generations()
-}
-
 /// Pages given back and made again since the start.
 fn churn() -> String {
     let c = super::entries::counts();
@@ -210,14 +205,6 @@ fn round() -> (Vec<(&'static str, f64)>, usize) {
     }
     rows.push(("mixed (85% lookup, 8% read, 3.5% new, 3.5% forget)", ns(t, N)));
     rows.push(("(pages made again in the phases above, count)", (remade() - remade_before) as f64));
-
-    // Every entry's generation, under the lock (`super::keptsweep`).
-    let t = Instant::now();
-    let mut entries = 0;
-    for _ in 0..20 {
-        entries += black_box(generations(&views)).len();
-    }
-    rows.push(("generations of every entry (per entry)", ns(t, entries)));
 
     // A view made and released over and over just past 4,096 and 65,536
     // entries (a page's edge for every size of page tried).
