@@ -16,7 +16,7 @@
 //!   generation and sharpening surfaces, and card-local buffer heaps (`heaps::Kind::Card`).
 //! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
 //!   committed unordered-access textures, shader-writable card buffers, and
-//!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
+//!   CPU-visible VRAM (`GPU_UPLOAD`) allocations.
 //! - *(Untouched WDDM default `NORMAL`, `0x7800_0000`)*: read-only streamed and
 //!   sampled textures, so WDDM trims cold streamed textures before hot targets.
 //! - [`Priority::Low`] (`D3D12_RESIDENCY_PRIORITY_LOW`, `0x5000_0000`):

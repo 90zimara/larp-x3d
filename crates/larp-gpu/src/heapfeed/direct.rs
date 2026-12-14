@@ -78,10 +78,9 @@ pub(crate) fn wanted() -> bool {
 
 /// Whether the fed heap may be made in card memory the CPU maps: the host
 /// has GPU upload heaps, and `LARP_CARD_MAP` (`card_map`, as read) does not
-/// keep such memory off (`off`) or ask for NVAPI's instead (`cvv`, which
-/// makes no heap the fed heap's buffers can be placed in).
+/// keep such memory off (`off`).
 pub(crate) fn mapped_heap_allowed(upload_heaps: bool, card_map: &str) -> bool {
-    upload_heaps && !matches!(card_map.trim(), "off" | "cvv")
+    upload_heaps && card_map.trim() != "off"
 }
 
 /// A stripe's `COPY` mark while its newest queued copy waits for a cut.
@@ -462,9 +461,7 @@ mod tests {
     #[test]
     fn no_upload_heaps_falls_back_to_the_copy_queue() {
         assert!(!mapped_heap_allowed(false, ""));
-        assert!(!mapped_heap_allowed(false, "cvv"));
         assert!(!mapped_heap_allowed(true, "off"));
-        assert!(!mapped_heap_allowed(true, " cvv "));
         assert!(mapped_heap_allowed(true, ""));
         assert!(mapped_heap_allowed(true, "on"));
     }

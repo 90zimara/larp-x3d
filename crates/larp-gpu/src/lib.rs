@@ -136,7 +136,6 @@ mod host;
 pub(crate) mod hudless;
 mod mvfg;
 mod hostcaps;
-pub mod nvapi;
 mod indirect;
 mod indirect_runs;
 

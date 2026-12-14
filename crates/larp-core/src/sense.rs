@@ -121,12 +121,6 @@ pub const BREAKING: &[Breaking] = &[
         breaks: "the game on AMD cards: amdxc64 crashes compiling the breakable-glass prepass",
         evidence: "c4d9f9c4f (gamingwithhomie dfb445b01)",
     },
-    Breaking {
-        name: "LARP_CVV",
-        bad: &[],
-        breaks: "speed: NVIDIA CPU-visible VRAM is slower than Windows' GPU upload heaps (23.3 against 25.5 fps on an RTX 5080)",
-        evidence: "PERF-CM runs, 2026-12-03; removed as an option in 1.2.4 (owner)",
-    },
     // Held On until the bilateral-grid copy of the gradient is found for every player; the launcher's row too.
     Breaking {
         name: "LARP_NO_SCREEN_GRADIENT",
@@ -280,10 +274,28 @@ mod tests {
         assert!(names(&[("LARP_AMD_GLASS_PREPASS", "0")]).is_empty());
         assert_eq!(names(&[("LARP_NO_SCREEN_GRADIENT", "1")]), ["LARP_NO_SCREEN_GRADIENT"]);
         assert!(names(&[("LARP_NO_SCREEN_GRADIENT", "0")]).is_empty());
-        // Any on word of a plain switch.
-        assert_eq!(names(&[("LARP_CVV", "on")]), ["LARP_CVV"]);
-        assert!(names(&[("LARP_CVV", "0"), ("LARP_CVV", "off")]).is_empty());
         assert!(names(&[]).is_empty());
+    }
+
+    /// [`breaks`] on entries of each kind: a plain switch (no values listed) breaks with any on word and
+    /// not with an off word or empty; a switch with listed values breaks with those only, spaces and case
+    /// aside.
+    #[test]
+    fn breaks_on_any_on_word_or_on_the_listed_values() {
+        let plain = Breaking { name: "LARP_TEST_PLAIN", bad: &[], breaks: "", evidence: "" };
+        for on in ["1", "on", " ON ", "true", "yes", "2"] {
+            assert!(breaks(&plain, on), "{on:?}");
+        }
+        for off in ["", " ", "0", "off", "OFF", "false", "no"] {
+            assert!(!breaks(&plain, off), "{off:?}");
+        }
+        let modes = Breaking { name: "LARP_TEST_MODES", bad: &["3", "4", "fast"], breaks: "", evidence: "" };
+        for bad in ["3", " 4 ", "FAST"] {
+            assert!(breaks(&modes, bad), "{bad:?}");
+        }
+        for good in ["0", "1", "2", "on", ""] {
+            assert!(!breaks(&modes, good), "{good:?}");
+        }
     }
 
     #[test]

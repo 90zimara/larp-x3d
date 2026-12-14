@@ -376,8 +376,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // A multiplier from 0.1 to 5 (the launcher's rows, a script's own number).
         Target::Extra(Extra::MouseSens(_)) => within(var, &text, 0.1, 5.0, false),
-        Target::NvapiCvv
-        | Target::Extra(Extra::ExitGame)
+        Target::Extra(Extra::ExitGame)
         | Target::MfgUnlock
         | Target::World(World::HideCursor)
         | Target::Pad(PadPart::FirstPersonHold)
@@ -599,7 +598,6 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
-        Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::Extra(Extra::FirstPersonFov) => crate::firstperson::set_fov(value.map(|v| v as f32)),
         Target::Pad(PadPart::FirstPersonHold) => crate::modules::gameinput::set_view_hold(value == Some(1.0)),
         Target::Extra(Extra::MouseSens(kind)) => crate::modules::gameinput::set_mouse_sens(kind, value.map(|v| v as f32)),
@@ -658,7 +656,6 @@ fn ours_status(target: Target) -> String {
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } | Target::Perf(_) | Target::Pad(_) => String::new(),
         Target::DualSense(_) => String::new(),
         Target::RtTuning(_) => crate::rt_clarity::status(),
@@ -1200,7 +1197,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::NvapiCvv
             | Target::Perf(_)
             | Target::Pad(_)
             | Target::Extra(_)
@@ -1248,7 +1244,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::NvapiCvv
             | Target::Perf(_)
             | Target::Pad(_)
             | Target::Extra(_)

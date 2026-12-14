@@ -754,14 +754,6 @@ At the start larp reads the memory modules' rated and configured speeds (SMBIOS,
 rights) and, where they run more than 200 MT/s below their rating, prints a line that XMP or EXPO may be off in the
 firmware. `LARP_NO_ADVISOR=1` silences it. From cuddlyblanket/larp-frontier's `advisor.rs` (`apps/larp/src/advisor.rs`).
 
-## NVIDIA CPU-visible VRAM
-
-`LARP_CVV=1` (developers only, with `LARP_DEV=1`; by feng; measured slower than GPU upload heaps, so no longer a launcher or F10 option): where Windows offers no GPU upload
-heaps (RTX 20; Windows 10 or before 24H2 on RTX 30/40/50), larp maps card memory
-for the processor through NVAPI's CPU-visible video memory, on a discrete NVIDIA
-card whose BAR1 is over 256 MB (Resizable BAR). Off by default; then `nvapi64.dll`
-is not loaded and nothing changes.
-
 ## No vignette
 
 Off by default. `LARP_NO_VIGNETTE=1` (or Vignette: Off in the launcher) leaves out the
@@ -1752,8 +1744,8 @@ ray-tracing, mesh, depth-bounds, resolve and shading-rate calls without a QueryI
 From Nipeno's pull request #289 on the public repository (GPL-3.0), ported by hand onto 1.3. Both writes in place
 are on by default since 1.3 RC4 (the owner's A/B with the other RC4 defaults: 1 % lows 24.3 -> 33.3 fps, long frames
 4.6 -> 0 a minute); `=0` turns each off. Each switch is read once at start. They need GPU upload heaps (Windows 11
-24H2 or later with Resizable BAR; Windows 11 22H2 and 23H2 have none): without them, or with `LARP_CARD_MAP=off`
-or `cvv`, the fed heap and the objects stay in the card's own memory and go up through the copy queue whatever the
+24H2 or later with Resizable BAR; Windows 11 22H2 and 23H2 have none): without them, or with `LARP_CARD_MAP=off`,
+the fed heap and the objects stay in the card's own memory and go up through the copy queue whatever the
 switches say.
 
 | Switch | What it does |

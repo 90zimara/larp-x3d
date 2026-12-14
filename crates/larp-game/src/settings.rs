@@ -64,9 +64,6 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
-    /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
-    /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
-    NvapiCvv,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -272,7 +269,6 @@ impl Target {
             Target::FrameGenerator => Some("Skodar where the card runs it, else DLSS, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
-            Target::NvapiCvv => Some("off"),
             Target::Perf(Perf::Position) => Some("top left"),
             Target::Perf(Perf::Size) => Some("100%"),
             Target::Perf(Perf::Layout) => Some("full"),
@@ -340,7 +336,6 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::NvapiCvv
             | Target::Perf(_)
             | Target::Pad(_)
             | Target::Extra(_)
