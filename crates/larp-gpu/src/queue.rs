@@ -286,12 +286,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        // (`LARP_SUBMIT_SPLIT`'s parts.)
         let to = crate::queues::for_kind(queue(this).kind);
-        for chunk in split(&lists[..first], split_most()) {
-            let (taken, order) = crate::list::detach(chunk);
-            host.execute_late(taken, order, to, [0; 2]);
-        }
+        let (taken, order) = crate::list::detach(&lists[..first]);
+        host.execute_late(taken, order, to, [0; 2]);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -343,8 +340,8 @@ fn submit_cut(this: This, lists: &[This]) {
 /// were taken on the title's thread ([`Ahead::take`]), for the layer's thread to send
 /// ([`Ahead::run`]) as [`submit_cut`] would have at the call: the view pass first if a list
 /// asked for it; the lists before the first one cut at a memory-value wait at once if the
-/// queue holds nothing (else behind what it holds), in `LARP_SUBMIT_SPLIT`'s parts; the rest
-/// part by part behind its waits. What is read of the title's lists is read at the call (the
+/// queue holds nothing (else behind what it holds), as one part; the rest part by part behind
+/// its waits. What is read of the title's lists is read at the call (the
 /// title may reset them once it returns); what is read of the queue (whether it holds
 /// anything) is read on the layer's thread, which runs the title's queue calls in their order.
 pub(crate) struct Ahead {
@@ -368,7 +365,7 @@ impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
         let asks = crate::viewpass::asks(lists);
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
-        let head: Vec<_> = if cut > 0 { split(&lists[..cut], split_most()).map(crate::list::detach).collect() } else { Vec::new() };
+        let head: Vec<_> = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         Ahead {
             queue: this as usize,
@@ -469,31 +466,6 @@ fn submit_own(this: This, host: &crate::host::Host, list: crate::list::Detached)
         }
     }
     host.execute_late(vec![list], vec![0], crate::queues::for_kind(queue(this).kind), [0; 2]);
-}
-
-/// `LARP_SUBMIT_SPLIT=N` (off: 0): a title submission's lists that run at
-/// once go to the card N title lists at a time, each part a submission of
-/// its own, so the card starts on the first part while the next is
-/// prepared.
-fn split_most() -> usize {
-    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
-        let most = std::env::var("LARP_SUBMIT_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        if most > 0 {
-            tracing::info!(most, "queues: title submissions sent in parts of at most this many lists (LARP_SUBMIT_SPLIT)");
-        }
-        most
-    })
-}
-
-/// `lists` in parts of at most `most` (0: whole). Whole if a list is in it
-/// twice: `crate::list::detach` takes a list's host side once per call.
-fn split<T: PartialEq>(lists: &[T], most: usize) -> std::slice::Chunks<'_, T> {
-    let twice = || lists.iter().enumerate().any(|(i, l)| lists[..i].contains(l));
-    if most == 0 || lists.len() <= most || twice() {
-        return lists.chunks(lists.len().max(1));
-    }
-    lists.chunks(most)
 }
 
 /// `LARP_SUBMIT_MERGE`: `1` merges held parts whose waits memory meets
@@ -1632,24 +1604,6 @@ mod merge_tests {
 
 #[cfg(test)]
 mod split_tests {
-    use super::split;
-
-    fn sizes(lists: &[u32], most: usize) -> Vec<usize> {
-        split(lists, most).map(<[u32]>::len).collect()
-    }
-
-    #[test]
-    fn parts_of_at_most_most() {
-        assert_eq!(sizes(&[1, 2, 3, 4, 5], 2), [2, 2, 1]);
-        assert_eq!(sizes(&[1, 2, 3, 4, 5], 0), [5]);
-        assert_eq!(sizes(&[1, 2, 3], 8), [3]);
-    }
-
-    #[test]
-    fn a_list_in_it_twice_keeps_it_whole() {
-        assert_eq!(sizes(&[1, 2, 3, 1], 2), [4]);
-    }
-
     /// Suspend and resume answer where the title calls them in newer
     /// queues (0xb8, 0xc0), and are a success.
     #[test]

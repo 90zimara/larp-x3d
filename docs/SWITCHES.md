@@ -1370,8 +1370,6 @@ against it); a run whose game gives another value than its console's warns once.
 - `LARP_OPEN_SEND_ONCE=1` (off): a buffer object that lists used while the game still held it open for writing
   goes up once per submission instead of once per list, and not at all when the game closed it since (its close
   sent it already). The "whole-buffer uploads a frame" line (every 5 s) shows the bytes saved. Not measured yet.
-- `LARP_SUBMIT_SPLIT=<N>` (off): the title's lists of one submission go to the card N at a time (measured:
-  0.3-0.6 ms less card idle, a few more long frames).
 - `LARP_UPSCALER_RESET_MS=<ms>` (off by default; at least 100): the upscaler's history (DLSS and FSR) is reset every
   `<ms>` milliseconds, a player's water fix: artifacts building up over water clear at each reset, but the whole world
   flickers at each one. `LARP_WATER_MASK` takes its place.
