@@ -202,6 +202,13 @@ pub(crate) fn render_scale_changed() {
     if bias_mode() != Bias::Auto {
         return;
     }
+    // No sampler heap of ours yet, so nothing to make again. The settings file asks for its render size before the
+    // host exists (an upscaler mode other than the default's); `host()` here would make the host then, before the
+    // frame generator is asked for, and Skodar, taken when the host is made, would never be chosen (cpucapa,
+    // 13-dic-2026: x3d-2026.12.13 at 1080p Ultra Performance ran the layer's own frame generation, dilih 1.4.1 Skodar).
+    if HEAPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
     let Some(host) = crate::host::host() else { return };
     let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
     let marked = MARKED.lock().unwrap_or_else(|e| e.into_inner());
