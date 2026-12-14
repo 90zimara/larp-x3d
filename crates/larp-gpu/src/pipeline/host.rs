@@ -1041,8 +1041,8 @@ impl HostPipeline {
                     });
                 }
             }
-            let static_samplers = crate::aniso16::static_samplers(&t.static_samplers);
-            places.extend(super::samplers::places(&host.device, &static_samplers));
+            let static_samplers = &t.static_samplers;
+            places.extend(super::samplers::places(&host.device, static_samplers));
             for (n, s) in static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),

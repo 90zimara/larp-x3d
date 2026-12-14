@@ -452,10 +452,6 @@ pub(crate) struct Hosted {
     left: AtomicBool,
     /// The registry's entries that hold it.
     entries: std::sync::atomic::AtomicU32,
-    /// `LARP_TEX_EARLY=1`: a texture made early, ahead of the drain, until
-    /// `made` takes it, and where making it early stands
-    /// (`crate::texearly`). Untouched with the switch off.
-    early: crate::texearly::Slot,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
@@ -528,7 +524,6 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
-            early: Default::default(),
             rest: SHADER_READ,
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         })
@@ -566,9 +561,6 @@ impl Hosted {
     /// and the completion of its level set.
     pub(crate) fn drained(&self) {
         self.ready.store(true, Relaxed);
-        if crate::texearly::on() {
-            crate::texearly::drained(&self.early);
-        }
     }
 
     /// A read of `shape`'s levels at `address` for a copy into it found
@@ -584,23 +576,13 @@ impl Hosted {
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.made
-            .get_or_init(|| {
-                // `LARP_TEX_EARLY=1`: one made early is taken, one being
-                // made early waited for; from here on none is made early.
-                if crate::texearly::on()
-                    && let Some(made) = crate::texearly::take(&self.early)
-                {
-                    return Some(made);
-                }
-                self.make_texture(by)
-            })
+            .get_or_init(|| self.make_texture(by))
             .as_ref()
             .map(|(texture, _)| texture)
     }
 
-    /// Makes the texture (`by`: who asks), for [`Hosted::texture`] and
-    /// [`Hosted::make_early`]. `None`: no host, or the host had no memory
-    /// for it.
+    /// Makes the texture (`by`: who asks), for [`Hosted::texture`]. `None`:
+    /// no host, or the host had no memory for it.
     fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
         let host = crate::host::host()?;
@@ -634,37 +616,6 @@ impl Hosted {
         MADE[self.kind].fetch_add(1, Relaxed);
         MADE_BY[by as usize].fetch_add(1, Relaxed);
         Some((texture, bytes))
-    }
-
-    /// `LARP_TEX_EARLY=1`: makes the texture ahead of the drain that needs
-    /// it (`crate::texearly`'s thread), unless it was made or is being
-    /// made. Unlike [`Hosted::texture`], a making that fails is not kept:
-    /// the drain asks again, as it would have with none made early.
-    pub(crate) fn make_early(&self) -> crate::texearly::MadeEarly {
-        if self.made.get().is_some() {
-            return crate::texearly::MadeEarly::Already;
-        }
-        let made = crate::texearly::make_counted(&self.early, || self.make_texture(Maker::Thread));
-        if made == crate::texearly::MadeEarly::Made {
-            // Into `made`, unless a drain has taken it there already.
-            let _ = self.texture(Maker::Thread);
-        }
-        made
-    }
-
-    /// What its texture would take of the card, from its description,
-    /// before it is made (`crate::texearly`'s byte bound). `None`: no
-    /// host, or the host would not say.
-    pub(crate) fn bytes_estimate(&self) -> Option<u64> {
-        let host = crate::host::host()?;
-        // SAFETY: a plain query on a live device.
-        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[self.desc]) };
-        (info.SizeInBytes != u64::MAX).then_some(info.SizeInBytes)
-    }
-
-    /// Its making early (`crate::texearly`).
-    pub(crate) fn early(&self) -> &crate::texearly::Slot {
-        &self.early
     }
 
     /// The texture if it was made.
@@ -720,16 +671,8 @@ impl Hosted {
 
 impl Drop for Hosted {
     fn drop(&mut self) {
-        // `LARP_TEX_EARLY=1`: one made early that `made` never took is
-        // retired as made.
-        let early = if crate::texearly::on() {
-            crate::texearly::drained(&self.early);
-            self.early.early.close()
-        } else {
-            None
-        };
         // (One that left before any needed it was never made.)
-        let Some((texture, bytes)) = self.made.take().flatten().or(early) else { return };
+        let Some((texture, bytes)) = self.made.take().flatten() else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
         let by = &ALIVE_BY[size_class(bytes)];

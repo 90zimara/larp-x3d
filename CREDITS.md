@@ -509,14 +509,9 @@ its author:
   replacements (made locally as `<hash>.compute.atlas.hlsl`, not in the repository) and its test
   (`crates/larp-shader/tests/shadow_atlas.rs`, adapted). The switch, the `.atlas` variants' loading
   (`crates/larp-gpu/src/shader_replace.rs`, `apps/larp/build.rs`) and the 6-bit clamp of the denoisers are ours.
-- #3092 by muffincobra (head 852b90639, for 1.3, branch `port/perfstack`): `LARP_TEX_EARLY`, mip handles' textures
-  made early on one thread with count and byte caps (`crates/larp-gpu/src/texearly.rs`: `Ahead`, `Early`,
-  `Undrained`, `EarlyTrack` and their tests; `crates/larp-gpu/src/texevents.rs` `Hosted::make_texture`,
-  `make_early`, `bytes_estimate`). Adapted: behind a switch, in a file of its own, taking the place of
-  `LARP_TEX_AHEAD` when both are on.
-- #2910 by Jordanmuss99 (head 9bd4f5754, for 1.3): `LARP_ANISO_16` (`crates/larp-gpu/src/aniso16.rs`, the 16x
-  static sampler places `TITLE_ANISO16` and `seeded_at` in `crates/larp-gpu/src/pipeline/samplers.rs`). Adapted: the
-  switch read by `larp_core::switch`, the promotion in a file of its own.
+- #3092 by muffincobra (head 852b90639, for 1.3, branch `port/perfstack`): `Hosted::make_texture`
+  (`crates/larp-gpu/src/texevents.rs`), the texture's making apart from its keeping.
+- #2910 by Jordanmuss99 (head 9bd4f5754, for 1.3): `seeded_at` in `crates/larp-gpu/src/pipeline/samplers.rs`.
 - #3895 by Akspro2006 (head 8c7ab4e2d, for 1.3): `category_budget` and its test (`crates/larp-gpu/src/pager.rs`).
 
 

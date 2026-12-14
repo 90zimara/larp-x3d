@@ -1657,13 +1657,7 @@ with other bits) are widened to ALL.
 
 ## larpcity/larp open pull request ports (1.3)
 
-From larpcity/larp's open pull requests #3092, #2910 and #3895 (GPL-3.0-or-later). The two switches are off by
-default, to be A/B tested; each is read once at start.
-
-| Switch | What it does |
-|---|---|
-| `LARP_TEX_EARLY=1` | A mip handle's texture is made ahead of the submission that drains its upload, on one thread of its own (`larp-mips-textures`), once its read was detiled (or a loaded texture's bytes were), instead of on the submit thread in the middle of recording a list (`Host::mips_send`). At most 256 textures and 64 MB made early wait for their drain; past that, the drain makes the texture as before. One the card has no memory for when made early is made again by the drain. Takes the place of `LARP_TEX_AHEAD=1` (which makes them on the 16 storage threads, all waiting on the allocator's lock) when both are set. Diagnostics builds log `mip handles' textures made early per frame` every 5 s. |
-| `LARP_ANISO_16=1` | Every anisotropic sampler filters at 16x: the game's own samplers and the shaders' static ones (the title asks 2x to 8x). Sharper roads, wood and shores at a slant under DLSS/FSR's lower render resolution. Point and bilinear samplers are left as they are. On NVIDIA the 16x forms of the title's static samplers are made after the title's (places 25 to 28), so pipelines that use one get blobs of their own, compiled once on the first run with it on; off, the samplers, places and blob names are the same as before. |
+From larpcity/larp's open pull request #3895 (GPL-3.0-or-later).
 
 Always on: when the streaming budget is lowered (`--stream-budget`, `LARP_STREAM_AUTO=1`), the title's small stream
 category budgets (16 MB or less) keep their own size, capped at the new pool budget, and only the larger ones are
@@ -1722,7 +1716,7 @@ by default for A/B runs; each switch is read once at start.
 | Switch | Default | What it does |
 |---|---|---|
 | `LARP_MESH_WARM=0` | on (1.3) | A mesh pipeline made in play is drawn with once on the pipeline worker that made it, into a list of the worker's own that is closed and never run, so the driver's compile of it (done at a mesh pipeline's first draw, not at its creation) lands on the worker and not in a frame. Log: `a mesh pipeline made in play drawn with once on its worker`. |
-| `LARP_TEX_AHEAD=1` | off | A mip handle's texture is made where its read lands and is detiled (on the DirectStorage worker that served the read), before its upload is queued, instead of at the first submission that drains the upload (`Host::mips_send`, under the submission's lock). The same texture, made once, by whoever comes first. |
+| `LARP_TEX_AHEAD=0` | on | A mip handle's texture is made where its read lands and is detiled (on the DirectStorage worker that served the read), before its upload is queued, instead of at the first submission that drains the upload (`Host::mips_send`, under the submission's lock). The same texture, made once, by whoever comes first. |
 | `LARP_D3D12_BACKGROUND` | background work off since 1.3 RC4 (`=1` leaves it as it is) | The D3D12 runtime's background processing (the driver compiling shaders again on its "D3D Background Thread"s, for minutes after pipelines were made or loaded; 30 to 150 ms of processor a frame in a bandaid trace) is switched off for the run (`ID3D12Device6::SetBackgroundProcessingMode`). The shaders the driver would have improved stay as first compiled: check the card's time as well as the frame's. Log: `the runtime's background shader work is switched off`. |
 | `LARP_QOS=high` | off | The process opts out of Windows' throttling of its execution speed (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`), which tags it High quality of service whatever its window's state; without it Windows rates a covered or only visible window Medium or Low and may put its threads on efficiency cores. Matters on hybrid CPUs (Intel 12th gen and later). |
 | `LARP_ARENA_KEEP=<MB>` | off | Up to that many MB of the streamed-memory arena's pages given back stay committed, in place of a decommit (`VirtualFree`) at each block given back and a commit of fresh, zero-filled pages at the next hand-out there. The title then finds the last owner's bytes in a new block (as on the console, whose pool pages are not cleared either). Kept pages count as committed (they add to the game's commit charge); bandaid runs 256. |

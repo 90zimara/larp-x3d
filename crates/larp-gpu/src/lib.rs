@@ -193,8 +193,6 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
-mod texearly;
-mod aniso16;
 /// The title's culling chain waits for its pipelines (`LARP_CULL_FIRST`, DILIH's port).
 mod cullfirst;
 #[cfg(feature = "diagnostics")]

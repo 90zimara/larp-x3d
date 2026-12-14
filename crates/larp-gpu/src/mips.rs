@@ -1092,13 +1092,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
-            // `LARP_TEX_EARLY=1`: the texture its upload goes into is given to the one thread
-            // that makes them ahead of the drain (`crate::texearly`). Else `LARP_TEX_AHEAD=1`:
-            // it is made here, with no lock held, before the upload is queued, so the
-            // submission's drain finds it made.
-            if d.upload.is_some() && crate::texearly::on() {
-                crate::texearly::give(&hosted);
-            } else if d.upload.is_some() && tex_ahead() {
+            // `LARP_TEX_AHEAD=1`: the texture its upload goes into is made here, with no
+            // lock held, before the upload is queued, so the submission's drain finds it made.
+            if d.upload.is_some() && tex_ahead() {
                 let _ = hosted.texture(crate::texevents::Maker::Thread);
             }
             (id, d, shape, new, origin)
@@ -2513,9 +2509,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
-            if d.upload.is_some() && crate::texearly::on() {
-                crate::texearly::give(hosted);
-            }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -3248,7 +3241,6 @@ pub(crate) fn remade(n: u64) {
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
-    crate::texearly::line(frames);
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);

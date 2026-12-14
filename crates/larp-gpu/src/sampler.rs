@@ -57,7 +57,7 @@ impl Fields {
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                crate::aniso16::console(self.anisotropy)
+                self.anisotropy.clamp(1, 16)
             } else {
                 1
             },
