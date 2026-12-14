@@ -23,7 +23,8 @@ INSTALL AND PLAY
    play.cmd -Exe generic    force the generic build (-Exe zen4: the Zen 4 build)
    configure.cmd            choose another game folder / set the NVIDIA shader heap again
 
-Switches (LARP_FAST_FP=0 for exact shader math, picture and control options): switches.txt, described in
+Switches (LARP_FAST_FP=0 for exact shader math, LARP_SHADER_D2 on by default, the optional experimental shadow
+shader, picture and control options): switches.txt, described in
 SWITCHES.md. Saves, settings, shader cache and logs stay in this folder: data\, cache\, logs\.
 
 Licence: GPL-3.0-or-later (LICENSE). The NVIDIA, AMD and Microsoft runtime files in bin\ keep their own licences

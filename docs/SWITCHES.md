@@ -1207,6 +1207,8 @@ environment leaves them unset (`larp_core::sense::FORK_OFF`, at the start of eve
 run key the shader cache alike), one log line each; a value set wins (`=1` runs it). Measured on an RTX 5080 at 4K
 DLSS Quality, two rounds each: `LARP_SHADER_D2` alone -2.3 % frame time (rounds disagree); `LARP_VODKA_PASSES`
 alone +0.3 %; with `LARP_MESH_EXACT` the clean-up passes were +2.7 %; `LARP_VODKA_SHADERS` -0.8 % (rounds disagree).
+The release's `switches.txt` sets `LARP_SHADER_D2=1` (release 2): in the full set of series "modulos" (city
+centre, 4K DLSS Quality, two rounds) taking it out cost +0.70 ms.
 
 `LARP_FAST_FP` (vodka's fast float lowering) runs by default, as in 1.4.1: -7.2 % frame time alone, -6.0 % over
 the rest of this fork's defaults (both with rounds that agree) and -4.4 % in the flying bench, the same to the eye.

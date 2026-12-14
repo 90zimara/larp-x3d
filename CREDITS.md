@@ -1048,3 +1048,20 @@ Studied and measured for this release but not in it: SFL-Larp 1.0.0 by Skodar (`
 `LARP_BYTEVIEW_PLAIN`, `LARP_TEX_BATCH`, `LARP_COPY_ON_GRAPHICS`: no measurable gain here), zeldapkmn's larp-RT lamp
 shadow fixes as dilih-stable 1.4 ships them (`LARP_LAMP_SHADOW_FIX`, on a branch of its own), sov87's larp-rt-ultra
 and larp-frontier RC11.2 as a whole (-30 % here).
+
+### Release 2 (x3d-8)
+
+Release 2 adds to the zip's `bin\shader-replace` (compiled with this fork's settings: `cs_6_6`, `-HV 2021 -O3
+-Qstrip_reflect`, 1,000,000-slot view heap, `[WaveSize(32)]`):
+- **VIBox** (git.gtahub.st/VIBox/VIBox, GPL-3.0-or-later), commit `5c75052e14c63738fe2da34cea2666afe56f7d6d`
+  ("hoisted SM 6.6 replacements for Gather_Classified 2 & 3"): `8bbcbda6008eaa37.compute` and
+  `915ed81ea580a276.compute`, decompiled from VIBox's translation with the dispatch-uniform raymarch loads hoisted
+  into group-shared memory. Their HLSL is at that commit, `shaders/replace/`. As its README asks (GPL-3.0 section
+  7(b)), VIBox's own acknowledgements are kept: larpcity/larp, freaky-larp, PengVIn, ATLAS, VIKit, VIctory-xmem,
+  CNF-Larp-Nvidia-Linux, VODKA, DropItLikeItsHot, Darner, ReVIctory, MiniVI, Viking, Nerr and mandy.
+- **larpcity/larp** #5603 (the structured `-O3` form of `CS_ShadowRenderTiledCascades`) with #6313, at commit
+  `c90812f2106993040d5bc8d33df65aab1de544f6`: `191ecaed66eea3b1.compute`, in place of release 1's. Off by default
+  (the layer leaves this program's replacement out unless `LARP_NVIDIA_SHADOW_REPLACE=1` with `LARP_DEV=1`).
+The code of release 2 adds this fork's fix for a DLSS mode changed in play (`LARP_FG_RELEASE_FIRST`,
+`FreeMemOnReleaseFeature` on the frame generation feature, `LARP_RESET_TRIM`) and the sampler fix that lets Skodar
+be chosen when `settings.ini` names an upscaler mode other than the default.

@@ -39,6 +39,15 @@ changes between series).
 
 The official 1.4 had been 18 % slower than this fork in the same kind of comparison (12-Dec-2026).
 
+**Release 2** (series "modulos", city centre save, same bench, 2 mirrored rounds): everything of release 2 on, the
+optional shadow shader included, against the build this fork ran before release 1 (without `LARP_FAST_FP` and the
+1.4.1 ports): **30.50 to 27.60 ms (-8.7 %), 32.8 to 36.2 fps, hitches 5.0 to 1.3 a minute**, the picture the same.
+Each piece, measured by taking it out of that set: `LARP_FAST_FP` -1.80 ms, `LARP_SHADER_D2` -0.70 ms, VIBox's two
+Gather shaders -0.70 ms, larpcity's structured shadow shader about -1.0 ms (one valid round; optional, off by
+default). So release 2's defaults over release 1 are `LARP_SHADER_D2` + VIBox, about -1.4 ms on this PC.
+In a CPU-bound case (1080p, DLSS Ultra Performance, frame generation off, series "cpucapa1") release 1's generic
+build ran at 56.6 fps against 51.5 for the official dilih-stable 1.4.1.
+
 ## What `LARP_FAST_FP` changes
 
 It is VODKA's fast float lowering in the shader translator (from dilih-stable 1.4.1), **on by default** here: 32-bit
@@ -62,7 +71,10 @@ on-by-default one off.
 | `LARP_RT_GI_ULTRA` | off | Global illumination Ultra runs as High (Ultra is broken under the layer); `1` allows Ultra. |
 | `LARP_THIN_LIGHT_ABOVE_RETAIL` | off | Light through thin surfaces capped at the game's own level; `1` lifts the cap. |
 | `LARP_CONSTANTS_CACHED`, `LARP_TABLE_HOIST` | on | This fork's translator work: constants through root views, table reads hoisted. |
-| `LARP_SHADER_D2`, `LARP_VODKA_PASSES`, `LARP_MESH_EXACT`, `LARP_VODKA_SHADERS` | off here | 1.4.1's other translator pieces: no measured gain (or slower) on this PC; `1` runs them. |
+| `LARP_SHADER_D2` | on in the release's `switches.txt` (off in the code) | 1.4.1's D2 translator passes: -0.70 ms in release 2's set (series "modulos"). |
+| `LARP_VODKA_PASSES`, `LARP_MESH_EXACT`, `LARP_VODKA_SHADERS` | off here | 1.4.1's other translator pieces: no measured gain (or slower) on this PC; `1` runs them. |
+| `LARP_DEV` + `LARP_NVIDIA_SHADOW_REPLACE` | off | Both `1`: larpcity's structured shadow shader (`191ecaed`). Experimental: `LARP_DEV=1` turns every settings guard off, and 16 x 16 shadow blocks in long sessions (#180) are not ruled out. |
+| `LARP_FG_RELEASE_FIRST`, `LARP_RESET_TRIM` | on | A DLSS mode changed in play: the old frame generation feature goes before the new one is made, and empty card heaps are released at that reset. `0`: as before. |
 | `LARP_LPT_DYNAMIC_POP`, `LARP_PIPELINES_CAP`, `LARP_DRIVE_BENCH` | off | 1.4.1's dynamic render-phase scheduling, pipeline cap and flying bench. |
 
 ## Install and play (release zip)
@@ -103,6 +115,12 @@ whom, file by file.
 - **VODKA** by **skuza-oss** (fast float lowering, clean-up passes, mesh counts), through dilih-stable 1.4.1.
 - The **ATLAS** package by **ciips / WhoTookCiips** (after VIKit by jaylikesbunda) and **LarpCeption**: the runtime
   barrier, ray-tracing build and pipeline budget work ported from 1.4.1.
+- **VIBox** (git.gtahub.st/VIBox/VIBox, GPL-3.0-or-later): the hoisted Gather_Classified 2 and 3 replacements
+  (`8bbcbda6`, `915ed81e`), commit `5c75052e`, compiled in release 2's `bin\shader-replace`. VIBox credits
+  larpcity/larp, freaky-larp, PengVIn, ATLAS, VIKit, VIctory-xmem, CNF-Larp-Nvidia-Linux, VODKA, DropItLikeItsHot,
+  Darner, ReVIctory, MiniVI, Viking, Nerr and mandy.
+- larpcity's structured shadow replacement `191ecaed` (#5603, with #6313; larpcity/larp `c90812f2`), optional in
+  release 2.
 - **Night6767** (native-truekeys), **egemego** (larpcity #3458, behind the cached constants), VictoryArch.
 - Studied and measured for this release, not in it: **SFL-Larp** by Skodar and **zeldapkmn**'s larp-RT lamp shadow
   fixes (as dilih-stable 1.4 ships them).

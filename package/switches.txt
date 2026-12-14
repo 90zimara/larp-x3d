@@ -6,6 +6,18 @@
 # as the game has them):
 # LARP_FAST_FP=0
 
+# Release 2 default: dilih-stable 1.4.1's SHADER_D2 translator passes (-0.70 ms on the test PC, city centre, 4K
+# DLSS Quality). Off in the code (this fork's FORK_OFF), on here; =0 or deleting the line turns it off:
+LARP_SHADER_D2=1
+
+# OPTIONAL, EXPERIMENTAL, OFF: larpcity's structured shadow shader (191ecaed, larpcity #5603 + #6313), in
+# bin\shader-replace. About -1.0 ms on the test PC (one valid round). It needs LARP_DEV=1, which also turns off EVERY
+# settings guard (values known to break the game are let through: SWITCHES.md, "Known to break the game").
+# Known issues: 16x16 blocks in soft and lamp shadows above Low in long sessions (#180, not yet tested with this
+# shader); NVIDIA 616.x drivers run out of memory compiling it. Remove both lines again if you see either.
+# LARP_DEV=1
+# LARP_NVIDIA_SHADOW_REPLACE=1
+
 # Picture choices of the test PC's player (off in the game by default):
 # LARP_NO_DOF=1                 # no depth-of-field blur
 # LARP_NO_VIGNETTE=1            # no dark screen corners
@@ -18,3 +30,8 @@
 
 # Memory: give card memory back only on small cards, as upstream does
 # LARP_MEM_GUARD=0
+
+# Release 2: changing the DLSS mode in play (F10) no longer holds the old and new frame generation features
+# on the card at once, and empty card heaps are released at that reset. As before:
+# LARP_FG_RELEASE_FIRST=0
+# LARP_RESET_TRIM=0
