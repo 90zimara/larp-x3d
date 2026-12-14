@@ -467,9 +467,6 @@ fn corner_place(position: u32, out: (u32, u32), size: (u32, u32), inset: u32) ->
 
 pub(crate) use draw_on::record;
 
-/// `LARP_OVERLAY_THREAD=1`: the small panels drawn on a thread of their own.
-mod thread;
-
 /// The panels laid over the back buffer (D3D12).
 mod draw_on {
     use std::sync::Mutex;
@@ -549,19 +546,14 @@ mod draw_on {
         }
         let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0 });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        // The small panels' scale, read here (the window's DPI) for either thread.
+        // The small panels' scale (the window's DPI).
         let small = match place {
             Place::Middle => (0.0, 0.0),
             Place::Corner => (corner_scale(height, style.size()), style.opacity()),
             Place::Top => (corner_scale(height, 1.0), TOP_OPACITY),
         };
-        let draw = move |content: &Content| draw_content(place, content, (width, height), (fx, fy), small);
-        let made = if place != Place::Middle && super::thread::on() {
-            super::thread::made(place, d.number, output, draw)
-        } else {
-            picture(place, d.number, draw)
-        };
-        if let Some((number, picture, inset)) = made {
+        let draw = |content: &Content| draw_content(place, content, (width, height), (fx, fy), small);
+        if let Some((number, picture, inset)) = picture(place, d.number, draw) {
             let bytes = u64::from(picture.width) * u64::from(picture.height) * 4;
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
             // SAFETY: the new buffer, mapped, holds `bytes`; nothing reads it yet.
@@ -601,7 +593,7 @@ mod draw_on {
     /// (`draw` gives them, or none if the panel does not fit), unless it is
     /// the one numbered `drawn`. Drawn outside the place's lock, which the
     /// shows take.
-    pub(super) fn picture(place: Place, drawn: u64, draw: impl FnOnce(&Content) -> Option<(Picture, u32)>) -> Option<(u64, Picture, u32)> {
+    fn picture(place: Place, drawn: u64, draw: impl FnOnce(&Content) -> Option<(Picture, u32)>) -> Option<(u64, Picture, u32)> {
         let (number, content) = {
             let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
             let (number, content) = panel.as_ref()?;

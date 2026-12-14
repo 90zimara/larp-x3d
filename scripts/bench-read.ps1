@@ -21,8 +21,6 @@ $ReTs = [regex]'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z'
 $ReMeter = [regex]'host::meter: ([\d.]+) fps, ([\d.]+) ms/frame \(([\d.]+) ms preparing.*?(\d+) draws/frame'
 $ReRelay = [regex]'([\d.]+) sent ahead, ([\d.]+) settles;.*relay: [\d.]+ landings, ([\d.]+) ms waiting for the card, [\d.]+ ms fetching, ([\d.]+) ms landing'
 $ReZones = [regex]'submit path by place .*?: (.*)$'
-$ReSendPrep = [regex]'send as prepared \(LARP_SEND_AS_PREPARED=\S+\).*'
-$MustZero = @('order_violations', 'fence_before_last_group', 'sent_with_unsent_dependency')
 $Inv = [System.Globalization.CultureInfo]::InvariantCulture
 
 function Read-Time($value) {
@@ -60,11 +58,10 @@ function Get-Score($run) {
     $lo = Read-Time $run.from; $hi = Read-Time $run.to
     $meter = [System.Collections.Generic.List[object]]::new()
     $relay = [System.Collections.Generic.List[object]]::new()
-    $zones = @{}; $sendprep = $null; $errors = 0
+    $zones = @{}; $errors = 0
     foreach ($raw in [System.IO.File]::ReadLines($run.log)) {
         $line = $ReAnsi.Replace($raw, '')
         if ($line.Contains(' ERROR ')) { $errors++ }
-        $m = $ReSendPrep.Match($line); if ($m.Success) { $sendprep = $m.Value }
         $t = $ReTs.Match($line); if (-not $t.Success) { continue }
         $when = Read-Time $t.Groups[1].Value
         if ($when -lt $lo -or $when -gt $hi) { continue }
@@ -87,7 +84,7 @@ function Get-Score($run) {
             }
         }
     }
-    [pscustomobject]@{ meter = $meter; relay = $relay; zones = $zones; sendprep = $sendprep; errors = $errors }
+    [pscustomobject]@{ meter = $meter; relay = $relay; zones = $zones; errors = $errors }
 }
 
 # (Windows PowerShell's ConvertFrom-Json gives an array as one object: unrolled here.)
@@ -112,7 +109,7 @@ foreach ($r in $all) {
         fps = (Get-Median ([double[]]@($s.meter | ForEach-Object { $_.fps }))); draws = (Get-Median ([double[]]@($s.meter | ForEach-Object { $_.draws })))
         prep = (Get-Median ([double[]]@($s.meter | ForEach-Object { $_.prep }))); card = (Get-Median ([double[]]@($s.relay | ForEach-Object { $_.card })))
         land = (Get-Median ([double[]]@($s.relay | ForEach-Object { $_.land }))); settles = (Get-Mean ([double[]]@($s.relay | ForEach-Object { $_.settles })))
-        zones = $zm; sendprep = $s.sendprep; err = $s.errors
+        zones = $zm; err = $s.errors
     }
     $rows += $row
     '{0,3} {1,-14} {2,4} {3,7} {4,7} {5,7} {6,6} {7,5} {8,6} {9,5} {10,5} {11,3}' -f $row.run, $row.arm, $row.n, (F $row.ms), (F $row.p90), (F $row.fps), (F $row.draws 'F0'), (F $row.prep), (F $row.card), (F $row.land), (F $row.settles), $row.err
@@ -191,12 +188,3 @@ if ($arms.Count -ge 2) {
     }
 }
 ConvertTo-Json -Depth 4 -InputObject @($paired) | Set-Content -Encoding utf8 (Join-Path (Split-Path -Parent $Runs) 'paired.json')
-
-foreach ($r in $rows) {
-    if ($r.sendprep) {
-        $bad = @([regex]::Matches($r.sendprep, '(\w+)=(\d+)') | Where-Object { $MustZero -contains $_.Groups[1].Value -and $_.Groups[2].Value -ne '0' } | ForEach-Object { "$($_.Groups[1].Value)=$($_.Groups[2].Value)" })
-        ''
-        "run $($r.run) sendprep last line: $($r.sendprep.Substring(0, [Math]::Min(400, $r.sendprep.Length)))"
-        if ($bad.Count) { '  MUST-BE-ZERO COUNTERS NOT ZERO: ' + ($bad -join ', ') + '  -> reject the lever' }
-    }
-}

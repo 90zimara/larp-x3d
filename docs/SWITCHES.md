@@ -1372,11 +1372,6 @@ against it); a run whose game gives another value than its console's warns once.
   sent it already). The "whole-buffer uploads a frame" line (every 5 s) shows the bytes saved. Not measured yet.
 - `LARP_SUBMIT_SPLIT=<N>` (off): the title's lists of one submission go to the card N at a time (measured:
   0.3-0.6 ms less card idle, a few more long frames).
-- `LARP_SEND_AS_PREPARED=1|report` (off): as `LARP_SUBMIT_SPLIT`, but cut only where the earlier groups are
-  closed against the later ones (no later step writes what an earlier list reads, or reads what it writes), in
-  up to `LARP_SEND_AS_PREPARED_PARTS` groups (2-8, default 3) by weight; `report` plans and times the cuts
-  without changing anything. A line every 5 s; its `must be zero` counters must stay 0. Takes the place of
-  `LARP_SUBMIT_SPLIT` when on.
 - `LARP_UPSCALER_RESET_MS=<ms>` (off by default; at least 100): the upscaler's history (DLSS and FSR) is reset every
   `<ms>` milliseconds, a player's water fix: artifacts building up over water clear at each reset, but the whole world
   flickers at each one. `LARP_WATER_MASK` takes its place.
@@ -1396,7 +1391,7 @@ against it); a run whose game gives another value than its console's warns once.
   (`larp-submit-ahead`); the title's `ExecuteCommandLists` returns once its lists' host sides are taken (about 8-9 ms
   a frame of preparing submissions leaves the title's thread). The title's thread waits for the calls made so far at
   its present, a queue's last release or suspend, and a blocking fence wait with no event. Not with
-  `LARP_GPU_TIMING=1` or `LARP_SEND_AS_PREPARED=1`. A line every 5 s (`submit ahead (LARP_SUBMIT_AHEAD) ...`): the
+  `LARP_GPU_TIMING=1`. A line every 5 s (`submit ahead (LARP_SUBMIT_AHEAD) ...`): the
   title's time taking the lists, its waits by place, the thread's time and how long a call waited for it. Watch for
   flicker or stale objects (what a submission reads of the game's memory is read a little after its call).
   `LARP_SUBMIT_AHEAD_MERGE=1` (with it): calls on one queue still waiting for the thread, one right behind the
@@ -1506,10 +1501,6 @@ against it); a run whose game gives another value than its console's warns once.
 - `LARP_PLAY_COMPILERS=<n>` (off; 1.3; `2` in the A/B): once the world is in (a frame of 500 draws or more, after the
   menu's hold), at most `n` pipeline workers compile at once, a third tier after the menu's and the loading's.
   `LARP_PRELOAD_THREADS` still sets those two (larping-clanker, larpcity #3740).
-- `LARP_OVERLAY_THREAD=1` (off; 1.3): the performance panel and the top panels (the pipelines' progress, notices) are
-  rasterized on a thread of the overlay's own; the present draws the last finished picture of the panel shown now
-  (a panel shown or changed appears a present or so later). The F10 menu is still drawn on the present (ninjsi,
-  larpcity #2505).
 - `LARP_REGION_KEEP=1` (off; 1.3): a writable memory region the console instruction layer remembered stays remembered
   until another takes its slot instead of expiring after 4096 answers, so the zeroing loop no longer waits for a
   `VirtualQuery` (milliseconds in the game's large heaps) now and then; on Intel and pre-Zen CPUs. The answer only

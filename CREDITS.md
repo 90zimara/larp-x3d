@@ -356,8 +356,6 @@ From CNF's larp source of 2026-12-07 (the owner's `CNF-larp-source-2026-12-07.zi
 `port/cnf-1207`), each in a commit of its own naming its origin as that source credits it:
 - the static sampler order on NVIDIA (`crates/larp-gpu/src/pipeline/samplers.rs`): larpcity/larp 3a4c0c782
   (#1858) by Oztürk Yunus, cherry-picked with `-x` (the source carries the same fix from DelusionFix 1.5.2);
-- `LARP_SEND_AS_PREPARED` (`crates/larp-gpu/src/host/sendprep.rs`, taken whole, its hooks in `host.rs` and
-  `queue.rs`): cnf-extras (`public-package-7dec`) by MackarelGhost, as the source ports it;
 - `LARP_SCOPED_COPY_BARRIER`, `LARP_BARRIER_DEDUP` (`crates/larp-gpu/src/barriers.rs`), `LARP_DENORMALS`
   (`crates/larp-hle/src/modules/placement.rs` `console_float_mode`, off by default here) and the swap chain made
   again for a destroyed window (`host.rs`): DelusionFix (DelusionalWizard/DelusionFix 1.5.0 and 1.5.2,
@@ -879,9 +877,6 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
   (ours has the latter already).
 - larping-clanker, larpcity #3740 (head 80b85a3fc6): the pipeline workers held to two in play, here a third tier of
   `active_workers` once the world is in (`LARP_PLAY_COMPILERS`; `crates/larp-gpu/src/pipeline/make.rs`).
-- ninjsi, larpcity #2505 (head 4e21fb7cf0): the overlay's panels rasterized on a thread of its own, one job per place
-  waiting at most, the present taking the last finished picture (`LARP_OVERLAY_THREAD`;
-  `crates/larp-gpu/src/overlay/thread.rs`). Ours: the top panels too, a picture taken only for the panel shown now.
 - JiaTonyL33t, larpcity #4396 (head 8afbbacdd6): a remembered writable region kept until its slot is taken, and why
   that is safe (`LARP_REGION_KEEP`; `crates/larp-loader/src/console_insn.rs`).
 - callmejaf, larpcity #3135 (merged as 69cb4e3f3): live button prompts, the AVM2 bytecode writer

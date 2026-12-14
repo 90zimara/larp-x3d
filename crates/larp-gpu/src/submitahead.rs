@@ -48,10 +48,9 @@
 //! wait, go to the host as one submission (at most 64 title lists): one
 //! preparing, one flight, one wait for the copy queue, as if the title had
 //! made one call. Inside one submission a later list's steps may change what
-//! an earlier list sees (`crate::host::sendprep`), as within one call today.
+//! an earlier list sees, as within one call today.
 //!
-//! Not with `LARP_GPU_TIMING` (no flights) or `LARP_SEND_AS_PREPARED=1` (it
-//! reads the title's lists while it sends): then off, said once.
+//! Not with `LARP_GPU_TIMING` (no flights): then off, said once.
 //!
 //! A line every 5 s with the frame line ([`line`]).
 
@@ -89,10 +88,6 @@ pub(crate) fn on() -> bool {
         }
         if !crate::host::late() {
             tracing::warn!("submit ahead (LARP_SUBMIT_AHEAD): needs flights, and LARP_GPU_TIMING is set; off");
-            return false;
-        }
-        if std::env::var("LARP_SEND_AS_PREPARED").is_ok_and(|v| v.trim() == "1") {
-            tracing::warn!("submit ahead (LARP_SUBMIT_AHEAD): not with LARP_SEND_AS_PREPARED=1; off");
             return false;
         }
         tracing::info!(
