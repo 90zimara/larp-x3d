@@ -776,7 +776,7 @@ by hand, one commit each naming it:
 
 - From larpalpatin/LarpCeption (github.com/larpalpatin/LarpCeption, GPL-3.0; a larp fork by REA on larp v1.1.12 with
   larpcity's v1.2.0-v1.2.3 and ports from other forks), branch `port/larpception`, fitted to larp-dilih, all off by
-  default: `LARP_SUBRENDER_LPT` and `LARP_LIGHTING_BOOST` (`apps/larp/src/subrender/lpt.rs`; its `lpt_*` in
+  default: `LARP_SUBRENDER_LPT` (`apps/larp/src/subrender/lpt.rs`; its `lpt_*` in
   `apps/larp/src/subrender.rs`, c884a22 and 5794626, without its lighting split), `LARP_JOIN_WAKE`
   (`crates/larp-hle/src/joinwake.rs`, 274567a, which REA ported from GimzzyLarp V4; the 60 s count line is ours),
   `LARP_WRITEBACK_SKIP` (`apps/larp/src/heap_events.rs` `written_back`, c884a22), `LARP_VIEW_PASS_PRIORITY`
@@ -965,9 +965,8 @@ each, with 1.4.1's switches and defaults (`docs/SWITCHES.md`, "dilih-stable 1.4.
 - LarpCeption 57fa115 (which names LarpCity #4270 and #4283), as written anew for 1.4.1:
   `LARP_PIPELINE_BUDGET_FIX` (`crates/larp-gpu/src/pipeline/make.rs` `budget_take_newest`,
   `run_with_newest_frame_budget`, `run_in_budget`), with 1.4.1's tests.
-- LarpCeption 35bfab6 and a521335 (`lpt_worker_lock_and_pick`, `LARP_LPT_HOIST_DEP=cap6`, `lpt_ema_*`), as written
-  anew for 1.4.1 with GIMZZY's window and chunk reserve: `LARP_LPT_DYNAMIC_POP` (off here unless `=1`) and
-  `LARP_SUBRENDER_GANTT` (`apps/larp/src/subrender/lpt.rs` as in 1.4.1, `lpt/dynpop.rs` and `lpt/gantt.rs` whole).
+- LarpCeption 35bfab6 and a521335, as written anew for 1.4.1 with GIMZZY's window and chunk reserve:
+  `LARP_SUBRENDER_GANTT` (`apps/larp/src/subrender/lpt.rs` as in 1.4.1, `lpt/gantt.rs` whole).
 From dilih-stable 1.4.1 (github.com/RicerBoy/DropItLikeItsHot, tag `v1.4.1`, e8a552a, GPL-3.0-or-later; branch
 `cand/n141b`), VODKA's translation as 1.4.1 ported it from skuza-oss/vodka 0.6.1 (a3afc7a, GPL-3.0-or-later), fitted
 by hand to larp-dilih, one commit each:

@@ -804,9 +804,8 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
-            // `LARP_SUBRENDER_LPT`, `LARP_LIGHTING_BOOST`, `LARP_LPT_DYNAMIC_POP`, `LARP_SUBRENDER_GANTT`: need the
-            // detour of `frame_run_render_phases` above.
-            lpt::install(s, base, threads);
+            // `LARP_SUBRENDER_LPT`, `LARP_SUBRENDER_GANTT`: need the detour of `frame_run_render_phases` above.
+            lpt::install(s, base);
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
