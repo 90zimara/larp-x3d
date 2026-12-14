@@ -318,7 +318,45 @@ pub(super) fn idle_lds_reads(c: &Container) -> bool {
 }
 
 fn idle_lds_reads_of(h: u64) -> bool {
-    IDLE_LDS_READS.contains(&h) || (WATER_LDS_GUARDS.contains(&h) && water_lds_guards())
+    IDLE_LDS_READS.contains(&h)
+        || (WATER_LDS_GUARDS.contains(&h) && water_lds_guards())
+        || (SHADOW_RAYS_LDS_GUARD.contains(&h) && shadow_rays_lds_guard())
+}
+
+/// One more of [`IDLE_LDS_READS`]' kind, on unless `LARP_SHADOW_RAYS_LDS_GUARD=0`:
+/// CS_TraceShadowRays_ScreenSpaceOnlyFullRes (the local ray-traced shadows' screen-space pass,
+/// which runs at local shadows Medium and above), taken whole-wave on 32-lane hosts
+/// (`by_hash/whole.rs`): its read of LDS[0] at 0x6324, whose address v1 is set to 0 at 0x631c
+/// under the EXEC of 0x6318 only, is walked by lanes outside that EXEC with whatever their v1
+/// held. From skuza-oss/vodka 0.7.0 (ad61e45, `idle_lds_reads.rs`; the shadow-mask work of
+/// megafist-dragon, vodka #468, after recompdev/tequila 94e3ef88).
+const SHADOW_RAYS_LDS_GUARD: &[u64] = &[
+    0xeb9a057a81d18c42, // CS_TraceShadowRays_ScreenSpaceOnlyFullRes
+];
+
+fn shadow_rays_lds_guard() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SHADOW_RAYS_LDS_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::on_by_default(std::env::var("LARP_SHADOW_RAYS_LDS_GUARD").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADOW_RAYS_LDS_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn the_shadow_rays_lds_guard_follows_its_switch() {
+    let h = 0xeb9a057a81d18c42;
+    assert!(!IDLE_LDS_READS.contains(&h));
+    let was = TEST_SHADOW_RAYS_LDS_GUARD.replace(Some(true));
+    assert!(idle_lds_reads_of(h));
+    TEST_SHADOW_RAYS_LDS_GUARD.set(Some(false));
+    assert!(!idle_lds_reads_of(h));
+    TEST_SHADOW_RAYS_LDS_GUARD.set(was);
 }
 
 /// More of [`IDLE_LDS_READS`]' kind, each for a captured fault, on unless `LARP_WATER_LDS_GUARD=0`:

@@ -1038,6 +1038,9 @@ and 0585b40; branch `cand/vodka`), fitted by hand to larp-dilih, one commit each
   `loop_barriers` and `split_lds_atomics` of `Lowered`, lane numbers through the pairing) and `mod.rs`
   (`emit_forms` checking the form that stands, `paired_or_refused`, `kept_text`); the form's hazards are looked up
   by its DXIL's digest instead of VODKA's `Form` carried through every form.
+- `LARP_SHADOW_RAYS_LDS_GUARD` (0.7.0: "a cause of grainy columns and square blocks in local ray-traced shadows",
+  which VODKA credits to megafist-dragon, vodka #468, and tequila 94e3ef88): the program's hash in
+  `crates/larp-shader/src/emit/by_hash.rs` (`SHADOW_RAYS_LDS_GUARD`, read by `idle_lds_reads_of`).
 
 ## larp-x3d (this fork's public release, 13-Dec-2026)
 
