@@ -1987,11 +1987,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // or LARP_UPSCALER_AUTO_EXPOSURE=1 (1.3: off; it hunted at night): else the title's exposure texture or,
         // with none, the pre-exposure the title passes.
         let auto_exposure = upscaler_auto_exposure() && (ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none());
-        let rr_inputs = ctx.rr.then(|| rr_inputs(render, planes, fov, depth_inverted));
+        let rr_inputs = ctx.rr.then(|| rr_inputs(render, planes, fov, depth_inverted, reset));
         // #214: a few frames without them run on the running feature with the last guides (no feature made).
+        // (`LARP_RR_RESET_GUIDES`) Not on a camera reset: the last guides and camera are the
+        // scene's before the cut; that frame goes to Super Resolution, the hold left as it was.
         let held = match &rr_inputs {
             Some(Ok(_)) => {
                 ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).found();
+                None
+            }
+            Some(Err(_)) if reset && crate::gbuffer::reset_guides_on() => {
+                note_reset_unheld();
                 None
             }
             Some(Err(why)) => hold_frame(ctx, why, render, upscale, auto_exposure),
@@ -2258,6 +2264,16 @@ fn rr_fell_back(why: Option<&'static str>) {
     }
 }
 
+/// `LARP_RR_RESET_GUIDES`: a camera reset frame without this scene's guides, upscaled by Super
+/// Resolution instead of held; counted, the first ones logged.
+fn note_reset_unheld() {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::info!(times = n, "DLSS Ray Reconstruction: a camera reset without this scene's G-buffer: Super Resolution for that frame, no guides from before the cut (LARP_RR_RESET_GUIDES)");
+    }
+}
+
 /// A frame of a ray reconstruction context without its inputs (`why`): the
 /// last guides if the running feature evaluates it (`crate::rrhold`), else
 /// none (Super Resolution).
@@ -2310,6 +2326,7 @@ fn rr_inputs(
     planes: [f32; 2],
     fov: f32,
     depth_inverted: bool,
+    reset: bool,
 ) -> Result<(crate::gbuffer::Guides, [[[f32; 4]; 4]; 2]), &'static str> {
     if RR_BROKEN.load(Relaxed) {
         return Err("a ray reconstruction call failed earlier in the run");
@@ -2317,7 +2334,7 @@ fn rr_inputs(
     if !crate::rrdecode::ready() {
         return Err("the guide decode pass is not made (yet)");
     }
-    let guides = crate::gbuffer::guides(render)?;
+    let guides = crate::gbuffer::guides(render, reset)?;
     let camera = crate::dlssfg::camera_matrices(planes, fov, depth_inverted)
         .ok_or("no title camera that fits the dispatch (the camera hook)")?;
     Ok((guides, camera))

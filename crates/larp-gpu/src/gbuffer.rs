@@ -55,15 +55,26 @@ pub(crate) fn is_gbuffer(formats: &[u32; 9]) -> bool {
 }
 
 /// Whether a G-buffer seen at frame `seen` of `size` can guide an upscaling
-/// at frame `now` of a `render`-sized scene.
-pub(crate) fn usable(
+/// at frame `now` of a `render`-sized scene (the tests' name for [`usable_within`] with
+/// [`FRESH_FRAMES`]).
+#[cfg(test)]
+fn usable(
     seen: u64,
     now: u64,
     size: [u32; 2],
     render: [u32; 2],
 ) -> Result<(), &'static str> {
-    if now.saturating_sub(seen) > FRESH_FRAMES {
-        return Err("no G-buffer bound in the last frames");
+    usable_within(seen, now, size, render, FRESH_FRAMES)
+}
+
+/// [`usable`] with `fresh` frames instead of [`FRESH_FRAMES`].
+fn usable_within(seen: u64, now: u64, size: [u32; 2], render: [u32; 2], fresh: u64) -> Result<(), &'static str> {
+    if now.saturating_sub(seen) > fresh {
+        return Err(if fresh < FRESH_FRAMES {
+            "a camera reset with no G-buffer bound in this frame (LARP_RR_RESET_GUIDES)"
+        } else {
+            "no G-buffer bound in the last frames"
+        });
     }
     if size[0] < render[0] || size[1] < render[1] {
         return Err("the G-buffer is smaller than the scene");
@@ -167,19 +178,38 @@ pub(crate) struct Guides {
 
 /// Which of `seen` (frame and size, the newest last) guides a `render`-sized
 /// scene at frame `now`: the newest that can; else why the newest cannot.
-fn pick(seen: &[(u64, [u32; 2])], now: u64, render: [u32; 2]) -> Result<usize, &'static str> {
+/// `fresh`: the frames a G-buffer seen stays good for.
+fn pick(seen: &[(u64, [u32; 2])], now: u64, render: [u32; 2], fresh: u64) -> Result<usize, &'static str> {
     let newest = seen.len().checked_sub(1).ok_or("no G-buffer bound yet")?;
     (0..seen.len())
         .rev()
-        .find(|&i| usable(seen[i].0, now, seen[i].1, render).is_ok())
-        .ok_or_else(|| usable(seen[newest].0, now, seen[newest].1, render).unwrap_err())
+        .find(|&i| usable_within(seen[i].0, now, seen[i].1, render, fresh).is_ok())
+        .ok_or_else(|| usable_within(seen[newest].0, now, seen[newest].1, render, fresh).unwrap_err())
 }
 
-/// The guides for a `render`-sized scene; why not if there are none.
-pub(crate) fn guides(render: [u32; 2]) -> Result<Guides, &'static str> {
+/// Frames a G-buffer seen stays good for on a camera reset (`LARP_RR_RESET_GUIDES`): this
+/// frame's, or the one before when the frame counter turned between the bind and the
+/// dispatch (as `crate::rrspec`'s); one bound before the cut is not this scene's.
+const RESET_FRESH_FRAMES: u64 = 1;
+
+/// `LARP_RR_RESET_GUIDES` (on; `=0` as before): a ray reconstruction dispatch that resets the
+/// upscaler's history (a camera cut, a teleport, a load) takes no guides from a G-buffer bound
+/// frames before ([`RESET_FRESH_FRAMES`] instead of [`FRESH_FRAMES`]), and no held guides of
+/// the last frame (`crate::rrhold`): that frame is upscaled by Super Resolution instead of being
+/// reconstructed from the scene before the cut. After skuza-oss/vodka 0.7.0 (ad61e45, "discard
+/// old reflection inputs on a camera reset"), fitted to this fork's RR (DropItLikeItsHot's).
+pub(crate) fn reset_guides_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RR_RESET_GUIDES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The guides for a `render`-sized scene; why not if there are none. `reset`: the dispatch
+/// resets the upscaler's history ([`reset_guides_on`]).
+pub(crate) fn guides(render: [u32; 2], reset: bool) -> Result<Guides, &'static str> {
+    let fresh = if reset && reset_guides_on() { RESET_FRESH_FRAMES } else { FRESH_FRAMES };
     let list = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let found: Vec<_> = list.iter().map(|s| (s.frame, s.size)).collect();
-    let seen = &list[pick(&found, crate::frame::current(), render)?];
+    let seen = &list[pick(&found, crate::frame::current(), render, fresh)?];
     let targets = seen.slots.map(|s| s as This);
     // The title may have let a target go since (a slot is a resource noted
     // up to [`FRESH_FRAMES`] ago).
@@ -224,13 +254,27 @@ mod tests {
     fn a_smaller_set_bound_later_does_not_hide_the_scene_gbuffer() {
         let (scene, small) = ([1712, 960], [512, 512]);
         // #214: the smaller set bound last in the frame; the scene's still guides.
-        assert_eq!(pick(&[(100, scene), (100, small)], 100, scene), Ok(0));
+        assert_eq!(pick(&[(100, scene), (100, small)], 100, scene, FRESH_FRAMES), Ok(0));
         // As before the fix (the last one only): the frame fell to Super Resolution.
-        assert_eq!(pick(&[(100, small)], 100, scene), Err("the G-buffer is smaller than the scene"));
+        assert_eq!(pick(&[(100, small)], 100, scene, FRESH_FRAMES), Err("the G-buffer is smaller than the scene"));
         // The scene's gone stale: the newest's reason.
-        assert_eq!(pick(&[(10, scene), (100, small)], 100, scene), Err("the G-buffer is smaller than the scene"));
-        assert_eq!(pick(&[], 100, scene), Err("no G-buffer bound yet"));
+        assert_eq!(pick(&[(10, scene), (100, small)], 100, scene, FRESH_FRAMES), Err("the G-buffer is smaller than the scene"));
+        assert_eq!(pick(&[], 100, scene, FRESH_FRAMES), Err("no G-buffer bound yet"));
         // A larger newer one (a settings change up) is taken over the older.
-        assert_eq!(pick(&[(99, scene), (100, [2560, 1440])], 100, scene), Ok(1));
+        assert_eq!(pick(&[(99, scene), (100, [2560, 1440])], 100, scene, FRESH_FRAMES), Ok(1));
+    }
+
+    /// `LARP_RR_RESET_GUIDES`: on a camera reset only this frame's G-buffer (or the last
+    /// frame's, the counter turning between bind and dispatch) guides; one bound before the cut
+    /// does not, though it would on any other frame.
+    #[test]
+    fn a_camera_reset_takes_no_gbuffer_bound_before_the_cut() {
+        let scene = [1712, 960];
+        assert_eq!(pick(&[(95, scene)], 100, scene, FRESH_FRAMES), Ok(0));
+        assert!(pick(&[(95, scene)], 100, scene, RESET_FRESH_FRAMES).is_err());
+        assert_eq!(pick(&[(99, scene)], 100, scene, RESET_FRESH_FRAMES), Ok(0));
+        assert_eq!(pick(&[(100, scene)], 100, scene, RESET_FRESH_FRAMES), Ok(0));
+        // the scene's from before the cut, a smaller set this frame: none guides
+        assert!(pick(&[(95, scene), (100, [512, 512])], 100, scene, RESET_FRESH_FRAMES).is_err());
     }
 }

@@ -1052,6 +1052,10 @@ and 0585b40; branch `cand/vodka`), fitted by hand to larp-dilih, one commit each
   tests, the default of `thick_slabs` in `crates/larp-formats/src/texture.rs`, and the guard of `complete` in
   `crates/larp-gpu/src/mips.rs` (`keeps_the_shown`); VODKA's widened volume reads (`level_delta`, `read_levels`)
   and its asynchronous allocation confirmations are not ported.
+- `LARP_RR_RESET_GUIDES` (0.7.0: Ray Reconstruction drops stale inputs on camera resets): `usable_within`,
+  `RESET_FRESH_FRAMES` and `guides(render, reset)` in `crates/larp-gpu/src/gbuffer.rs`, and the reset passed through
+  `rr_inputs` and past `hold_frame` in `dlss.rs`, fitted to this fork's ray reconstruction (DropItLikeItsHot's
+  `gbuffer.rs`, not VODKA's `rr.rs`); VODKA's complete-target checks (Altroo, vodka #695) are not ported.
 
 ## larp-x3d (this fork's public release, 13-Dec-2026)
 
