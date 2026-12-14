@@ -245,6 +245,12 @@ pub fn pipelines(
             timing.eta.phase(timing.now(), Work::Shaders(containers.len()), later, 0);
             let ok = translate(&containers, jobs, &mut timing);
             eprintln!("precompile: {ok} of them translate");
+            // (`LARP_SHADER_CACHE_KEEP`: translated, but the disk refused them; the run
+            // translates them again)
+            let unkept = crate::shader_cache::store_failures();
+            if unkept > 0 {
+                eprintln!("precompile: {unkept} of those could not be written to the cache (disk full or folder locked?); the game translates them again");
+            }
         }
     } else {
         eprintln!("precompile: only the list grew; the game's files are as at the last precompile");

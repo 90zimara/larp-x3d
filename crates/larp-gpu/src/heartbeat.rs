@@ -125,8 +125,13 @@ fn frames(gaps: &mut [u32]) -> (f64, usize, u32) {
 
 fn shader_line(when: &str) -> String {
     let (hits, misses) = crate::shader_cache::counts();
+    // (`LARP_SHADER_CACHE_KEEP`: translations kept in memory, the disk refusing them)
+    let unkept = match crate::shader_cache::store_failures() {
+        0 => String::new(),
+        n => format!(", {n} not written (kept in memory)"),
+    };
     format!(
-        "shader cache ({when}): {hits} from the cache, {misses} translated, {} failed; {} pipelines made",
+        "shader cache ({when}): {hits} from the cache, {misses} translated{unkept}, {} failed; {} pipelines made",
         crate::pipeline::TRANSLATE_FAILED.load(Relaxed),
         crate::pipeline::created_total()
     )

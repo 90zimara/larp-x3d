@@ -1041,6 +1041,11 @@ and 0585b40; branch `cand/vodka`), fitted by hand to larp-dilih, one commit each
 - `LARP_SHADOW_RAYS_LDS_GUARD` (0.7.0: "a cause of grainy columns and square blocks in local ray-traced shadows",
   which VODKA credits to megafist-dragon, vodka #468, and tequila 94e3ef88): the program's hash in
   `crates/larp-shader/src/emit/by_hash.rs` (`SHADOW_RAYS_LDS_GUARD`, read by `idle_lds_reads_of`).
+- `LARP_SHADER_CACHE_KEEP` (0.7.1: "keep translated shaders in memory if disk writes fail", after Whiskey v0.1.1 by
+  @frizzynero): `crates/larp-gpu/src/shader_cache.rs` (`cached_keep`, `store_failures`), the store split out of
+  `get_or_convert` in `crates/larp-pipeline/src/cache.rs` (`store`), the count in `heartbeat.rs` and
+  `pipeline/precompile.rs`. VODKA's resumed pipeline workers and low-RAM cold-blob floors are not ported: this fork
+  has no such floors and its workers already poll memory every 100 ms.
 
 ## larp-x3d (this fork's public release, 13-Dec-2026)
 

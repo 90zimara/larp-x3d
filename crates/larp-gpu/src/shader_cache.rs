@@ -32,6 +32,8 @@ use larp_shader::{HwStage, RootType};
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Translations the cache could not keep on disk, used from memory ([`keep_on`]).
+static STORE_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -68,6 +70,23 @@ fn set() -> Option<&'static Cache> {
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// Translations the cache could not write to disk since the start, used from memory
+/// (`LARP_SHADER_CACHE_KEEP`).
+pub fn store_failures() -> u64 {
+    STORE_FAILURES.load(Ordering::Relaxed)
+}
+
+/// `LARP_SHADER_CACHE_KEEP` (on; `=0` as before): a translation the shader cache cannot write
+/// to disk (a full disk, a locked or read-only cache folder) is used from memory, and counted,
+/// instead of failing as a shader that does not translate (whose draws were then dropped for
+/// the whole run); an unreadable entry is replaced by the next good write instead of deleted by
+/// name. Adapted from skuza-oss/vodka 0.7.1 (0585b40), itself after Whiskey v0.1.1 by
+/// @frizzynero (nerofrizzy), GPL-3.0-or-later.
+fn keep_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_SHADER_CACHE_KEEP").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// What identifies this translator: the BLAKE3 of its sources
@@ -315,6 +334,9 @@ fn cached(
         translate,
         ran: AtomicBool::new(false),
     };
+    if keep_on() {
+        return cached_keep(cache, &converter, &input, container);
+    }
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
@@ -338,6 +360,43 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+/// [`cached`] with `LARP_SHADER_CACHE_KEEP`: the entry read if it is there and whole, else
+/// translated and written; a write that fails keeps the translation (skuza-oss/vodka 0.7.1).
+fn cached_keep<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync>(
+    cache: &Cache,
+    converter: &Translate<F>,
+    input: &[u8],
+    container: &[u8],
+) -> Result<HostShader, String> {
+    let key = larp_pipeline::CacheKey::new(converter, input);
+    let path = cache.path_for(&key);
+    let read = {
+        let _zone = larp_tracy::zone!("shader cache: read");
+        std::fs::read(&path).ok().and_then(|b| decode(&b))
+    };
+    if let Some(shader) = read {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(path = %path.display(), "shader cache: from the cache");
+        return Ok(shader);
+    }
+    // (an unreadable entry is not deleted by name: another worker may have just replaced it
+    // with a whole one; the write below replaces it)
+    let shader = (converter.translate)(container)?;
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    let bytes = {
+        let _zone = larp_tracy::zone!("shader cache: encode");
+        encode(&shader)
+    };
+    if let Err(e) = cache.store(&key, &bytes) {
+        if STORE_FAILURES.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "shader cache: write failed, using the translation in memory (counted in the frame line's shader counts)");
+        }
+    } else {
+        tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+    }
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -665,4 +724,65 @@ fn a_translation_with_constants_through_root_views_of_their_own_reads_back_whole
     let mut bad = s;
     bad.direct_constants[1].slot = larp_shader::emit::SLOT_TABLES;
     assert_eq!(decode(&encode(&bad)), None);
+}
+
+/// `LARP_SHADER_CACHE_KEEP` (after skuza-oss/vodka 0.7.1's `failed_publication_keeps_the_shader_
+/// and_retries_after_recovery`): a write the disk refuses keeps the translation and is counted;
+/// once the disk takes it, the next look writes it, and the one after reads it.
+#[cfg(test)]
+#[test]
+fn a_failed_write_keeps_the_translation_and_a_later_one_publishes_it() {
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: vec![9, 8, 7, 6],
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        direct_constants: Vec::new(),
+    };
+    let dir = std::env::temp_dir().join(format!("larp-shader-keep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache = Cache::open(&dir).expect("cache");
+    let ran = std::sync::atomic::AtomicUsize::new(0);
+    let made = shader.clone();
+    let converter = Translate {
+        id: "shader.dxil",
+        translate: |_: &[u8]| {
+            ran.fetch_add(1, Ordering::Relaxed);
+            Ok(made.clone())
+        },
+        ran: AtomicBool::new(false),
+    };
+    let container = b"DXBC not really";
+    let input = [&[0u8; KEYED][..], &container[..]].concat();
+    let key = larp_pipeline::CacheKey::new(&converter, &input);
+    let entry = cache.path_for(&key);
+    let shard = entry.parent().unwrap().to_path_buf();
+    // a file where the entry's folder goes: no write can land
+    std::fs::write(&shard, b"in the way").unwrap();
+    let failures = store_failures();
+    assert_eq!(cached_keep(&cache, &converter, &input, container), Ok(shader.clone()));
+    assert!(store_failures() > failures, "counted");
+    assert!(!entry.is_file());
+    // the disk takes it again: written, then read
+    std::fs::remove_file(&shard).unwrap();
+    assert_eq!(cached_keep(&cache, &converter, &input, container), Ok(shader.clone()));
+    assert!(entry.is_file());
+    assert_eq!(cached_keep(&cache, &converter, &input, container), Ok(shader.clone()));
+    assert_eq!(ran.load(Ordering::Relaxed), 2, "the third look reads the entry");
+    // an unreadable entry is translated again and replaced, not left
+    std::fs::write(&entry, b"junk").unwrap();
+    assert_eq!(cached_keep(&cache, &converter, &input, container), Ok(shader));
+    assert_eq!(ran.load(Ordering::Relaxed), 3);
+    assert!(decode(&std::fs::read(&entry).unwrap()).is_some(), "replaced by a whole one");
+    let _ = std::fs::remove_dir_all(&dir);
 }

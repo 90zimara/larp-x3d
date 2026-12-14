@@ -58,12 +58,21 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        self.store(&key, &output)?;
+        Ok(path)
+    }
+
+    /// Publishes a finished conversion under `key`, write-then-rename so readers never see
+    /// partial output. The caller keeps its output whatever this returns: a failed write
+    /// (a full disk, a locked file) need not lose the conversion (after skuza-oss/vodka 0.7.1,
+    /// `LARP_SHADER_CACHE_KEEP`).
+    pub fn store(&self, key: &CacheKey, output: &[u8]) -> Result<()> {
         let _zone = larp_tracy::zone!("cache: write");
+        let path = self.path_for(key);
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
-        // Write-then-rename so readers never see partial output.
         let (tmp, mut file) = create_tmp(dir)?;
-        let written = file.write_all(&output);
+        let written = file.write_all(output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
@@ -72,11 +81,11 @@ impl Cache {
             // while this one converted, and still hold it open, so the rename fails though the
             // file is there and whole: a hit (LarpCity #2219, via larp-frontier).
             if path.is_file() {
-                return Ok(path);
+                return Ok(());
             }
         }
         published?;
-        Ok(path)
+        Ok(())
     }
 }
 
