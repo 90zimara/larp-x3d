@@ -359,20 +359,20 @@ fn swizzle_table(kind: usize, element_log2: u32, block_log2: u32) -> TableRef {
 }
 
 
-/// `LARP_THICK_SLABS=1`: a thick 3D texture deeper than one block stored as
-/// addrlib stores it, like an array of depth slabs of `block[2]` slices, each
-/// slab holding the whole mip chain with every mip at the full block depth,
-/// and a mip's depth not keeping it out of the tail. Off: each mip's slabs
-/// packed together (one logical slice), which reads the second slab of a
-/// title's volume (its clouds: straight seams across the sky) from the wrong
-/// bytes. larpcity/larp issue #3845 (garlique).
+/// `LARP_THICK_SLABS` (on since skuza-oss/vodka 0.7.1, which ships this layout by default
+/// with oVolkra's fix of vodka PR #991; `=0` as before): a thick 3D texture deeper than one
+/// block stored as addrlib stores it, like an array of depth slabs of `block[2]` slices, each
+/// slab holding the whole mip chain with every mip at the full block depth, and a mip's depth
+/// not keeping it out of the tail. Off: each mip's slabs packed together (one logical slice),
+/// which reads the second slab of a title's volume (its clouds: straight seams across the sky)
+/// from the wrong bytes. larpcity/larp issue #3845 (garlique).
 fn thick_slabs() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_SLABS.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_THICK_SLABS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os("LARP_THICK_SLABS").is_some_and(|v| v == "0"))
 }
 
 #[cfg(test)]
@@ -1636,8 +1636,23 @@ impl Texture {
 mod tests {
     use super::*;
 
+    /// `LARP_THICK_SLABS` off on this thread while held.
+    struct Packed(Option<bool>);
+    impl Packed {
+        fn new() -> Self {
+            Packed(TEST_SLABS.replace(Some(false)))
+        }
+    }
+    impl Drop for Packed {
+        fn drop(&mut self) {
+            TEST_SLABS.set(self.0);
+        }
+    }
+
     #[test]
     fn thick_3d_mip_chain_shrinks_and_round_trips() {
+        // (the packed layout, `LARP_THICK_SLABS=0`)
+        let _packed = Packed::new();
         // 64KB SW_64KB_S (9), RGBA8 (4 BPE), 128x128x64 full mip chain.
         let tex = Texture::new(&TextureDesc {
             dimension: Dimension::Tex3d,
@@ -1697,6 +1712,8 @@ mod tests {
 
     #[test]
     fn thick_3d_tall_depth_does_not_enter_tail_too_early() {
+        // (the packed layout, `LARP_THICK_SLABS=0`)
+        let _packed = Packed::new();
         // 16x16x64 with block [32, 32, 16]: width/height fit in tail_max [16, 32, 16],
         // but depth=64 > fixed[2]=16 at mip 0 and depth=32 > 16 at mip 1.
         // Only mip 2 (4x4x16) and smaller can enter the tail.
@@ -1758,6 +1775,53 @@ mod tests {
     /// array, so a texel one slab down is the same address plus the slab
     /// stride, and no two texels of the surface share a byte (larpcity/larp
     /// issue #3845, garlique's test).
+    /// skuza-oss/vodka 0.7.1's GFX10 addresses for the slab layout (oVolkra, vodka PR #991;
+    /// larpcity/larp #3845 and #4123, Altroo's addrlib case), which this fork's
+    /// `LARP_THICK_SLABS` must give now that it is on by default.
+    #[test]
+    fn thick_slabs_match_vodkas_gfx10_addresses() {
+        let d3 = |w: u32, h: u32, depth: u32, mips: u32, element_bytes: u32, block: u32| Desc {
+            dimension: Dimension::Tex3d,
+            width: w,
+            height: h,
+            depth,
+            mips,
+            element_bytes,
+            block,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        };
+        let was = TEST_SLABS.replace(Some(true));
+        let chain = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex3d,
+            width: 64,
+            height: 64,
+            depth_or_array: 32,
+            mips: 0,
+            format: 28,
+            samples: 1,
+            swizzle: Swizzle(9),
+        })
+        .unwrap();
+        let tall = Layout::new(&d3(16, 16, 64, 7, 4, 1)).unwrap();
+        let bc = Layout::new(&d3(61, 53, 31, 6, 16, 4)).unwrap();
+        let partial = Layout::new(&d3(64, 64, 17, 7, 4, 1)).unwrap();
+        TEST_SLABS.set(was);
+        let l = &chain.planes[0].layout;
+        assert_eq!((l.first_tail_mip, l.slices, l.slice_size, chain.size), (2, 2, 0x60000, 0xc0000));
+        assert_eq!(l.bytes_from(1), 0xc0000);
+        let at = |mip| l.offset(mip, 0, 0, 0).unwrap();
+        assert_eq!([at(2), at(1), at(0)], [0x8000, 0x10000, 0x20000]);
+        assert_eq!(l.offset(0, 0, 0, 16).unwrap(), 0x80000);
+        // GFX10 SW_64K_S3 places the first tail mip at x=16 (address bit 15).
+        assert_eq!((tall.first_tail_mip, tall.slices, tall.size), (0, 4, 0x40000));
+        assert_eq!(tall.offset(0, 0, 0, 16).unwrap(), 0x18000);
+        assert_eq!(tall.offset(0, 0, 0, 48).unwrap(), 0x38000);
+        assert_eq!(bc.offset(0, 15, 13, 30).unwrap(), 0x3fee0);
+        assert_eq!((partial.slices, partial.size), (2, 2 * 0x60000));
+        assert_eq!(partial.offset(0, 0, 0, 16).unwrap(), 0x80000);
+    }
+
     #[test]
     fn thick_3d_slabs_repeat_the_chain_at_the_slab_stride() {
         let was = TEST_SLABS.replace(Some(true));

@@ -1518,6 +1518,14 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
+    // (`LARP_TEX_KEEP_WHOLE`) An incomplete change never displaces a complete texture: the
+    // handle keeps showing the one it had (coarser, but every piece of it there).
+    if keep_whole_on() && keeps_the_shown(r.shown.is_some() && r.shown_whole, whole, c.first, layout.desc.mips) {
+        premise(PLACE, || {
+            format!("handle {handle:#x}: the change to levels {}.. is not whole; the complete texture it showed stays (LARP_TEX_KEEP_WHOLE)", c.first)
+        });
+        return;
+    }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -1529,6 +1537,51 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     r.shown = Some((c.first, shape, hosted));
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
+}
+
+/// `LARP_TEX_KEEP_WHOLE` (on; `=0` as before): whether a change that is not whole (a piece of
+/// its new levels in no read, or of its kept levels not in the texture shown), or that keeps
+/// no level at all, leaves the handle on the complete texture it shows (`shown_whole`). A
+/// handle that shows nothing complete yet still takes the partial one, as before. From
+/// skuza-oss/vodka 0.7.1 (0585b40, `mips.rs` `complete`), without its volume recovery reads.
+fn keeps_the_shown(shown_whole: bool, whole: bool, first: u32, mips: u32) -> bool {
+    shown_whole && (!whole || first >= mips)
+}
+
+fn keep_whole_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_KEEP_WHOLE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_TEX_KEEP_WHOLE").is_some_and(|v| v == "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_KEEP_WHOLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+mod keep_whole_tests {
+    use super::*;
+
+    #[test]
+    fn a_partial_change_keeps_the_complete_texture() {
+        assert!(keeps_the_shown(true, false, 2, 10), "partial growth over a complete texture");
+        assert!(keeps_the_shown(true, true, 10, 10), "a change that keeps no level");
+        assert!(!keeps_the_shown(true, true, 2, 10), "a whole change shows");
+        assert!(!keeps_the_shown(false, false, 2, 10), "nothing complete yet: the partial one shows, as before");
+    }
+
+    #[test]
+    fn the_switch_reads_its_test_value() {
+        let was = TEST_KEEP_WHOLE.replace(Some(false));
+        assert!(!keep_whole_on());
+        TEST_KEEP_WHOLE.set(Some(true));
+        assert!(keep_whole_on());
+        TEST_KEEP_WHOLE.set(was);
+    }
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture

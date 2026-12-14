@@ -1046,6 +1046,12 @@ and 0585b40; branch `cand/vodka`), fitted by hand to larp-dilih, one commit each
   `get_or_convert` in `crates/larp-pipeline/src/cache.rs` (`store`), the count in `heartbeat.rs` and
   `pipeline/precompile.rs`. VODKA's resumed pipeline workers and low-RAM cold-blob floors are not ported: this fork
   has no such floors and its workers already poll memory every 100 ms.
+- `LARP_VOLUME_MIP_DEPTH`, `LARP_THICK_SLABS` on by default and `LARP_TEX_KEEP_WHOLE` (0.7.1: "keep the previous
+  complete 2D/3D texture when a partial or in-place update fails" and "fix the 3D texture depth layout", the latter
+  with oVolkra, vodka PR #991): `placed_desc_from` in `crates/larp-gpu/src/resource.rs` and VODKA's three placed-mip
+  tests, the default of `thick_slabs` in `crates/larp-formats/src/texture.rs`, and the guard of `complete` in
+  `crates/larp-gpu/src/mips.rs` (`keeps_the_shown`); VODKA's widened volume reads (`level_delta`, `read_levels`)
+  and its asynchronous allocation confirmations are not ported.
 
 ## larp-x3d (this fork's public release, 13-Dec-2026)
 
