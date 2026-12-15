@@ -422,6 +422,41 @@ fn dxil_exact_is_off_unless_one() {
     assert_eq!(bitcode::opt::DEFAULT & bitcode::opt::EXACT, 0);
 }
 
+/// What `LARP_MUL_PLAIN` makes of the legacy multiplies (`v_mul_legacy_f32`,
+/// `v_mac_legacy_f32`, `v_mad_legacy_f32`; dariusnv's 2ae5d66): off unless set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MulPlain {
+    /// The lowering's own forms (`LARP_FAST_FP`, `LARP_LEGACY_NEUTRAL`).
+    Off,
+    /// `1` or `plain`: every legacy multiply is the plain product. Not exact: `0 x Inf`
+    /// and `0 x NaN` give NaN where the console gives +0, and a zero product keeps its
+    /// sign. Changes the picture where a program multiplies a zero by an infinity or NaN.
+    Plain,
+}
+
+/// `LARP_MUL_PLAIN` (off; read once). Part of the translation: in [`crate::SWITCHES`].
+pub(crate) fn mul_plain() -> MulPlain {
+    static ON: std::sync::OnceLock<MulPlain> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_mul_plain(std::env::var("LARP_MUL_PLAIN").ok().as_deref()))
+}
+
+fn parse_mul_plain(value: Option<&str>) -> MulPlain {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "plain") => MulPlain::Plain,
+        _ => MulPlain::Off,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mul_plain_is_off_unless_set() {
+    assert_eq!(parse_mul_plain(None), MulPlain::Off);
+    assert_eq!(parse_mul_plain(Some("0")), MulPlain::Off);
+    assert_eq!(parse_mul_plain(Some("on")), MulPlain::Off);
+    assert_eq!(parse_mul_plain(Some(" 1 ")), MulPlain::Plain);
+    assert_eq!(parse_mul_plain(Some("Plain")), MulPlain::Plain);
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`fast_fp`] as if `LARP_FAST_FP` were unset or `1`

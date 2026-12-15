@@ -4738,6 +4738,11 @@ impl<'a> Lower<'a> {
     /// flushes or not); everywhere else the legacy product is the plain one.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
+        // `LARP_MUL_PLAIN=1` (dariusnv 2ae5d66): the plain product everywhere, not exact
+        // (`0 x Inf` and `0 x NaN` give NaN, a zero product keeps its sign).
+        if crate::emit::mul_plain() == crate::emit::MulPlain::Plain {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }

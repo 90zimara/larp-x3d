@@ -141,6 +141,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_FOLD",
     "LARP_MINMAX_NONZERO",
     "LARP_MOVREL_WATERFALL",
+    "LARP_MUL_PLAIN",
     "LARP_NAN_COUNT",
     "LARP_NAN_EXACT",
     "LARP_NAN_SCRUB",
