@@ -428,6 +428,13 @@ fn dxil_exact_is_off_unless_one() {
 pub(crate) enum MulPlain {
     /// The lowering's own forms (`LARP_FAST_FP`, `LARP_LEGACY_NEUTRAL`).
     Off,
+    /// `exact`: those forms, and the clean-up's [`bitcode::opt::FOLD`] gives the plain
+    /// product for a zero guard where both give the same bits for every input, denormals
+    /// flushed or not (dariusnv f9b588a: both factors finite with the sign bit 0, by an
+    /// analysis of how they are made), and a float that is never zero nor a denormal is
+    /// not equal to zero (dariusnv 344c903). Exact, with one assumption taken from
+    /// f9b588a: `Saturate(-0.0)` is `+0.0`.
+    Exact,
     /// `1` or `plain`: every legacy multiply is the plain product. Not exact: `0 x Inf`
     /// and `0 x NaN` give NaN where the console gives +0, and a zero product keeps its
     /// sign. Changes the picture where a program multiplies a zero by an infinity or NaN.
@@ -443,6 +450,7 @@ pub(crate) fn mul_plain() -> MulPlain {
 fn parse_mul_plain(value: Option<&str>) -> MulPlain {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "plain") => MulPlain::Plain,
+        Some("exact") => MulPlain::Exact,
         _ => MulPlain::Off,
     }
 }
@@ -455,6 +463,7 @@ fn mul_plain_is_off_unless_set() {
     assert_eq!(parse_mul_plain(Some("on")), MulPlain::Off);
     assert_eq!(parse_mul_plain(Some(" 1 ")), MulPlain::Plain);
     assert_eq!(parse_mul_plain(Some("Plain")), MulPlain::Plain);
+    assert_eq!(parse_mul_plain(Some("exact")), MulPlain::Exact);
 }
 
 #[cfg(test)]
