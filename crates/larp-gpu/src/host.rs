@@ -2379,6 +2379,9 @@ pub(crate) struct HostList {
     programs: notes::Programs,
     /// The title barriers' Loom state (`crate::barriers` `loom`, off by default).
     pub(crate) loom: crate::barriers::LoomState,
+    /// The barrier calls the list starts and ends with (`crate::barriers`
+    /// `edges`, with `LARP_BARRIER_CENSUS` or `LARP_BARRIER_DROP_COVERED`).
+    pub(crate) edges: crate::barriers::EdgesOnList,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -6415,6 +6418,7 @@ impl Host {
                 notes: Mutex::default(),
                 programs: notes::Programs::default(),
                 loom: Default::default(),
+                edges: Default::default(),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -9510,6 +9514,8 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
+        // The barrier calls at the edges of the lists sent (`crate::barriers` `edges`).
+        let mut edges = crate::barriers::EdgeSending::default();
         // Reuse the submitting thread's `Batch` capacity across submissions.
         thread_local! {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
@@ -9641,9 +9647,15 @@ impl Host {
                 && repeat.syncs
                 && let Some(sync) = self.sync_list(this_submission)
             {
-                lists.push(Some(sync));
+                // (`LARP_BARRIER_DROP_COVERED`: not sent where the barriers next to it cover its wait)
+                let (verdict, before) = edges.item(crate::barriers::EdgeItem::Sync, lists.len());
+                drop_sent(&mut lists, &mut firsts, before);
+                if verdict == crate::barriers::EdgeVerdict::Send {
+                    lists.push(Some(sync));
+                }
             }
             if let Some(prelude) = list.prelude(&mut noted) {
+                edges.item(crate::barriers::EdgeItem::Other, lists.len());
                 lists.push(Some(prelude));
             }
             crate::cardzones::layers_before(i, queue);
@@ -9652,6 +9664,7 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
+                edges.released();
             } else {
                 #[cfg(feature = "diagnostics")]
                 if list.untouched() {
@@ -9660,7 +9673,14 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                // (`LARP_BARRIER_DROP_COVERED`: a list of global barriers alone, covered
+                // by the barriers next to it, is not sent; nor one before it covered by its own)
+                let (verdict, before) =
+                    edges.item(crate::barriers::EdgeItem::Title(list, !list.ends_at_write()), lists.len());
+                drop_sent(&mut lists, &mut firsts, before);
+                if verdict == crate::barriers::EdgeVerdict::Send {
+                    lists.push(list.list.cast().ok());
+                }
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -9671,6 +9691,7 @@ impl Host {
             groups_of.push(ends.len());
             if late && list.ends_at_write() {
                 ends.push(lists.len());
+                edges.group_ends();
             }
         }
         // Copies of the textures the title reads by raw address
@@ -10379,7 +10400,8 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
-        crate::barriers::loom_work(self);
+        // (Loom's buffer, if any, ends the list: a barrier call, not work)
+        crate::barriers::loom_flush_barrier(self);
         crate::query::close(self);
         self.card_budget_out();
         // With the sums on (`LARP_CARD_TIMES`): the close's own work under
@@ -13219,3 +13241,18 @@ mod keep_tests;
 
 #[cfg(test)]
 mod memory_saver_tests;
+
+/// `LARP_BARRIER_DROP_COVERED` (`crate::barriers` `edges`): the list sent
+/// last, at place `before` of a submission's `lists`, is left out after
+/// all (the barriers of the list after it cover its own). Only the last
+/// list sent can be: nothing else was placed after it.
+fn drop_sent(lists: &mut Vec<Option<ID3D12CommandList>>, firsts: &mut [usize], before: Option<usize>) {
+    let Some(before) = before else { return };
+    if before + 1 != lists.len() {
+        return;
+    }
+    lists.pop();
+    for first in firsts.iter_mut() {
+        *first = (*first).min(lists.len());
+    }
+}

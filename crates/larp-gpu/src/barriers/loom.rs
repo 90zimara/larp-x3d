@@ -158,12 +158,18 @@ impl PendingBarriers {
 
     /// Records what is buffered into `list` (counted).
     fn record(&mut self, list: &HostList) {
+        self.record_at(list, super::edges::Site::Title);
+    }
+
+    /// [`PendingBarriers::record`], the call counted as `site`'s (`edges`).
+    fn record_at(&mut self, list: &HostList, site: super::edges::Site) {
         if super::deep::on() {
             // (`LARP_DEEP_BARRIERS`: after the owed wait or a narrowing, again)
             super::deep::subsume(&mut self.globals);
         }
         if !self.globals.is_empty() || !self.textures.is_empty() {
             super::record(&list.list7, &self.globals, &self.textures);
+            super::edges::called(list, site, &self.globals, &self.textures);
             if self.calls > 1 {
                 C[C_COALESCED].fetch_add(u64::from(self.calls - 1), Relaxed);
             }
@@ -182,6 +188,7 @@ static C: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// The list was opened: nothing chained, buffered or owed.
 pub(crate) fn opened(list: &HostList) {
+    super::edges::opened(list);
     if !on() {
         return;
     }
@@ -200,6 +207,16 @@ pub(crate) fn opened(list: &HostList) {
 /// graphics-side wait are recorded first.
 #[inline]
 pub(crate) fn work(list: &HostList) {
+    super::edges::work(list);
+    flush_barrier(list);
+}
+
+/// As [`work`], for a barrier call about to be recorded into `list` (a
+/// wait of the layer's, the title's wait for earlier work or legacy
+/// barriers, the list's close): the chain ends and the buffer is recorded,
+/// and the list's edges see no work (`edges`).
+#[inline]
+pub(crate) fn flush_barrier(list: &HostList) {
     if !on() {
         return;
     }
@@ -213,6 +230,7 @@ pub(crate) fn work(list: &HostList) {
 /// or an owed wait are recorded now (they come after it).
 #[inline]
 pub(crate) fn layer(list: &HostList) {
+    super::edges::work(list);
     if !on() {
         return;
     }
@@ -244,6 +262,7 @@ pub(crate) fn flush(list: &HostList) {
 /// `LARP_SYNC_AFTER_COMPUTE=1`.
 #[inline]
 pub(crate) fn dispatch(list: &HostList) {
+    super::edges::work(list);
     if !on() {
         return;
     }
@@ -460,6 +479,7 @@ fn narrow_sync_after_for_dispatch(globals: &mut [Global], textures: &mut [Textur
 pub(crate) fn second(frames: f64) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static FRAMES: Mutex<f64> = Mutex::new(0.0);
+    super::edges::second(frames);
     if !on() {
         return;
     }

@@ -91,12 +91,16 @@ use crate::host::HostList;
 mod clampwait;
 mod deep;
 pub(crate) use clampwait::narrow_indirect;
+mod edges;
+pub(crate) use edges::{
+    Item as EdgeItem, OnList as EdgesOnList, Sending as EdgeSending, Verdict as EdgeVerdict, opaque as edges_opaque,
+};
 mod loom;
 mod rtpar;
 pub(crate) use loom::ListState as LoomState;
 pub(crate) use loom::{
-    dispatch as loom_dispatch, flush as loom_flush, layer as loom_layer, on as loom_on, opened as loom_opened,
-    second as loom_second, work as loom_work,
+    dispatch as loom_dispatch, flush as loom_flush, flush_barrier as loom_flush_barrier, layer as loom_layer,
+    on as loom_on, opened as loom_opened, second as loom_second, work as loom_work,
 };
 pub(crate) use rtpar::{Prep as RtPrep, defer as rt_defer, on as rt_parallel, prepare as rt_prepare, settle as rt_settle};
 
@@ -1214,7 +1218,7 @@ fn subsume_on() -> bool {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
-    loom::work(list);
+    loom::flush_barrier(list);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
@@ -1229,7 +1233,9 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    let global = wait.global();
+    record(&list.list7, &[global], &[]);
+    edges::called(list, edges::Site::of_wait(wait), &[global], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1324,6 +1330,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             // (`LARP_COMPUTE_CHAIN*`, `LARP_BARRIER_COALESCE`, `LARP_SYNC_AFTER_COMPUTE`: narrowed, or buffered)
             if !loom::title(list, &mut read.kept, &mut read.textures, !read.twins.is_empty()) {
                 record(&list.list7, &read.kept, &read.textures);
+                edges::called(list, edges::Site::TitleNow, &read.kept, &read.textures);
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1467,11 +1474,12 @@ mod transition_run_tests {
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
-    loom::work(list);
+    loom::flush_barrier(list);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
+    edges::called(list, edges::Site::Sync, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }

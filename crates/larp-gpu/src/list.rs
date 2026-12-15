@@ -1192,7 +1192,12 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     title_mark(this, "title: barriers");
-    loom_work(this);
+    // (Loom's buffer first; barriers, not work, for the list's edges)
+    if crate::barriers::loom_on()
+        && let Some(list) = host_list(this)
+    {
+        crate::barriers::loom_flush_barrier(list);
+    }
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1233,6 +1238,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+            crate::barriers::edges_opaque(list);
         }
         // (a legacy call's transitions are not left buffered behind its own barriers)
         crate::barriers::loom_flush(list);

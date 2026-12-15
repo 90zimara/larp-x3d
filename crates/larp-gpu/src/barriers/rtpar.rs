@@ -180,7 +180,9 @@ fn settle_slow(list: &HostList) {
         return;
     }
     h.ranges.clear();
-    super::record(&list.list7, &[post_global(h.syncs)], &[]);
+    let global = post_global(h.syncs);
+    super::record(&list.list7, &[global], &[]);
+    super::edges::called(list, super::edges::Site::RtHeld, &[global], &[]);
     C[C_SETTLED].fetch_add(1, Relaxed);
 }
 
