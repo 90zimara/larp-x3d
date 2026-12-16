@@ -911,6 +911,81 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     })
 }
 
+/// (`LARP_LATEZ=ps`) The pixel stage given to a depth-only pipeline that has none: it
+/// reads the position the first stage writes (`first`, its translation's container, at
+/// the same row of its signature, as [`quad_mask_ps`]), does nothing and writes no target,
+/// and is declared ForceEarlyDepthStencil (HLSL's `[earlydepthstencil]`). The pipeline's
+/// depth and stencil results are the same as without it; what it changes is that the
+/// host's driver must test before the (empty) stage, where without a pixel stage it may
+/// test after it (larp-gpu's `pipeline::latez`).
+pub fn early_depth_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(first)?;
+    let outputs = match c.part(FourCC::OSG1) {
+        Some(part) => signature(part.data)?,
+        None => Vec::new(),
+    };
+    let mut position = outputs
+        .into_iter()
+        .find(|e| e.kind == 3)
+        .ok_or(ShaderError::Malformed(
+            "a first stage that writes no position",
+        ))?;
+    position.interp = 4;
+    position.usage = 0;
+    let mut s = shader::Shader::new(true);
+    s.inputs = vec![position];
+    s.flags |= shader::flags::EARLY_DEPTH;
+    let b = s.entry;
+    s.m.terminate(b, bitcode::Term::Ret);
+    Ok(HostShader {
+        stage: HwStage::Ps,
+        dxil: s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        direct_constants: Vec::new(),
+        lds_meetings: [0; 2],
+    })
+}
+
+#[test]
+fn the_early_depth_stage_reads_the_position_alone_and_validates() {
+    let first = host::stub_vs(&host::stub_ps()).expect("a first stage");
+    let ps = early_depth_ps(&first.dxil).expect("the empty stage");
+    assert_eq!(ps.stage, HwStage::Ps);
+    assert!(
+        ps.user_data.is_empty() && ps.root_cbvs.is_empty() && ps.static_samplers.is_empty(),
+        "binds nothing"
+    );
+    let c = Container::parse(&ps.dxil).expect("a container");
+    let inputs = signature(c.part(FourCC::ISG1).expect("inputs").data).expect("its rows");
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(
+        (inputs[0].kind, inputs[0].cols),
+        (3, 4),
+        "the position, as the first stage writes it"
+    );
+    let outputs = c
+        .part(FourCC::OSG1)
+        .map(|p| signature(p.data).expect("rows"))
+        .unwrap_or_default();
+    assert!(outputs.is_empty(), "writes no target, depth or coverage");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = ps.dxil.clone();
+        v.validate(&mut copy).expect("dxil.dll takes it");
+    }
+    // A first stage without a position has no such stage.
+    assert!(early_depth_ps(&host::stub_ps().dxil).is_err());
+}
+
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
 /// program.
 fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {

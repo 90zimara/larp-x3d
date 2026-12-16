@@ -1041,6 +1041,7 @@ mod keydump;
 pub(crate) use blobs::{WindowsIdentity, say_compiler_guard, set_windows_identity};
 mod created;
 pub(crate) mod host;
+mod latez;
 mod make;
 pub(crate) use make::created_total;
 pub(crate) use chunks::release_note;

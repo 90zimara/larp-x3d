@@ -305,6 +305,17 @@ impl GraphicsState {
         )
     }
 
+    /// Whether the pipeline draws to depth or stencil alone: no render target, a depth
+    /// format, its depth or stencil test on, and not the console's rectangles (whose
+    /// geometry stage is made with the pixel stage's inputs). Where `LARP_LATEZ=ps`
+    /// gives a pipeline without a pixel stage an empty one (`super::latez`).
+    pub(crate) fn depth_only(&self) -> bool {
+        self.targets.NumRenderTargets == 0
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && (self.depth.DepthEnable.as_bool() || self.depth.StencilEnable.as_bool())
+            && self.topology.0 != RECTANGLES
+    }
+
     /// Whether the draws are a pass over the screen (DILIH's `screen_pass`):
     /// no vertex input, no depth or stencil test, a target, triangles. Such
     /// passes fill what later passes and frames read, so one is never
@@ -848,6 +859,8 @@ impl HostPipeline {
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            // `LARP_LATEZ=ps`: an empty pixel stage tested early (`super::latez`).
+            (false, None, Some(first)) if g.is_some_and(super::latez::applies) => super::latez::stage(first),
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
@@ -1227,7 +1240,7 @@ impl HostPipeline {
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
-                quad_stage: quad_stage.is_some(),
+                quad_stage: quad && quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1374,7 +1387,7 @@ impl HostPipeline {
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
-            quad_stage: quad_stage.is_some(),
+            quad_stage: quad && quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -1741,5 +1754,28 @@ mod tests {
         g.inputs.clear();
         g.targets.NumRenderTargets = 0;
         assert!(!g.screen_pass(), "no target: a depth-only pass");
+    }
+
+    #[test]
+    fn depth_only_is_no_target_a_depth_format_and_a_test() {
+        // The shadow cascades': D16, depth tested, no render target.
+        let mut g = GraphicsState {
+            depth_format: DXGI_FORMAT_D16_UNORM,
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ..Default::default()
+        };
+        assert!(g.depth_only());
+        g.depth.DepthEnable = false.into();
+        assert!(!g.depth_only(), "neither depth nor stencil tested");
+        g.depth.StencilEnable = true.into();
+        assert!(g.depth_only(), "stencil alone");
+        g.targets.NumRenderTargets = 1;
+        assert!(!g.depth_only(), "a render target");
+        g.targets.NumRenderTargets = 0;
+        g.depth_format = DXGI_FORMAT_UNKNOWN;
+        assert!(!g.depth_only(), "no depth format");
+        g.depth_format = DXGI_FORMAT_D16_UNORM;
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES);
+        assert!(!g.depth_only(), "the console's rectangles");
     }
 }
