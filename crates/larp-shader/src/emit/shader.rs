@@ -555,11 +555,18 @@ impl Shader {
     /// The byte offset `off` through a raw view that begins `shift` bytes early, in `block`:
     /// `off + shift`, or `off` itself where the sum passes 2^32 (`Lower::shifted`). A raw
     /// access at it ([`Self::op`]) takes [`shift_fold`]'s offset instead where
-    /// `LARP_SHIFT_FOLD` is on; anything else made of it reads this one.
+    /// `LARP_SHIFT_FOLD` is on; anything else made of it reads this one. With
+    /// `LARP_SHIFT_MAX`, the pick is `UMax(off + shift, off)`: the sum wraps to below `off`
+    /// exactly where it passes 2^32, so the same offset for every input (the tests of `mod shift_max`).
     pub fn shifted_offset(&mut self, block: usize, off: V, shift: V) -> V {
         let biased = self.m.bin(block, Bin::Add, off, shift);
-        let wrapped = self.m.cmp(block, pred::IULT, biased, shift);
-        let picked = self.m.select(block, wrapped, off, biased);
+        let picked = if super::lower::shift_max_on() {
+            let i32t = self.t.i32;
+            self.op(block, "binary.i32", Attr::ReadNone, i32t, 39, &[biased, off])
+        } else {
+            let wrapped = self.m.cmp(block, pred::IULT, biased, shift);
+            self.m.select(block, wrapped, off, biased)
+        };
         if super::lower::shift_fold_on() {
             self.shifted.insert(picked, (off, shift));
         }
@@ -1867,6 +1874,116 @@ mod shift_fold {
             );
             assert_eq!(words[0], 0, "shift {shift:#x}");
         }
+    }
+}
+
+/// `LARP_SHIFT_MAX` ([`Shader::shifted_offset`]; dariusnv 5256fe2): the offset through a view
+/// that begins `s` bytes early. Before: `off + s < s ? off : off + s`. After:
+/// `UMax(off + s, off)`. The same for every `off` and every `s` below 2^32: without a wrap
+/// `off + s` is at least `off` (and at least `s`); with one, `off + s - 2^32` is below `off`
+/// (and below `s`), so both forms take `off` exactly where the sum wraps.
+#[cfg(test)]
+mod shift_max {
+    fn before(off: u32, s: u32) -> u32 {
+        let sum = off.wrapping_add(s);
+        if sum < s { off } else { sum }
+    }
+
+    fn after(off: u32, s: u32) -> u32 {
+        off.wrapping_add(s).max(off)
+    }
+
+    #[test]
+    fn the_max_is_the_pick_of_the_shifted_offset() {
+        let edges = [0u32, 1, 4, 15, 16, 0x80, 0x7fff_0000, 0x7fff_ffc0, 0x8000_0000, u32::MAX - 16, u32::MAX];
+        let mut values: Vec<u32> = edges.iter().flat_map(|&e| (0..8u32).flat_map(move |d| [e.wrapping_add(d), e.wrapping_sub(d)])).collect();
+        values.extend((0..1u64 << 10).map(|k| (k * 4_194_301) as u32));
+        for &s in &values {
+            for &off in &values {
+                assert_eq!(after(off, s), before(off, s), "off {off:#x} shift {s:#x}");
+                // and every offset around the wrap for that shift
+                let wrap = 0u32.wrapping_sub(s);
+                for d in 0..4u32 {
+                    for o in [wrap.wrapping_add(d), wrap.wrapping_sub(d)] {
+                        assert_eq!(after(o, s), before(o, s), "off {o:#x} shift {s:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every `off` for the shifts the host writes most: `cargo test --release -p larp-shader
+    /// -- --ignored every_offset_maxes`.
+    #[test]
+    #[ignore = "2^32 offsets a shift; run with --release"]
+    fn every_offset_maxes() {
+        let all = [0, 4, 8, 12, 15, 0x80, super::CONSTANTS_REACH as u32, super::RAW_LAST, u32::MAX];
+        std::thread::scope(|t| {
+            for s in all {
+                t.spawn(move || {
+                    for off in 0..=u32::MAX {
+                        assert_eq!(after(off, s), before(off, s), "off {off:#x} shift {s:#x}");
+                    }
+                });
+            }
+        });
+    }
+
+    /// The shifted offset as the program has it, stored as a value (so no access folds it
+    /// away), in a finished program that `dxil.dll` takes where it is; and what was emitted
+    /// for the pick.
+    fn shifted_and_stored(on: bool) -> (usize, Vec<String>, Vec<u8>) {
+        crate::emit::with_shift_max(on, || {
+            let mut s = super::Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            s.user_data = 4;
+            let b = s.entry;
+            let (i32t, zero) = (s.t.i32, s.m.i32(0));
+            let h_ud = s.user_data_handle();
+            let h_out = s.root_uav_handle(0);
+            let row = s.op(b, "cbufferLoadLegacy.i32", super::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h_ud, zero]);
+            let (off, shift) = (s.m.extract(b, row, 0), s.m.extract(b, row, 1));
+            let before = s.m.inst_count();
+            let (picked, names) = super::recording(|| s.shifted_offset(b, off, shift));
+            let made = s.m.inst_count() - before;
+            let (undef, mask, four) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+            s.op(b, "rawBufferStore.i32", super::Attr::NoUnwind, s.t.void, 140, &[h_out, zero, undef, picked, undef, undef, undef, mask, four]);
+            s.m.terminate(b, crate::emit::bitcode::Term::Ret);
+            (made, names, s.finish())
+        })
+    }
+
+    /// With `LARP_SHIFT_MAX` the pick is one `UMax` (`binary.i32`) beside the sum; without it,
+    /// a compare and a select, and no `binary.i32`. Both validate.
+    #[test]
+    fn the_switch_makes_the_pick_one_umax() {
+        let (made_on, names_on, mut dxil_on) = shifted_and_stored(true);
+        assert_eq!(made_on, 2, "the sum and the UMax: {names_on:?}");
+        assert_eq!(names_on, ["binary.i32"]);
+        let (made_off, names_off, mut dxil_off) = shifted_and_stored(false);
+        assert_eq!(made_off, 3, "the sum, the compare and the select: {names_off:?}");
+        assert!(names_off.is_empty(), "{names_off:?}");
+        assert_ne!(dxil_on, dxil_off);
+        let dll = super::super::validator::Validator::default_path();
+        match super::super::validator::Validator::load(dll.as_deref()) {
+            Ok(mut v) => {
+                v.validate(&mut dxil_on).expect("dxil.dll takes the UMax form");
+                v.validate(&mut dxil_off).expect("dxil.dll takes the select form");
+            }
+            Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
+        }
+    }
+
+    #[test]
+    fn the_switch_given_holds_on_this_thread_only_while_it_runs() {
+        let outside = crate::emit::lower::shift_max_on();
+        assert!(crate::emit::with_shift_max(true, crate::emit::lower::shift_max_on));
+        assert!(!crate::emit::with_shift_max(true, || crate::emit::with_shift_max(false, crate::emit::lower::shift_max_on)));
+        assert_eq!(
+            crate::emit::with_shift_max(true, || std::thread::spawn(crate::emit::lower::shift_max_on).join().ok()),
+            Some(outside)
+        );
+        assert_eq!(crate::emit::lower::shift_max_on(), outside);
     }
 }
 

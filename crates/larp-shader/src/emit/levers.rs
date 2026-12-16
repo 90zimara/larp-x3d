@@ -183,6 +183,43 @@ pub(crate) fn shift_fold_on() -> bool {
     once_on!("LARP_SHIFT_FOLD")
 }
 
+/// `LARP_SHIFT_MAX` (off unless `1`; dariusnv 5256fe2, from advantyx/VIctyx 2d31d802,
+/// GPL-3.0-or-later): the offset `off` through a view that begins `shift` bytes
+/// early (`Shader::shifted_offset`: `off + shift`, or `off` where the sum passes 2^32) is
+/// `UMax(off + shift, off)`, one operation where there were a compare and a select. The sum
+/// wraps to below `off` exactly where it passes 2^32 (`shift` is below 2^32), so the greater
+/// of the two, unsigned, is the same offset for every `off` and every `shift`: exact. Only
+/// the offsets `LARP_SHIFT_FOLD` leaves (another use than a raw access's offset: a byte or
+/// 16-bit access's dword, a structure's node byte plus its fields) keep the form in the
+/// program; the rest were folded already. Within [`with_shift_max`] on this thread, the
+/// value it was given.
+pub(crate) fn shift_max_on() -> bool {
+    if let Some(on) = SHIFT_MAX_HERE.get() {
+        return on;
+    }
+    once!("LARP_SHIFT_MAX")
+}
+
+thread_local! {
+    /// [`with_shift_max`]'s value on this thread while it runs.
+    static SHIFT_MAX_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` run with `LARP_SHIFT_MAX` as `on` on this thread, whatever the environment says: a
+/// translation beside the run's own (tests; an A/B inside one run). The caller keys what it
+/// caches of such a translation apart (`LARP_SHIFT_MAX` is in the cache's key, the value
+/// given here is not).
+pub fn with_shift_max<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHIFT_MAX_HERE.set(self.0);
+        }
+    }
+    let _restore = Restore(SHIFT_MAX_HERE.replace(Some(on)));
+    f()
+}
+
 /// `LARP_TABLE_UNCLAMPED` (this fork's own; on by default, `=0` turns it off): the reads of
 /// the host's own tables (a view table's list of slots, `SLOT_TABLES`; the views' shifts and
 /// strides by slot, `SLOT_SHIFTS`, `SLOT_STRIDES`) at a byte their lowering keeps far below

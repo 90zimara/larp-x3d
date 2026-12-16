@@ -1719,6 +1719,31 @@ mod gpu {
         }
     }
 
+    /// `LARP_SHIFT_MAX` (dariusnv 5256fe2): a byte or 16-bit store through the table's raw view,
+    /// whose dword is worked out from the shifted offset (so `LARP_SHIFT_FOLD` leaves the
+    /// offset in the program), takes it as one `UMax` (`binary.i32`) more and the compare and
+    /// select less; a dword store at the same offset, which the fold takes, is the same program
+    /// with the switch or without, but for an unused constant. Each translation validated where
+    /// `dxil.dll` is.
+    #[test]
+    fn shift_max_gives_the_offsets_the_fold_leaves_one_umax() {
+        let count = |ops: &[String]| ops.iter().filter(|o| *o == "binary.i32").count();
+        // v1 = 3; store v1 at byte 0 of the table's raw view: byte (0x18), short (0x1A), dword.
+        for (store, narrow) in [(0x18u8, true), (0x1A, true), (0x1C, false)] {
+            let body = [vec![vop1(0x001, 1, 131)], mubuf(store, 1, 0, 8, false, 0).to_vec()].concat();
+            let built = |on: bool| super::super::with_shift_max(on, || super::super::shader::recording(|| build_valu_cs(&body)));
+            let ((off, off_ops), (on, on_ops)) = (built(false), built(true));
+            if narrow {
+                assert!(count(&on_ops) > count(&off_ops), "{store:#x}: {off_ops:?} / {on_ops:?}");
+                assert_ne!(on.dxil, off.dxil, "{store:#x}");
+            } else {
+                // The fold takes the offset either way and the dead pick is dropped: only the
+                // constant 39 (`UMax`'s opcode) stays in the module's constants.
+                assert!(on.dxil.len().abs_diff(off.dxil.len()) <= 8, "{store:#x}: {} / {}", off.dxil.len(), on.dxil.len());
+            }
+        }
+    }
+
     // --- Table constants through a root constant buffer view of their own (`LARP_CONSTANTS_CACHED`) ---
 
     /// The byte offsets the constants program ([`build_constants_cs`]) reads with single-dword
