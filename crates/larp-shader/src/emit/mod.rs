@@ -134,7 +134,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, pin_droppable, set_host_max_wave, set_host_min_wave, with_shift_max};
+pub use lower::{host_uses_wave32, pin_droppable, set_host_max_wave, set_host_min_wave, with_shift_max, with_t252_once};
 pub use lower::nancount::{NAN_TABLE, SLOT_NAN_COUNTS, nan_count_on, slots as nan_slots};
 pub use rect::rect_list_gs;
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};

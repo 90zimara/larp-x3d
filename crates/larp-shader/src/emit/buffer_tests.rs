@@ -1744,6 +1744,61 @@ mod gpu {
         }
     }
 
+    /// `LARP_T252_ONCE`: the table's descriptor, loaded in the entry, is stored through in a
+    /// region a scalar branch skips (`s_cmp_eq_u32 s0, 0`, `s_cbranch_scc0`) and again after
+    /// the join, in two blocks neither of which is above the other. Without the switch each
+    /// reads the list's word and makes a handle of its own; with it, one read and one handle,
+    /// at the end of the load's block. Without it, the translation of before. Each
+    /// translation validated where `dxil.dll` is, and both run (hardware, WARP): the region
+    /// sets `v0` to `s1`, which the store after the join shows where the region ran.
+    #[test]
+    fn t252_once_reads_a_lists_word_and_makes_its_handle_once() {
+        let store = buffer_store_dword(0, 8, 4);
+        let body = [
+            0xBF00_0000 | 0x06 << 16 | 128 << 8, // s_cmp_eq_u32 s0, 0
+            0xBF80_0000 | 4 << 16 | 3,           // s_cbranch_scc0 over the region
+            vop1(0x001, 0, sgpr(1)),             // v_mov_b32 v0, s1
+            store[0],                            // buffer_store_dword v0, off, s[8:11], 0 offset:4
+            store[1],
+        ];
+        let count = |ops: &[String], name: &str| ops.iter().filter(|o| *o == name).count();
+        let built = |on: bool| super::super::with_t252_once(on, || super::super::shader::recording(|| build_valu_cs(&body)));
+        let ((off, off_ops), (on, on_ops)) = (built(false), built(true));
+        let (handles, reads) = ("createHandleFromHeap", "rawBufferLoad.f32");
+        assert_eq!(count(&off_ops, handles), 2, "{off_ops:?}");
+        assert_eq!(count(&on_ops, handles), 1, "{on_ops:?}");
+        // (the word is read for the handle and for the view's shift, in each block that makes
+        // them: the clean-up makes the reads of one block one)
+        assert_eq!(2 * count(&on_ops, reads), count(&off_ops, reads), "{off_ops:?} / {on_ops:?}");
+        assert_ne!(on.dxil, off.dxil);
+        if std::env::var_os("LARP_T252_ONCE").is_none() {
+            assert_eq!(build_valu_cs(&body).dxil, off.dxil, "off is the translation of before");
+        }
+        // (`LARP_WARP=1`: WARP alone, the card left to what else runs on it)
+        let warp_only = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cases = [[0, 7, 0, 0], [1, 7, 0, 0]];
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("warp", true)] {
+            if warp_only && !warp {
+                continue;
+            }
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {backend} device ({e}); skipped");
+                    continue;
+                }
+            };
+            for (shader, form) in [(&off, "off"), (&on, "on")] {
+                let got = run(&host, shader, &cases, None).unwrap_or_else(|e| panic!("{backend} {form}: {e}"));
+                assert_eq!(got, [7, 0], "{backend} {form}: the region ran for s0 = 0 alone");
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+    }
+
     // --- Table constants through a root constant buffer view of their own (`LARP_CONSTANTS_CACHED`) ---
 
     /// The byte offsets the constants program ([`build_constants_cs`]) reads with single-dword

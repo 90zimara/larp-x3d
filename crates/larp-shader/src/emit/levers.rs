@@ -220,6 +220,42 @@ pub fn with_shift_max<T>(on: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// `LARP_T252_ONCE` (off unless `1`; this fork's own): a view table's word in the stage's
+/// lists (`t<SLOT_TABLES>`) that a descriptor load at a fixed site reads is read and taken
+/// apart once for the program, at the end of the load's block (which is above every use of
+/// what it loads), in place of once in each block that uses it: the slot and the heap handle,
+/// the shift and the constants' place of `Lower::handle`, `Lower::view_shift` and
+/// `Lower::table_constants`. The same arithmetic on the same word, moved up: exact. A word read
+/// there runs on paths that do not use it, as `opt::TABLES_UP`'s reads do (the lists' view
+/// bounds its reads, the handle's index keeps its clamp). Not for a waterfall loop's load nor
+/// for samplers. Within [`with_t252_once`] on this thread, the value it was given.
+pub(crate) fn t252_once_on() -> bool {
+    if let Some(on) = T252_ONCE_HERE.get() {
+        return on;
+    }
+    once!("LARP_T252_ONCE")
+}
+
+thread_local! {
+    /// [`with_t252_once`]'s value on this thread while it runs.
+    static T252_ONCE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` run with `LARP_T252_ONCE` as `on` on this thread, whatever the environment says: a
+/// translation beside the run's own (tests; an A/B inside one run). The caller keys what it
+/// caches of such a translation apart (`LARP_T252_ONCE` is in the cache's key, the value
+/// given here is not).
+pub fn with_t252_once<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            T252_ONCE_HERE.set(self.0);
+        }
+    }
+    let _restore = Restore(T252_ONCE_HERE.replace(Some(on)));
+    f()
+}
+
 /// `LARP_TABLE_UNCLAMPED` (this fork's own; on by default, `=0` turns it off): the reads of
 /// the host's own tables (a view table's list of slots, `SLOT_TABLES`; the views' shifts and
 /// strides by slot, `SLOT_SHIFTS`, `SLOT_STRIDES`) at a byte their lowering keeps far below

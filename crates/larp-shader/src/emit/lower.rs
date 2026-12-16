@@ -33,8 +33,8 @@ mod halves;
 /// Translation levers behind `LARP_*` switches, a child module likewise.
 #[path = "levers.rs"]
 mod levers;
-pub(super) use levers::{fault_cold_on, fork_line, mesh_fold_on, shift_fold_on, shift_max_on, table_unclamped_on};
-pub use levers::with_shift_max;
+pub(super) use levers::{fault_cold_on, fork_line, mesh_fold_on, shift_fold_on, shift_max_on, t252_once_on, table_unclamped_on};
+pub use levers::{with_shift_max, with_t252_once};
 /// Analyses of lanes and waves made before lowering, a child module likewise.
 #[path = "lanes.rs"]
 mod lanes;
@@ -480,6 +480,10 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
+    /// DXIL block each IR block's instructions end in, before its exit is lowered (which
+    /// [`Self::tail`] may move past, `count_iteration`): above every block the IR block is
+    /// above. Where a list's word is taken apart once ([`Self::word_home`]).
+    ends: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
     /// With `LARP_BARRIER_UAV=1`, the barriers that keep the UAV fence
@@ -2293,6 +2297,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
+            ends: vec![None; p.blocks.len()],
             writes_uavs,
             uav_fences: levers::uav_fences(p, writes_uavs, &no_barrier),
             src0: None,
@@ -3161,6 +3166,7 @@ impl<'a> Lower<'a> {
                 }
             }
             self.tail[b] = Some(self.cur);
+            self.ends[b] = Some(self.cur);
             self.exit(b)?;
         }
         self.fill_phis()?;
@@ -8808,18 +8814,19 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first, sampler, props);
+                let at = if sampler { self.cur } else { self.word_home(*load) };
+                let key = (at, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
-                let index = self.listed(src, index, sampler, props);
-                // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                let h = self.in_block(at, |l| {
+                    let index = l.heap_index(*load, *first, sampler)?;
+                    let index = l.listed(src, index, sampler, props);
+                    // A waterfall loop's load at the first lane's offset reads
+                    // each lane's own entry (see `resource::Waterfall`).
+                    let per_lane = l.x.res.waterfall.loads.contains(load);
+                    Ok(l.s.heap_handle(l.cur, index, sampler, per_lane, props))
+                })?;
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -9144,9 +9151,18 @@ impl<'a> Lower<'a> {
         }
         let (entry, per_lane) = match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
+                let at = self.word_home(*load);
+                let key = (at, *load, *first);
                 if let Some(&found) = self.constants.get(&key) {
                     return Ok(Some(found));
+                }
+                if at != self.cur {
+                    // (`LARP_T252_ONCE`: the word taken apart where it is read, once.)
+                    let found = self.in_block(at, |l| l.table_constants(src))?;
+                    if let Some(found) = found {
+                        self.constants.insert(key, found);
+                    }
+                    return Ok(found);
                 }
                 let entry = self.heap_index(*load, *first, false)?;
                 // A waterfall loop's load at the first lane's offset reads
@@ -9480,12 +9496,15 @@ impl<'a> Lower<'a> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
+                let at = self.word_home(*load);
+                let key = (at, *load, *first);
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
-                let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                let v = self.in_block(at, |l| {
+                    let index = l.heap_index(*load, *first, false)?;
+                    Ok(l.listed_shift(src, index))
+                })?;
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -9496,6 +9515,36 @@ impl<'a> Lower<'a> {
             }
         };
         Ok(Some(self.listed_shift(src, index)))
+    }
+
+    /// The DXIL block where what the descriptor load `load` makes of a word in a table's list
+    /// is made: with `LARP_T252_ONCE` ([`levers::t252_once_on`]), for a load through a
+    /// `Table` root parameter that is not a waterfall loop's, the block the load's IR block
+    /// ends in ([`Self::ends`]), once that block is lowered; it is above every use of what the
+    /// load wrote, so the word is read and taken apart there once for the program. Otherwise
+    /// (and in the load's own block) the current block, as before.
+    fn word_home(&self, load: Site) -> usize {
+        if !t252_once_on() || self.x.res.waterfall.loads.contains(&load) {
+            return self.cur;
+        }
+        let tabled = self
+            .scalar
+            .get(&load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::Table);
+        match self.ends.get(load.0).copied().flatten() {
+            Some(end) if tabled => end,
+            _ => self.cur,
+        }
+    }
+
+    /// `f` lowered into DXIL block `at` (appended to what it holds), then back in the
+    /// current block.
+    fn in_block<T>(&mut self, at: usize, f: impl FnOnce(&mut Self) -> Result<T, Why>) -> Result<T, Why> {
+        let here = std::mem::replace(&mut self.cur, at);
+        let done = f(self);
+        self.cur = here;
+        done
     }
 
     /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
