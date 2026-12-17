@@ -1063,3 +1063,32 @@ Release 2 adds to the zip's `bin\shader-replace` (compiled with this fork's sett
 The code of release 2 adds this fork's fix for a DLSS mode changed in play (`LARP_FG_RELEASE_FIRST`,
 `FreeMemOnReleaseFeature` on the frame generation feature, `LARP_RESET_TRIM`) and the sampler fix that lets Skodar
 be chosen when `settings.ini` names an upscaler mode other than the default.
+
+### Release 3 (x3d-11)
+
+The code of release 3 adds, from **dariusnv/claude-project** (github.com/dariusnv/claude-project, GPL-3.0-or-later),
+fitted by hand to this tree:
+- `LARP_MUL_PLAIN=1`: every legacy multiply as the plain product (dariusnv `2ae5d66`), in `lower.rs` `legacy_mul`;
+  and `LARP_MUL_PLAIN=exact`: the guard folded where the product is the same (`f9b588a`, `float_nonneg_info` in the
+  clean-up) and a compare with zero of a value that is never zero (`344c903`).
+- `LARP_SHIFT_MAX=1`: a shifted view's wrap guard as one unsigned max (dariusnv `5256fe2`, which takes it from
+  **advantyx/VIctyx** `2d31d802`, github.com/advantyx/VIctyx, GPL-3.0-or-later), in `shader.rs` `shifted_offset`.
+- From **skuza-oss/vodka** 0.6.2-0.7.1 (above): `LARP_PAIR_HAZARDS`, `LARP_SHADOW_RAYS_LDS_GUARD`,
+  `LARP_SHADER_CACHE_KEEP`, `LARP_VOLUME_MIP_DEPTH` / `LARP_THICK_SLABS` / `LARP_TEX_KEEP_WHOLE`,
+  `LARP_RR_RESET_GUIDES`, `LARP_INFLATE_CACHE_MB`, `LARP_MIP_VERSIONS` and the input recovery after F10, with the
+  people VODKA credits for them.
+`LARP_BARRIER_DROP_COVERED` and `LARP_T252_ONCE` are this fork's own.
+
+Release 3's `bin\shader-replace` (191 files) is release 2's without the final composite `7c649c422f6208e4` (its
+plain, `.hdr` and `.novig` files: the translation runs it), plus eight replacements from **dariusnv/claude-project**
+(GPL-3.0-or-later), compiled from its HLSL as it stands at commit `212b022` (`shaders/replace/`, byte for byte) with
+this fork's settings (`cs_6_6` / `ms_6_6`, `-HV 2021 -O3 -Qstrip_reflect`, 1,000,000-slot view heap,
+`[WaveSize(32)]` on the compute programs that declare none):
+- `5bd95fdec765c0d6.mesh` and `f841ad74ec6e7367.mesh` (pre-skinned pedestrians, dariusnv `71c48e8`),
+  `adc5c689b0552cc2.mesh` and `89a622617919c92a.mesh` (prop foliage, `43859ce`), `b1317a69b11072be.compute` (radix
+  sort, `0220d27`) and `fd46520032208bed.compute` (auto-exposure histogram, `443056c`), which dariusnv took from
+  **larpalpatin/LarpCeption** `793253853` (GPL-3.0) and changed for its tree.
+- `eae3498e6553afa8.compute` (shadow tile count in group-shared memory, dariusnv `48d0f72`), after
+  **larpcity/larp** `a12a7ead` (PR #6164).
+- `1aa247ed3653b616.compute` (water tile lists, `CS_TransmissionVolumetrics_GenerateTiles`), in dariusnv's tree since
+  its first commit; VODKA's changelog (0.2.2) lists it as a hand-written replacement of its own.

@@ -1,21 +1,33 @@
 # larp-x3d switches, read by play.cmd at each start: NAME=value, one per line; '#' starts a comment.
-# Every switch is described in SWITCHES.md. A switch that changes the shader translation (LARP_FAST_FP and the other
-# translator switches) makes the next start prepare the shaders again (many minutes, once).
+# Every switch is described in SWITCHES.md. A switch that changes the shader translation (LARP_FAST_FP, LARP_MUL_PLAIN,
+# LARP_SHIFT_MAX, LARP_T252_ONCE and the other translator switches) makes the next start prepare the shaders again
+# (many minutes, once).
+
+# Release 3 defaults: on here, off in the code; =0 or deleting the line turns each off. Measured on the test PC
+# (RTX 5080 + Ryzen 7 7800X3D, city centre, 4K DLSS Quality), each in an A/B within one game start:
+#
+# The console's "legacy" multiply (0 times anything is 0) as the plain product (dariusnv): -1.11 ms. NOT exact:
+# 0 times an infinity or a NaN gives NaN where the console gives 0, and a zero product keeps its sign. No difference
+# showed in screenshots of the same frame; if you see black or white specks, flicker or broken surfaces, set it to 0:
+LARP_MUL_PLAIN=1
+# A list holding nothing but global barriers that the barriers right before or after it already cover is not sent
+# (the same ordering of the work, fewer idle gaps on the card): -0.23 ms.
+LARP_BARRIER_DROP_COVERED=1
+# Two exact translator rewrites (the same results, fewer instructions): a shifted view's wrap guard as one unsigned
+# max (dariusnv, after VIctyx): -0.07 ms; a view table's list word read once per program: -0.24 ms.
+LARP_SHIFT_MAX=1
+LARP_T252_ONCE=1
 
 # Exact shader math instead of the fast float lowering (about 6 % slower on the test PC; the picture's last bits
 # as the game has them):
 # LARP_FAST_FP=0
+# dilih-stable 1.4.1's D2 translator passes, on by default in the code since release 3 (release 2 set them here):
+# LARP_SHADER_D2=0
 
-# Release 2 default: dilih-stable 1.4.1's SHADER_D2 translator passes (-0.70 ms on the test PC, city centre, 4K
-# DLSS Quality). Off in the code (this fork's FORK_OFF), on here; =0 or deleting the line turns it off:
-LARP_SHADER_D2=1
-
-# OPTIONAL, EXPERIMENTAL, OFF: larpcity's structured shadow shader (191ecaed, larpcity #5603 + #6313), in
-# bin\shader-replace. About -1.0 ms on the test PC (one valid round). It needs LARP_DEV=1, which also turns off EVERY
-# settings guard (values known to break the game are let through: SWITCHES.md, "Known to break the game").
-# Known issues: 16x16 blocks in soft and lamp shadows above Low in long sessions (#180, not yet tested with this
-# shader); NVIDIA 616.x drivers run out of memory compiling it. Remove both lines again if you see either.
-# LARP_DEV=1
+# OPTIONAL, OFF: larpcity's structured shadow shader (191ecaed, larpcity #5603 + #6313), in bin\shader-replace.
+# Since release 3 it no longer needs LARP_DEV=1 (the settings guards stay on). The test PC plays with it on.
+# Known issues: 16x16 blocks in soft and lamp shadows above Low were reported with it in long sessions (#180);
+# NVIDIA 616.x drivers ran out of memory compiling it. Remove the line again if you see either.
 # LARP_NVIDIA_SHADOW_REPLACE=1
 
 # Picture choices of the test PC's player (off in the game by default):

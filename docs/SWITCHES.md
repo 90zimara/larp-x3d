@@ -1128,6 +1128,19 @@ alone (the scratch, the destinations, the positions pool, the post-build buffer)
 The instance-table pass keeps the full barrier either way: the title's own compute writes to the instance buffer it
 reads must land first (funk-larp 13fdf3c31).
 
+## Barrier-only lists at the edges of lists (barreras2)
+
+`LARP_BARRIER_DROP_COVERED=1` (off by default; on in release 3's `switches.txt`): a host list that holds nothing but
+global barriers (no texture barrier, no work, no other command), each covered by a global barrier among the calls
+that end the list sent right before it in the same group (nothing but barrier calls since its last work), or among
+the calls that start the list sent right after it (before any work), is not sent: no work runs between the two, so
+the covering barrier orders everything the dropped one did. The layer's own such list (the title's wait recorded
+again for a list submitted again) likewise, and a title list with nothing recorded at all. A list that ends a group
+at a value write is always sent; a list with anything else recorded (a legacy barrier, the layer's own texture
+transitions) is never dropped. `crates/larp-gpu/src/barriers/edges.rs`. Measured on an RTX 5080 (city centre, 4K
+DLSS Quality, A/B within one start): -0.23 ms a frame. `LARP_BARRIER_CENSUS=1` (off) logs, every 30 s, the barrier
+calls at the edges of lists and how many are covered.
+
 ## GIMZZY ports (dev switches, 1.2.3)
 
 From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). All off by default; each is read once and logged when set.
@@ -1176,6 +1189,11 @@ byte for byte, as before the ports.
 `LARP_FAST_FP` and `LARP_SHADER_D2` were on that list until 14-dic-2026 and are now on by default, as in 1.4.1
 (`=0` turns each off): played with both on since x3d-8 and measured there, -1.8 ms and -0.7 ms a frame. `LARP_FAST_FP`
 changes the picture's last bits by design (see below).
+
+The release's `switches.txt` (release 3) turns on four switches that are off in the code, each measured on an RTX
+5080 at 4K DLSS Quality (city centre, A/B within one start): `LARP_MUL_PLAIN=1` -1.11 ms (not exact: see the
+larp-frontier section below), `LARP_BARRIER_DROP_COVERED=1` -0.23 ms, `LARP_SHIFT_MAX=1` -0.07 ms and
+`LARP_T252_ONCE=1` -0.24 ms (both exact). `=0` or deleting a line turns it off again.
 
 ## VODKA's translation (dilih-stable 1.4.1 ports, cand/n141b)
 
