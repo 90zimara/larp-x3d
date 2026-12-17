@@ -1079,9 +1079,10 @@ fitted by hand to this tree:
   people VODKA credits for them.
 `LARP_BARRIER_DROP_COVERED` and `LARP_T252_ONCE` are this fork's own.
 
-Release 3's `bin\shader-replace` (191 files) is release 2's without the final composite `7c649c422f6208e4` (its
-plain, `.hdr` and `.novig` files: the translation runs it), plus eight replacements from **dariusnv/claude-project**
-(GPL-3.0-or-later), compiled from its HLSL as it stands at commit `212b022` (`shaders/replace/`, byte for byte) with
+Release 3's `bin\shader-replace` (192 files) is release 2's without the final composite `7c649c422f6208e4` (its
+plain and `.novig` files: the translation runs it; its `.hdr` file stays, read only with HDR and a tone mapper), plus
+eight replacements from **dariusnv/claude-project** (GPL-3.0-or-later; their HLSL and VIBox's two are in the zip's
+`source\shader-replace`), compiled from its HLSL as it stands at commit `212b022` (`shaders/replace/`) with
 this fork's settings (`cs_6_6` / `ms_6_6`, `-HV 2021 -O3 -Qstrip_reflect`, 1,000,000-slot view heap,
 `[WaveSize(32)]` on the compute programs that declare none):
 - `5bd95fdec765c0d6.mesh` and `f841ad74ec6e7367.mesh` (pre-skinned pedestrians, dariusnv `71c48e8`),
